@@ -9,6 +9,7 @@
 [![99-Tool Command Bus](https://img.shields.io/badge/Agent%20Bus-99%20Unified%20Tools-7C3AED)](#推荐方式一ai-agent-直接调用强烈首选)
 [![MCP Ready](https://img.shields.io/badge/MCP-JSON--RPC%202.0%20Stdio-10B981)](docs/AGENT_GUIDE.md)
 [![ComfyUI + Nano Banana](https://img.shields.io/badge/Backends-MOSS--Image%20%7C%20Anima%20%7C%20Nano%20Banana-F59E0B)](docs/INSTALLATION.md)
+[![License: MIT](https://img.shields.io/badge/License-MIT-22C55E.svg)](LICENSE)
 
 [实拍成品画廊](#-实拍成品画廊showcase) · [核心特点](#-核心特点) · [安装方式](#-安装方式) · [首选：Agent 直接调用](#-推荐方式一ai-agent-直接调用强烈首选) · [次选：工作台内使用](#-推荐方式二在-mangaflowstudio-工作台内使用) · [完整文档](#-文档导航)
 
@@ -427,4 +428,12 @@ uv run --project MangaFlowStudio --with pytest pytest -v MangaFlowStudio/tests/t
 - **内置商用免版权字体（SIL Open Font License 1.1）**：[寒蝉半圆体 (`ChillRoundM`)](MangaFlowStudio/assets/fonts/)、[霞鹜文楷 (`LXGWWenKai`)](MangaFlowStudio/assets/fonts/)、[得意黑 (`SmileySans`)](MangaFlowStudio/assets/fonts/)。
 - **外部编辑器兼容**：核心引擎的 `desu_bridge.py` 原生导出高压缩 WEBP + 真矢量 Fabric.js 气泡的 `*_desu.zip` 工程包，可直接导入开源浏览器漫画编辑器 [manga-editor-desu](https://github.com/new-sankaku/manga-editor-desu) 进行外部二次排版（可选，非运行必需）。
 - **开源模型与生态**：感谢 ComfyUI、MOSS-Image、Anima、BiRefNet、Tauri、Fabric.js 等开源社区项目。
+
+---
+
+## 📄 开源协议
+
+本项目源代码基于 **[MIT License](LICENSE)** 开源，可自由使用、修改与商业分发。
+
+> 注：`MangaFlowStudio/assets/fonts/` 下内置的第三方商用免版权中文字体（寒蝉半圆体、霞鹜文楷、得意黑）沿用其原有的 **SIL Open Font License 1.1** 许可协议。
 
