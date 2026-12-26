@@ -1,0 +1,98 @@
+# MangaFlow 本地 ComfyUI MOSS-Image 第二生图引擎配置
+# 定位：与第一主力引擎 Anima（config.comfyui_anima.yaml）并存，主打超长自然语言理解、
+#       原生 JSON/BBox 多主体空间布局、整页多格（whole_page）、强中日英画面文字渲染、
+#       以及零样本角色参考（CharRef + KV-Cache）与轻量 Control LoRA 重绘。
+#
+# ⚠️ 环境前置要求（运行 `mangaflow -c mangaflow/config.comfyui_moss.yaml doctor` 自动诊断）：
+#   1) ComfyUI 版本须升级至 >= 0.42.0（推荐 0.43.0+，原生提供 CLIPLoader(type=moss_image) 与 EmptyFlux2LatentImage）
+#      升级命令示例：cd <ComfyUI_DIR> && git pull && .\.venv\Scripts\pip install -r requirements.txt
+#   2) 必需核心权重（RTX 3090 24GB 推荐 INT8 ConvRot 约占 12-16GB VRAM）：
+#      - Diffusion Model -> <ComfyUI_DIR>/models/diffusion_models/moss_image_sft_int8_convrot.safetensors
+#        （BF16 可选：moss_image_sft_bf16.safetensors；LoRA 训练底座：moss_image_base.safetensors）
+#      - Text Encoder    -> <ComfyUI_DIR>/models/text_encoders/qwen3.5_9b_int8_convrot.safetensors
+#      - VAE (FLUX.2)    -> <ComfyUI_DIR>/models/vae/flux2-vae.safetensors（或 flux2-vae_small.safetensors）
+#   3) 可选零样本多图参考/重绘插件与 LoRA（未安装时自动平滑降级为 JSON/BBox 布局 + 文本生图）：
+#      - 自定义节点：https://github.com/ostris/ComfyUI-MOSS-Image-Ostris-Edit
+#        （提供 TextEncodeMOSSImageOstrisEdit + MOSSImageOstrisEditModelPatch KV-Cache 注入）
+#      - CharRef LoRA   -> <ComfyUI_DIR>/models/loras/moss_image_charref_v2.safetensors
+#      - 漫画画风 LoRA  -> <ComfyUI_DIR>/models/loras/MOSS-Manga-Alpha-LoRA.safetensors
+#      - Control LoRAs  -> <ComfyUI_DIR>/models/loras/moss_control_lineart.safetensors 等（~290MB/个）
+
+active_image_provider: comfyui
+fallback_image_provider: none
+
+comfyui:
+  base_url: http://127.0.0.1:8088
+  architecture: moss_image
+  unet_name: moss_image_sft_int8_convrot.safetensors
+  clip_name: qwen3.5_9b_int8_convrot.safetensors
+  clip_type: moss_image
+  clip_device: default                  # 24GB 显存默认 CUDA；若同时挂载多 LoRA 显存吃紧可改 cpu
+  vae_name: flux2-vae.safetensors
+  steps: 50
+  cfg: 3.0
+  sampler_name: euler
+  scheduler: simple                     # 可选 simple | sgm_uniform
+  flow_shift: 5.0                       # MOSS-Image 推荐 ModelSamplingAuraFlow shift=5.0
+  vae_tiled: false
+  vae_tile_size: 512
+
+  # 可选画风/漫画 LoRA（自动走 LoraLoaderModelOnly，保护 Qwen3.5-9B 文本编码器）
+  default_loras: []
+  # 例:
+  # default_loras:
+  #   - name: MOSS-Manga-Alpha-LoRA.safetensors
+  #     strength: 0.75
+
+  # MOSS-Image 专属能力配置
+  moss_use_json_layout: true            # 自动将多角色单格/整页分镜编译为 MOSS 原生 JSON + abs_centralized yxyx BBox
+  moss_skip_neg_layer: 22               # 负向引导跳过第 22 层（SkipLayerGuidanceDiTSimple；无节点时自动跳过）
+  moss_edit_node_mode: auto             # auto（ComfyUI >= 0.49 优先原生 TextEncodeMOSSImageEdit，旧版自动回落 Ostris-Edit） | native | ostris_edit | none
+  moss_edit_format: auto                # auto（CharRef/ai-toolkit LoRA 走 ai-toolkit，官方 Edit LoRA 走 Moss-Image-Edit）
+  moss_kv_cache: true                   # 启用 KV-Cache 隔离参考帧加速（单次 t=0 预计算 ref_kv）
+  moss_charref_lora: moss_image_charref_v2.safetensors
+  moss_charref_strength: 0.90
+  moss_image_strength: 1.0              # 原生 TextEncodeMOSSImageEdit 视觉参考权重（1.0 为训练平衡值，宽幅单人格不复刻分身）
+  moss_charref_crop_single_view: true   # 多视图三/四面设定表按景别自动裁取单视角（中近景取高细节3/4特写，全景取正面全身），杜绝背景分身
+  moss_depth_control_lora: moss_image_color_depth_control.safetensors  # comic2manga 深度结构锁定（与 CharRef v2 原生叠加：深度锁构图 + CharRef 锁角色一致性！）
+  moss_depth_control_strength: 0.72
+  moss_depth_control_end: 0.62
+  moss_edit_lora: moss_image_edit_lora_rank_64_bf16.safetensors        # 官方 OpenMOSS Edit LoRA（用于局部精修 edit 模式）
+  moss_edit_strength: 0.90
+  moss_clean_source_bubbles: true       # comic2manga 重绘前自动预擦除原漫对白气泡与旁白框，防止深度图复刻旧气泡轮廓
+  moss_control_strength: 0.85
+  moss_control_loras: {}                # 可选额外 Control LoRA 映射（如 lineart/canny/dwpose）
+  # 例:
+  # moss_control_loras:
+  #   lineart: moss_control_lineart.safetensors
+  #   depth: moss_control_depth.safetensors
+  #   canny: moss_control_canny.safetensors
+  #   dwpose: moss_control_dwpose.safetensors
+
+  # 本地 BiRefNet 前景人物扣像（驱动避脸嵌字、热血破框与彩漫背景虚化焦点引导）
+  extract_fg_masks: true
+  fg_mask_model: birefnet.safetensors
+
+  # 可选动漫超分
+  upscale_model: ""
+  upscale_target_scale: 1.0
+
+  batch_concurrency: 1
+  timeout_seconds: 420
+
+llm:
+  provider: openai_compat
+  base_url: http://127.0.0.1:11434/v1
+  text_model: qwen2.5:14b
+  vision_model: qwen2.5vl:7b
+  auth:
+    mode: none
+
+desu:
+  server_url: http://127.0.0.1:8765
+  auto_export_project: true
+  embed_reference_sheets: true
+
+max_qa_rounds: 0
+qa_pass_threshold: 8.0
+

@@ -1,0 +1,35 @@
+[project]
+name = "mangaflow-studio"
+version = "1.0.0"
+description = "MangaFlowStudio — Commercial-grade Headless-First Desktop Manga Creation Studio (ComfyUI + AGY + External API + MCP/CLI)"
+requires-python = ">=3.11"
+dependencies = [
+    "aiohttp>=3.10.0",
+    "certifi>=2024.0.0",
+    "pydantic>=2.7.0",
+    "pillow>=10.4.0",
+    "numpy>=1.26.0",
+    "pyyaml>=6.0.1",
+    "pywebview>=5.3.0; sys_platform == 'win32'",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[project.scripts]
+mangaflow-studio-daemon = "mangaflow_studio_core.daemon:main"
+mangaflow-studio-ctl = "mangaflow_studio_core.ctl:main"
+mangaflow-studio-mcp = "mangaflow_studio_core.mcp_server:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["mangaflow_studio_core"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "--basetemp=.pytest_tmp"

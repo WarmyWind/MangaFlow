@@ -1,0 +1,31 @@
+[project]
+name = "mangaflow"
+version = "1.0.0"
+description = "Universal professional manga generation & redraw workflow engine (Nano Banana + ComfyUI + Manga Editor Desu backbone)"
+requires-python = ">=3.10"
+dependencies = [
+    "pillow>=10.4.0",
+    "numpy>=1.26.0",
+    "pydantic>=2.7.0",
+    "pyyaml>=6.0.1",
+    "aiohttp>=3.9.5",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[project.scripts]
+mangaflow = "mangaflow.cli:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["mangaflow"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "--basetemp=.pytest_tmp"

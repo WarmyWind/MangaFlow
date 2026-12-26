@@ -1,0 +1,25 @@
+[package]
+name = "mangaflow-studio-desktop"
+version = "2.0.0"
+description = "MangaFlowStudio 2100 Edition Native Desktop Shell (Tauri 2 + PyInstaller Python Core Daemon Sidecar)"
+authors = ["MangaFlowStudio"]
+edition = "2021"
+rust-version = "1.85"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rfd = "0.15"
+ureq = { version = "2.12", default-features = false, features = ["json"] }
+base64 = "0.22"
+
+[profile.release]
+panic = "abort"
+codegen-units = 1
+lto = true
+opt-level = "s"
+strip = true

@@ -1,0 +1,19 @@
+{
+  "mcpServers": {
+    "mangaflow-studio": {
+      "command": "uv",
+      "args": [
+        "run",
+        "--project",
+        "/path/to/MangaFlow/MangaFlowStudio",
+        "python",
+        "-m",
+        "mangaflow_studio_core.mcp_server"
+      ],
+      "cwd": "/path/to/MangaFlow/MangaFlowStudio",
+      "env": {
+        "PYTHONPATH": "/path/to/MangaFlow/MangaFlowStudio"
+      }
+    }
+  }
+}

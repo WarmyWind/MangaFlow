@@ -1,0 +1,111 @@
+# MangaFlow 通用漫画生成与重绘工作流配置模板
+# 支持:
+#   1) Google Vertex AI + gcloud_adc 零 API Key OAuth（见下方注释与 config.google_oauth.yaml）
+#   2) Google Nano Banana (Interactions API / generateContent / 代理 / CLI Hook)
+#   3) 本地或 RunPod ComfyUI (Anima / SDXL / Flux + LoRA + ControlNet + 24G 显存调度)
+#   4) OpenAI-Compatible 云端生图 & 多模态 LLM
+
+active_image_provider: nano_banana      # 可选: nano_banana | comfyui | openai_compat
+fallback_image_provider: none           # 可选: none | comfyui | nano_banana | openai_compat
+
+nano_banana:
+  # protocol 可选:
+  #   - vertex_ai        : Vertex AI REST（推荐零 API Key Google OAuth 订阅，配合 auth.mode: gcloud_adc）
+  #   - interactions     : Gemini Interactions API (/v1beta/interactions, 最多14张参考图+分组关系, 与 manga-editor-desu 一致)
+  #   - generate_content : Gemini REST generateContent (支持 API Key 与 gcloud OAuth 认证)
+  #   - openai_compat    : 第三方订阅/中转代理网关
+  #   - external_hook    : 调用本机自定义 CLI / Agent 订阅脚本
+  protocol: interactions
+  base_url: https://generativelanguage.googleapis.com/v1beta
+  model: gemini-3.1-flash-image         # 推荐: gemini-3.1-flash-image (Nano Banana 2) 或 gemini-3-pro-image (Pro)
+  image_size: "1K"                      # 1K | 2K | 4K (Lite 仅支持 1K)
+  max_references: 10
+  describe_references_in_prompt: true
+  concurrency: 1                        # Vertex AI / OAuth 推荐设为 1 并配合 min_request_interval_seconds 避免 429
+  min_request_interval_seconds: 5.0
+  timeout_seconds: 240
+  vertex_project: ""                    # protocol=vertex_ai 时填写 GCP Project ID（留空则自动读 gcloud config project）
+  vertex_location: global               # Vertex AI 区域，gemini-3.1-flash-image 推荐使用 global
+  billing_project: ""                   # 使用 gcloud_adc 订阅 OAuth 时可选填写配额计费 GCP Project ID
+  external_hook_cmd: ""                 # protocol=external_hook 时填写命令模板, 支持 {request_json} {output_path}
+  auth:
+    # mode 可选: api_key | bearer_token | gcloud_adc | none
+    # 零 API Key Google OAuth 示例:
+    #   protocol: vertex_ai
+    #   vertex_project: your-gcp-project-id
+    #   vertex_location: global
+    #   auth:
+    #     mode: gcloud_adc
+    mode: api_key
+    api_key: ""
+    api_key_env: GEMINI_API_KEY
+    bearer_token: ""
+    bearer_token_env: GOOGLE_OAUTH_ACCESS_TOKEN
+
+comfyui:
+  base_url: http://127.0.0.1:8088
+  architecture: anima                   # anima | sdxl | flux | custom
+  unet_name: oneObsessionBranch_matureAnimaV1.safetensors
+  clip_name: qwen_3_06b_base.safetensors
+  clip_type: qwen_image
+  clip_device: default                  # 24GB 显卡用 default(CUDA)；<=12GB 可改 cpu
+  vae_name: qwen_image_vae.safetensors
+  steps: 28
+  cfg: 4.5
+  sampler_name: er_sde
+  scheduler: simple
+  vae_tiled: false
+  vae_tile_size: 512
+  default_loras: []                     # 例: [{name: "Anima/画风/dungeon_squad_style_anima_v1.safetensors", strength: 0.5}]
+  anima_lllite_model: anima-lllite-any-test-like-v2.safetensors
+  anima_lllite_strength: 0.78
+  anima_lllite_end_percent: 0.78
+  redraw_strategy: auto                 # auto | lllite | i2i | lllite_i2i | controlnet
+  artist_mixer_chain: ""                # 可选 Anima-Artist-Mixer 画师混合串，锁定跨格画风
+  controlnet_lineart_model: ""          # SDXL/Flux 传统 ControlNet 模型名（Anima 请用 anima_lllite_model）
+  controlnet_strength: 0.72
+  manage_vram_with_xinference: false    # 24G单卡共用 Qwen3.8 + ComfyUI 时设为 true
+  xinference_url: http://127.0.0.1:19997
+  xinference_model_uid: qwen3.8-27b-uncensored
+  xinference_reload_cmd: ""
+  batch_concurrency: 1
+  timeout_seconds: 300
+
+openai_image:
+  base_url: https://api.openai.com/v1
+  model: gpt-image-1
+  quality: high
+  concurrency: 2
+  auth:
+    mode: api_key
+    api_key_env: OPENAI_API_KEY
+
+llm:
+  # provider 可选: vertex_ai | gemini | openai_compat | xinference | ollama | cli_codex | cli_gemini
+  # 零 API Key Google OAuth 示例:
+  #   provider: vertex_ai
+  #   text_model: gemini-3.1-pro-preview
+  #   vision_model: gemini-3-flash-preview
+  #   vertex_project: your-gcp-project-id
+  #   vertex_location: global
+  #   auth:
+  #     mode: gcloud_adc
+  provider: gemini
+  base_url: https://generativelanguage.googleapis.com/v1beta
+  text_model: gemini-2.5-flash
+  vision_model: gemini-2.5-flash
+  vertex_project: ""
+  vertex_location: global
+  temperature: 0.5
+  max_tokens: 16384
+  auth:
+    mode: api_key
+    api_key_env: GEMINI_API_KEY
+
+desu:
+  server_url: http://127.0.0.1:8765
+  auto_export_project: true
+  embed_reference_sheets: true
+
+max_qa_rounds: 2
+qa_pass_threshold: 8.0

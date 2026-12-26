@@ -1,0 +1,63 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "MangaFlowStudio",
+  "version": "2.0.0",
+  "identifier": "com.mangaflow.studio",
+  "build": {
+    "frontendDist": "../desktop/splash"
+  },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [
+      {
+        "label": "main",
+        "title": "MangaFlowStudio 2.0 — 商业级 AI 漫画与动态漫画工作台",
+        "width": 1480,
+        "height": 920,
+        "minWidth": 1120,
+        "minHeight": 720,
+        "resizable": true,
+        "center": true,
+        "backgroundColor": "#080a10"
+      }
+    ],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["nsis", "msi"],
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.ico",
+      "icons/icon.png"
+    ],
+    "externalBin": [
+      "binaries/mangaflow-daemon"
+    ],
+    "publisher": "MangaFlowStudio",
+    "shortDescription": "商业级 AI 漫画创作与动态漫画桌面工作台 (2100 Edition)",
+    "longDescription": "MangaFlowStudio 2.0 是一款开箱即用的商业级 AI 漫画创作与动态漫画桌面工作台，内置本地核心引擎、ComfyUI 与云端双引擎管线、原作全彩重绘、智能分镜排版、多语言配音与零显存动态漫画 MP4 导出。",
+    "category": "GraphicsAndDesign",
+    "windows": {
+      "webviewInstallMode": {
+        "type": "downloadBootstrapper"
+      },
+      "nsis": {
+        "installMode": "currentUser",
+        "languages": ["SimpChinese", "English"],
+        "displayLanguageSelector": true,
+        "installerIcon": "icons/icon.ico",
+        "headerImage": "icons/nsis-header.bmp",
+        "sidebarImage": "icons/nsis-sidebar.bmp",
+        "compression": "lzma"
+      },
+      "wix": {
+        "language": "zh-CN"
+      }
+    }
+  }
+}

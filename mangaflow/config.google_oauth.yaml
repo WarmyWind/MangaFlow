@@ -1,0 +1,39 @@
+# MangaFlow Google OAuth (Vertex AI) Production Configuration
+# Uses active `gcloud auth login` / ADC OAuth Bearer token — zero API keys required.
+
+active_image_provider: nano_banana
+fallback_image_provider: none
+
+nano_banana:
+  protocol: vertex_ai
+  model: gemini-3.1-flash-image
+  image_size: 1K
+  vertex_project: your-gcp-project-id   # 替换为你的 GCP Project ID（留空则自动读取 gcloud config project）
+  vertex_location: global
+  auth:
+    mode: gcloud_adc
+  max_references: 10
+  describe_references_in_prompt: true
+  concurrency: 1
+  min_request_interval_seconds: 5.0
+  timeout_seconds: 180
+
+llm:
+  provider: vertex_ai
+  text_model: gemini-3.1-pro-preview
+  vision_model: gemini-3-flash-preview
+  vertex_project: your-gcp-project-id   # 替换为你的 GCP Project ID（留空则自动读取 gcloud config project）
+  vertex_location: global
+  auth:
+    mode: gcloud_adc
+  timeout_seconds: 240
+  temperature: 0.45
+  max_tokens: 16384
+
+desu:
+  server_url: http://127.0.0.1:8765
+  auto_export_project: true
+  embed_reference_sheets: true
+
+max_qa_rounds: 2
+qa_pass_threshold: 8.3

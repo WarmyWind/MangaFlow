@@ -1,0 +1,75 @@
+# ============================================================
+# MangaFlow & MangaFlowStudio — Root .gitignore
+# ============================================================
+
+# --- Python / uv / pytest ---
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.egg-info/
+.eggs/
+.venv/
+venv/
+env/
+.pytest_cache/
+.pytest_tmp*/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# --- Node.js / Vite Frontend ---
+node_modules/
+MangaFlowStudio/frontend/dist/
+*.tsbuildinfo
+npm-debug.log*
+pnpm-debug.log*
+
+# --- Rust / Tauri / PyInstaller Desktop Release Artifacts ---
+MangaFlowStudio/src-tauri/target/
+MangaFlowStudio/src-tauri/binaries/*.exe
+MangaFlowStudio/src-tauri/binaries/*.msi
+MangaFlowStudio/src-tauri/binaries/*.dll
+MangaFlowStudio/.build_pyinstaller/
+MangaFlowStudio/dist_release/
+*.spec.bak
+
+# --- Local Outputs, Generated Projects & External Source Works ---
+/mangaflow_outputs/
+/manga-editor-desu/
+/Team Aurora/
+/nonexistent_dir_xyz/
+/*.txt
+/*.pdf
+/*.mobi
+/*.azw
+/*.azw3
+/*.cbz
+/*.cbr
+/*.epub
+/*.zip
+
+# --- Internal Dev Scratchpads ---
+/mangaflow/COORDINATE.md
+
+# --- Secrets, Credentials & Local Overrides ---
+.env
+.env.*
+!.env.example
+config.local.yaml
+*.local.yaml
+*.pem
+*.key
+*.p12
+*.credentials
+
+# --- OS & IDE ---
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+*.swp
+*.swo
+

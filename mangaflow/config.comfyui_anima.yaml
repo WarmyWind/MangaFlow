@@ -1,0 +1,123 @@
+# MangaFlow 本地 ComfyUI Anima 职业级漫画生图配置
+# 适配本机 http://127.0.0.1:8088（RTX 3090 24GB 实测调优）
+#
+# 模型切换指南（将权重放入 <ComfyUI_DIR>/models/diffusion_models）：
+#   1) 商业漫画默认首选（推荐）:
+#        unet_name: oneObsessionBranch_matureAnimaV1.safetensors
+#        steps: 28 | cfg: 4.5 | sampler_name: er_sde | scheduler: simple  （~19s/格，成熟7.5头身比例+精细墨线）
+#   2) 极速预览/草稿模式（Turbo，2.2x 提速）:
+#        unet_name: anima_turboV11.safetensors
+#        steps: 10 | cfg: 1.5 | sampler_name: euler | scheduler: simple   （~9s/格，强网点高反差）
+#   3) 风格化/强排线模式（Aesthetic v1.1）:
+#        unet_name: anima_aesthetic_v11.safetensors
+#        steps: 28 | cfg: 4.5 | sampler_name: euler_ancestral | scheduler: sgm_uniform
+
+active_image_provider: comfyui
+fallback_image_provider: none
+
+comfyui:
+  base_url: http://127.0.0.1:8088
+  architecture: anima
+  unet_name: oneObsessionBranch_matureAnimaV1.safetensors
+  clip_name: qwen_3_06b_base.safetensors
+  clip_type: qwen_image
+  clip_device: default                  # 24GB 显卡直接放 CUDA；显存 <= 12GB 可改 cpu
+  vae_name: qwen_image_vae.safetensors
+  steps: 28
+  cfg: 4.5
+  sampler_name: er_sde
+  scheduler: simple
+  flow_shift: null                      # 可选填 3.0 启用 ModelSamplingAuraFlow
+  vae_tiled: false                      # 24GB 显卡关闭分块杜绝拼缝；<= 12GB 可设 true
+  vae_tile_size: 512
+
+  # 可选画风 LoRA（Anima 自动走 LoraLoaderModelOnly 保护 Qwen CLIP）
+  default_loras: []
+  # 例:
+  # default_loras:
+  #   - name: Anima\画风\dungeon_squad_style_anima_v1.safetensors
+  #     strength: 0.45
+
+  # 可选 ANIMA_BOOSTER 加速（需本机安装 ANIMA_BOOSTER 节点）
+  use_anima_booster: false
+  booster_sage_attention: disabled
+  booster_torch_compile: false
+  teacache_threshold: 0.0               # 设为 0.15 可启用 TeaCache v2 提速约 1.5x
+
+  # 可选 Anima-Artist-Mixer 跨格固定画师风格混合（避免 LLM 编码多画师串味）
+  artist_mixer_chain: ""                # 例: "wlop, ask (askzy)"
+  artist_mixer_strength: 0.85
+  artist_mixer_mode: adapter            # adapter（快速） | cross_attn
+  use_artist_mixer_for_style_tags: false
+
+  # Anima ControlNet-LLLite（用于 manga2manga 上色/精修/转黑白/2D转3D，自动抹除原图气泡并锁构图）
+  anima_lllite_model: anima-lllite-any-test-like-v2.safetensors
+  anima_lllite_node: auto               # auto | sdscripts | core
+  anima_lllite_strength: 0.78
+  anima_lllite_start_percent: 0.0
+  anima_lllite_end_percent: 0.78
+  anima_lllite_preprocessor: none       # none（直出最优） | manga_lineart | anime_lineart | canny | depth
+
+  # 智能重绘策略路由:
+  #   auto -> colorize/remaster/monochrome_ink/2d_to_3d 自动走 LLLite（零底色污染+强去气泡）；
+  #           3d_to_2d / edit 自动走洁净 VAE I2I（彻底消除 3D 气泡与塑料高光）
+  redraw_strategy: auto
+
+  # 多角色区域隔离条件（Anima 原生 5D ConditioningSetAreaPercentageVideo，杜绝双人/三人跨主体特征串染）
+  enable_regional_conditioning: true
+  regional_strength: 1.22
+
+  # Anima DiT 原生参考图+提示词双重人物一致性控制（支持单角色与双角色左右分栏顶条参考；零额外模型）
+  enable_visual_reference: true
+  visual_reference_strip_height: 288
+
+  # 可选 ArcAnima/ComfyUI-Anima-Ref-Adapter（Offset-RoPE 参考帧注入插件；安装节点与权重后填入模型名即可自动接管参考图注入）
+  anima_ref_adapter_model: ""           # 例: anima_ref_adapter_v2_r64.safetensors
+  anima_ref_guidance: 4.5
+  anima_ref_guidance_type: apg
+  anima_ref_megapixels: 1.0
+  anima_ref_start: 0.0
+  anima_ref_end: 0.85
+
+  # 自动在线快训角色微 LoRA（参考图三视图切分 -> 280 层 Rectified-Flow LoRA -> 区域 Hook LoRA + 参考图 + 提示词四重锁死！）
+  # 仅对跨格出现 >=2 次的核心角色自动触发，带内容哈希缓存（二次运行/续章 0 秒复用，远端 ComfyUI 自动优雅跳过）
+  auto_train_character_loras: true
+  char_lora_min_panels: 2
+  char_lora_rank: 16
+  char_lora_alpha: 16.0
+  char_lora_steps: 180                  # RTX 3090 约 ~110s/角色（支持缓存复用）
+  char_lora_lr: 0.0005
+  char_lora_resolution: 512
+  char_lora_strength: 0.85
+  char_lora_subdir: mangaflow
+  comfyui_dir: ""                       # 留空自动通过本地 /system_stats argv 发现（如 <ComfyUI_DIR>）
+  comfyui_python: ""                    # 留空自动发现 ComfyUI/.venv Python 解释器
+
+  # 本地 BiRefNet 前景人物扣像（~0.9s/格，零云端 VLM 驱动避脸嵌字、热血破框/出框与彩漫背景虚化焦点引导）
+  extract_fg_masks: true
+  fg_mask_model: birefnet.safetensors
+
+  # 可选动漫超分模型（需要高印分辨率时开启，如 upscale_target_scale: 1.5）
+  upscale_model: ""                     # 本机已安装: RealESRGAN_x4plus_anime_6B.pth
+  upscale_target_scale: 1.0
+
+  batch_concurrency: 1
+  timeout_seconds: 300
+
+# 如仅对已有 manifest.json 渲染（`mangaflow resume -c mangaflow/config.comfyui_anima.yaml --dir ... --no-qa`），
+# 全程零云端 LLM/生图费用；如需自动编剧/监修可按需配置本地 Ollama / Xinference 或云端 LLM。
+llm:
+  provider: openai_compat
+  base_url: http://127.0.0.1:11434/v1
+  text_model: qwen2.5:14b
+  vision_model: qwen2.5vl:7b
+  auth:
+    mode: none
+
+desu:
+  server_url: http://127.0.0.1:8765
+  auto_export_project: true
+  embed_reference_sheets: true
+
+max_qa_rounds: 0
+qa_pass_threshold: 8.0
