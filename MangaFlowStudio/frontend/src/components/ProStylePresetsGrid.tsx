@@ -76,6 +76,26 @@ export const BUILTIN_PRO_STYLE_PRESETS: ProStylePreset[] = [
   },
 ];
 
+const PRESET_ART_BY_ID: Record<string, string> = {
+  healing_watercolor_moss: '/art/preset_anime_watercolor.webp',
+  shonen_bw_screentone: '/art/preset_shonen_bw_ink.webp',
+  cyber_scifi_cinematic: '/art/preset_cyber_cinema.webp',
+  guofeng_ink_wash: '/art/preset_guofeng_ink.webp',
+  modern_webtoon_strip: '/art/preset_webtoon_color.webp',
+};
+
+const PRESET_ART_BY_STYLE: Record<string, string> = {
+  watercolor_romance: '/art/preset_anime_watercolor.webp',
+  watercolor_shojo: '/art/preset_anime_watercolor.webp',
+  monochrome_seinen: '/art/preset_shonen_bw_ink.webp',
+  shonen_action_ink: '/art/preset_shonen_bw_ink.webp',
+  full_color_anime: '/art/preset_cyber_cinema.webp',
+  cyberpunk_duotone: '/art/preset_cyber_cinema.webp',
+  guofeng_ink_wash: '/art/preset_guofeng_ink.webp',
+  webtoon_full_color: '/art/preset_webtoon_color.webp',
+  webtoon_color: '/art/preset_webtoon_color.webp',
+};
+
 const FONT_NAME_ZH: Record<string, string> = {
   chill_round: '寒蝉半圆体',
   lxgw_wenkai: '霞鹜文楷',
@@ -136,6 +156,7 @@ export const ProStylePresetsGrid: React.FC<ProStylePresetsGridProps> = ({
         const swatches = pr.palette && pr.palette.length >= 2 ? pr.palette : [grad[0], grad[1]];
         const pacingMin = pr.pacing_budget?.chars_per_page_min ?? 300;
         const pacingMax = pr.pacing_budget?.chars_per_page_max ?? 450;
+        const artUrl = PRESET_ART_BY_ID[pr.id] || PRESET_ART_BY_STYLE[pr.style_preset] || '';
 
         return (
           <button
@@ -153,16 +174,25 @@ export const ProStylePresetsGrid: React.FC<ProStylePresetsGridProps> = ({
                 : 'border-studio-border bg-studio-surface/70 hover:bg-studio-surface hover:border-studio-borderStrong'
             }`}
           >
-            {/* Visual Gradient Header Preview Strip */}
+            {/* Custom Illustrated Art Header Preview Strip */}
             <div
               className={`relative overflow-hidden px-3 py-2 flex items-start justify-between shrink-0 ${
-                spanFullCompact ? 'h-14 sm:h-auto sm:w-44' : 'h-14 w-full'
+                spanFullCompact ? 'h-20 sm:h-auto sm:w-48' : 'h-20 w-full'
               }`}
               style={{
                 background: `linear-gradient(130deg, ${grad[0]} 0%, ${grad[1]} 100%)`,
               }}
             >
-              <div className="absolute inset-0 bg-gradient-to-t from-black/55 via-black/15 to-transparent" />
+              {artUrl && (
+                <img
+                  src={artUrl}
+                  alt={pr.name}
+                  loading="lazy"
+                  draggable={false}
+                  className="absolute inset-0 w-full h-full object-cover transition-transform duration-500 ease-out group-hover:scale-105"
+                />
+              )}
+              <div className="absolute inset-0 bg-gradient-to-t from-black/65 via-black/20 to-black/25" />
               <span className="relative z-10 px-2 py-0.5 rounded-full bg-black/45 backdrop-blur-sm text-[10px] font-semibold text-white border border-white/15">
                 {pr.badge || '商业预设'}
               </span>

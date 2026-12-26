@@ -692,54 +692,97 @@ def _rel_asset_str(pdir: Path, path: Path) -> str:
         return str(path)
 
 
-def _rank_candidate_style_anchors(pdir: Path, manifest: dict[str, Any]) -> list[dict[str, Any]]:
-    """Score generated panels (0-VRAM CPU) to recommend crisp canonical 2D cel Master Style Anchors."""
-    panel_records: list[tuple[str, int, Path, dict[str, float]]] = []
-    for pg in sorted(manifest.get("pages") or [], key=lambda x: int(x.get("page") or 0)):
-        pg_num = int(pg.get("page") or 1)
-        for pnl in sorted(pg.get("panels") or [], key=lambda x: int(x.get("index_in_page") or 0)):
-            pid = str(pnl.get("id") or "")
+_FEATURE_FLOORS = {
+    "flat_cel": 0.08, "airbrush": 0.05, "ink_p95": 6.5, "dark_ink": 0.14,
+    "highlight_wash": 0.09, "sat_median": 0.09, "lab_l": 10.0,
+}
+
+
+def _style_distribution(fps: list[dict[str, float]]) -> tuple[dict[str, float], dict[str, float]]:
+    """Median absolute deviation resists a few washed-out or heavily painted frames."""
+    center, scales = {}, {}
+    for k, floor in _FEATURE_FLOORS.items():
+        values = np.asarray([fp[k] for fp in fps])
+        center[k] = float(np.median(values))
+        scales[k] = max(floor, 1.4826 * float(np.median(np.abs(values - center[k]))))
+    return center, scales
+
+
+def _analyze_style_panel(
+    pdir: Path, manifest: dict[str, Any], pg: dict[str, Any], pnl: dict[str, Any], path: Path,
+) -> dict[str, Any]:
+    from .visual_qa_agent import load_qa_image, measure_panel_quality
+
+    image = load_qa_image(path)
+    quality = measure_panel_quality(image, manifest=manifest, page=pg, panel=pnl, pdir=pdir)
+    fp = compute_image_style_fingerprint(image) if image is not None else {}
+    return {
+        "fp": fp, "quality": quality, "panel_id": pnl["id"], "page": int(pg.get("page") or 1),
+        "path": path, "rel_path": _rel_asset_str(pdir, path),
+        "thumb_url": f"{_file_url_for(pdir, path)}?t={path.stat().st_mtime_ns // 1_000_000}",
+        "image": image,
+    }
+
+
+def _rank_candidate_style_anchors(
+    pdir: Path, manifest: dict[str, Any], *, include_rejected: bool = False,
+) -> list[dict[str, Any]]:
+    """Automatic selection only sees eligible renders. The workbench can also display exclusions."""
+    records = []
+    for pg in manifest.get("pages") or []:
+        for pnl in pg.get("panels") or []:
+            pid = pnl.get("id")
             if not pid:
                 continue
-            rp = resolve_project_asset(pdir, pnl.get("image_path"), [pdir / "panels" / f"{pid}.png"])
-            if rp is None or not rp.is_file():
+            path = resolve_project_asset(pdir, pnl.get("image_path"), [pdir / "panels" / f"{pid}.png"])
+            if path is None:
                 continue
-            try:
-                fp = compute_image_style_fingerprint(rp)
-                panel_records.append((pid, pg_num, rp, fp))
-            except Exception:
-                continue
+            record = _analyze_style_panel(pdir, manifest, pg, pnl, path)
+            record.pop("image")
+            records.append(record)
+    return _rank_style_records(records, include_rejected=include_rejected)
 
-    if not panel_records:
-        return []
 
-    keys = ("flat_cel", "airbrush", "ink_p95", "dark_ink", "highlight_wash", "sat_median", "lab_l")
-    medians = {k: float(np.median([r[3][k] for r in panel_records])) for k in keys}
-    stds = {k: max(0.05, float(np.std([r[3][k] for r in panel_records]))) for k in keys}
+def _rank_style_records(records: list[dict[str, Any]], *, include_rejected: bool = False) -> list[dict[str, Any]]:
+    clean = [r["fp"] for r in records if not r["quality"]["defects"]]
+    if clean:
+        medians, stds = _style_distribution(clean)
+    candidates = []
+    for record in records:
+        fp = record["fp"]
+        excluded = [d["defect_type"] for d in record["quality"]["defects"]]
+        if excluded and not include_rejected:
+            continue
+        score = 0.0
+        if not excluded:
+            z_dist = math.sqrt(sum(((fp[k] - medians[k]) / stds[k]) ** 2 for k in medians) / len(medians))
+            quality_bonus = (fp["flat_cel"] * 12.0 - max(0.0, fp["airbrush"] - 0.20) * 40.0
+                             - max(0.0, fp["highlight_wash"] - 0.22) * 35.0)
+            score = max(10.0, min(99.5, round(92.0 - z_dist * 12.0 + quality_bonus * 0.5, 1)))
+        candidates.append({
+            "panel_id": record["panel_id"], "page": record["page"], "rel_path": record["rel_path"],
+            "url": record["thumb_url"], "style_signature": fp, "score": score,
+            "eligible": not excluded, "excluded_reasons": excluded,
+        })
+    return sorted(candidates, key=lambda c: (-c["score"], c["page"], c["panel_id"]))
 
-    candidates: list[dict[str, Any]] = []
-    for pid, pg_num, rp, fp in panel_records:
-        # Ideal canonical cel anchor: close to book median + strong flat_cel + low airbrush + low washout!
-        z_dist = math.sqrt(sum(((fp[k] - medians[k]) / stds[k]) ** 2 for k in keys) / len(keys))
-        quality_bonus = (
-            min(12.0, fp["flat_cel"] * 12.0)
-            - max(0.0, fp["airbrush"] - 0.20) * 40.0
-            - max(0.0, fp["highlight_wash"] - 0.22) * 35.0
-        )
-        score = max(10.0, min(99.5, round(92.0 - z_dist * 12.0 + quality_bonus * 0.5, 1)))
-        rel_p = _rel_asset_str(pdir, rp)
-        candidates.append(
-            {
-                "panel_id": pid,
-                "page": pg_num,
-                "rel_path": rel_p,
-                "url": f"{_file_url_for(pdir, rp)}?t={int(rp.stat().st_mtime * 1000)}",
-                "score": score,
-                "style_signature": fp,
-            }
-        )
-    candidates.sort(key=lambda x: (-float(x["score"]), int(x["page"]), x["panel_id"]))
-    return candidates
+
+def ensure_project_style_anchor(projects_dir: Path, project_id: str) -> dict[str, Any]:
+    """Pin a healthy representative once. Never replace an existing or disabled style lock."""
+    pdir = _resolve_project_dir(projects_dir, project_id)
+    with get_project_io_lock(project_id):
+        manifest = _read_json(pdir / "manifest.json")
+        if not isinstance(manifest, dict):
+            raise FileNotFoundError(f"manifest.json not found in {project_id}")
+        sb = load_project_style_bible(pdir, manifest)
+        if sb.get("master_style_anchor_path") or not sb.get("enable_style_anchor_ref"):
+            return sb
+        ranked = _rank_candidate_style_anchors(pdir, manifest)
+        if not ranked:
+            return sb
+        return update_project_style_lock(projects_dir, project_id, {
+            "master_style_anchor_path": ranked[0]["rel_path"],
+        })["style_bible"]
 
 
 def load_project_style_bible(pdir: Path, manifest: dict[str, Any] | None = None, wb_meta: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -792,10 +835,10 @@ def get_project_style_lock(projects_dir: Path, project_id: str) -> dict[str, Any
         raise FileNotFoundError(f"manifest.json not found in {project_id}")
     wb_meta = load_workbench_meta(pdir)
     sb = load_project_style_bible(pdir, manifest, wb_meta)
-    candidates = _rank_candidate_style_anchors(pdir, manifest)
+    candidates = _rank_candidate_style_anchors(pdir, manifest, include_rejected=True)
     # Strip internal signature from candidate list to match compact `#305` contract
     compact_cands = [
-        {k: c[k] for k in ("panel_id", "page", "rel_path", "url", "score")}
+        {k: c[k] for k in ("panel_id", "page", "rel_path", "url", "score", "eligible", "excluded_reasons")}
         for c in candidates[:10]
     ]
     return {
@@ -971,18 +1014,18 @@ def audit_project_style_coherence(projects_dir: Path, project_id: str) -> dict[s
             rp = resolve_project_asset(pdir, pnl.get("image_path"), [pdir / "panels" / f"{pid}.png"])
             if rp is None or not rp.is_file():
                 continue
-            try:
-                with Image.open(rp) as raw_im:
-                    rgb_im = raw_im.convert("RGB")
-                    fp = compute_image_style_fingerprint(rgb_im)
-                    fg_cached_p = pdir / "animatic_cache" / "layers" / f"{pid}_fg.png"
-                    fg_alpha_arr = None
-                    if fg_cached_p.is_file():
-                        with Image.open(fg_cached_p) as fim:
-                            fg_alpha_arr = np.asarray(fim.convert("RGBA"), dtype=np.uint8)[..., 3]
-                    trans = measure_foreground_translucency_bleed(rgb_im, fg_alpha_arr)
-            except Exception:
-                continue
+            record = _analyze_style_panel(pdir, manifest, pg, pnl, rp)
+            rgb_im = record.pop("image")
+            fg_cached_p = pdir / "animatic_cache" / "layers" / f"{pid}_fg.png"
+            fg_alpha_arr = None
+            if fg_cached_p.is_file():
+                try:
+                    with Image.open(fg_cached_p) as fim:
+                        fg_alpha_arr = np.asarray(fim.convert("RGBA"), dtype=np.uint8)[..., 3]
+                except (OSError, ValueError):
+                    pass  # A stale optional alpha cache cannot suppress auditing the render.
+            trans = (measure_foreground_translucency_bleed(rgb_im, fg_alpha_arr)
+                     if rgb_im is not None and min(rgb_im.size) >= 4 else {"translucency_score": 0.0})
 
             pmeta = panels_meta.get(pid) if isinstance(panels_meta.get(pid), dict) else {}
             neg_txt = str(pmeta.get("negative_prompt") or pnl.get("negative_prompt") or "").strip()
@@ -1007,12 +1050,7 @@ def audit_project_style_coherence(projects_dir: Path, project_id: str) -> dict[s
 
             panel_entries.append(
                 {
-                    "panel_id": pid,
-                    "page": pg_num,
-                    "path": rp,
-                    "rel_path": _rel_asset_str(pdir, rp),
-                    "thumb_url": f"{_file_url_for(pdir, rp)}?t={int(rp.stat().st_mtime * 1000)}",
-                    "fp": fp,
+                    **record,
                     "trans": trans,
                     "is_stripped_neg": is_stripped_neg,
                     "missing_male_neg": missing_male_neg,
@@ -1025,7 +1063,8 @@ def audit_project_style_coherence(projects_dir: Path, project_id: str) -> dict[s
         return {
             "ok": True,
             "project_id": project_id,
-            "coherence_score": 100.0,
+            "coherence_score": 0.0,
+            "status": "pending",
             "anchor_path": sb.get("master_style_anchor_path") or "",
             "panel_count": 0,
             "summary": {
@@ -1033,6 +1072,11 @@ def audit_project_style_coherence(projects_dir: Path, project_id: str) -> dict[s
                 "max_intra_page_jump": 0.0,
                 "p0_count": 0,
                 "p1_count": 0,
+                "source_compared_count": 0,
+                "mean_source_corr": None,
+                "source_structure_mismatch_count": 0,
+                "monochrome_color_bleed_count": 0,
+                "blank_or_low_entropy_panel_count": 0,
                 "stripped_neg_count": 0,
                 "ref_style_spread": ref_style_spread,
             },
@@ -1041,37 +1085,24 @@ def audit_project_style_coherence(projects_dir: Path, project_id: str) -> dict[s
         }
 
     # Resolve reference style center: Master Style Anchor if set, else book median
-    feat_keys = ("flat_cel", "airbrush", "ink_p95", "dark_ink", "highlight_wash", "sat_median", "lab_l")
+    feat_keys = tuple(_FEATURE_FLOORS)
+    # Defects should not redefine what is normal, even on a short page.
+    clean_fps = [e["fp"] for e in panel_entries if not e["quality"]["defects"]]
+    available = clean_fps or [e["fp"] for e in panel_entries if e["fp"]]
+    center, stds = _style_distribution(available or [dict.fromkeys(feat_keys, 0.0)])
     anchor_path_rel = str(sb.get("master_style_anchor_path") or "")
     anchor_fp = sb.get("style_signature") if (anchor_path_rel and isinstance(sb.get("style_signature"), dict) and sb["style_signature"]) else None
     if anchor_fp is None:
-        center = {k: float(np.median([e["fp"][k] for e in panel_entries])) for k in feat_keys}
-        # Also suggest best anchor rel_path for display
-        cands = _rank_candidate_style_anchors(pdir, manifest)
+        cands = _rank_style_records(panel_entries)
         if cands:
             anchor_path_rel = cands[0]["rel_path"]
     else:
-        center = {k: float(anchor_fp.get(k, np.median([e["fp"][k] for e in panel_entries]))) for k in feat_keys}
-
-    # Use sensible floor stds so synthetic uniform books don't blow up to Inf sigma!
-    floor_stds = {
-        "flat_cel": 0.08,
-        "airbrush": 0.05,
-        "ink_p95": 6.5,
-        "dark_ink": 0.14,
-        "highlight_wash": 0.09,
-        "sat_median": 0.09,
-        "lab_l": 10.0,
-    }
-    stds = {
-        k: max(floor_stds[k], float(np.std([e["fp"][k] for e in panel_entries])))
-        for k in feat_keys
-    }
+        center = {k: float(anchor_fp.get(k, center[k])) for k in feat_keys}
 
     # Compute per-panel drift sigma & intra-page sibling jump sigma
     by_page: dict[int, list[dict[str, Any]]] = {}
     for e in panel_entries:
-        vec = np.array([(e["fp"][k] - center[k]) / stds[k] for k in feat_keys], dtype=np.float32)
+        vec = np.array([(e["fp"].get(k, center[k]) - center[k]) / stds[k] for k in feat_keys], dtype=np.float32)
         e["z_vec"] = vec
         e["drift_sigma"] = round(float(np.sqrt(np.mean(vec * vec))), 2)
         by_page.setdefault(e["page"], []).append(e)
@@ -1081,7 +1112,7 @@ def audit_project_style_coherence(projects_dir: Path, project_id: str) -> dict[s
         for i in range(len(grp)):
             max_sib = 0.0
             for j in range(len(grp)):
-                if i == j:
+                if i == j or grp[j]["quality"]["defects"]:
                     continue
                 d_sib = float(np.sqrt(np.mean((grp[i]["z_vec"] - grp[j]["z_vec"]) ** 2)))
                 if d_sib > max_sib:
@@ -1094,10 +1125,11 @@ def audit_project_style_coherence(projects_dir: Path, project_id: str) -> dict[s
     p0_count = 0
     p1_count = 0
     for e in panel_entries:
-        fp = e["fp"]
+        fp = e["fp"] or center
         trans = e["trans"]
         ds = float(e["drift_sigma"])
-        flags: list[str] = []
+        findings = e["quality"]["defects"]
+        flags = [d["defect_type"] for d in findings]
 
         if fp["airbrush"] > max(0.24, center["airbrush"] + 1.5 * stds["airbrush"]):
             flags.append("airbrush_otome_drift")
@@ -1115,7 +1147,8 @@ def audit_project_style_coherence(projects_dir: Path, project_id: str) -> dict[s
             flags.append("intra_page_style_jump")
 
         is_p0 = bool(
-            trans.get("has_translucency_bleed")
+            any(d["priority"] == "P0" for d in findings)
+            or trans.get("has_translucency_bleed")
             or ds >= 1.90
             or ("airbrush_otome_drift" in flags and e["has_male_char"])
             or ("airbrush_otome_drift" in flags and "ref_portrait_mismatch" in flags)
@@ -1135,13 +1168,17 @@ def audit_project_style_coherence(projects_dir: Path, project_id: str) -> dict[s
                     "intra_page_jump": e["intra_page_jump"],
                     "severity": sev,
                     "flags": flags or ["style_signature_drift"],
-                    "metrics": {**fp, "translucency_score": trans["translucency_score"]},
+                    "metrics": {**e["fp"], **e["quality"]["metrics"], "translucency_score": trans["translucency_score"]},
+                    "diagnostics": [d["description"] for d in findings],
                     "thumb_url": e["thumb_url"],
                 }
             )
 
     outliers.sort(key=lambda o: (0 if o["severity"] == "P0" else 1, -float(o["drift_sigma"]), int(o["page"])))
     mean_drift = round(float(np.mean([e["drift_sigma"] for e in panel_entries])), 2)
+    quality_metrics = [e["quality"]["metrics"] for e in panel_entries]
+    source_corr = [m["source_corr"] for m in quality_metrics if m["source_status"] == "compared"]
+    defect_types = [d["defect_type"] for e in panel_entries for d in e["quality"]["defects"]]
     coherence_score = compute_coherence_score(
         mean_drift_sigma=mean_drift,
         p0_count=p0_count,
@@ -1162,6 +1199,13 @@ def audit_project_style_coherence(projects_dir: Path, project_id: str) -> dict[s
             "p0_count": p0_count,
             "p1_count": p1_count,
             "stripped_neg_count": stripped_neg_count,
+            "source_compared_count": len(source_corr),
+            "mean_source_corr": round(float(np.mean(source_corr)), 4) if source_corr else None,
+            "source_skipped_count": sum(m["source_status"] not in ("absent", "compared") for m in quality_metrics),
+            **{f"{code}_count": defect_types.count(code) for code in (
+                "source_structure_mismatch", "monochrome_color_bleed", "blank_or_low_entropy_panel",
+                "ai_baked_text_or_bubble", "corner_watermark_artifact", "source_aspect_drift",
+            )},
             "ref_style_spread": ref_style_spread,
         },
         "ref_sheets": ref_sheets_out,

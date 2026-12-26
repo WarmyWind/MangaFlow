@@ -41,6 +41,12 @@ export const BUILTIN_STARTER_STORIES: StarterStoryItem[] = [
   },
 ];
 
+const STARTER_STORY_ART: Record<string, string> = {
+  starter_healing_scifi: '/art/starter_rain_tram.webp',
+  starter_campus_youth: '/art/starter_summer_rooftop.webp',
+  starter_mystery_fantasy: '/art/starter_clocktower_mystery.webp',
+};
+
 interface StarterStoriesStripProps {
   stories?: StarterStoryItem[];
   selectedStoryId?: string;
@@ -63,31 +69,48 @@ export const StarterStoriesStrip: React.FC<StarterStoriesStripProps> = ({
         </span>
       </div>
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-        {list.slice(0, 3).map((st) => {
+        {list.slice(0, 3).map((st, idx) => {
           const active = selectedStoryId === st.id;
+          const artUrl =
+            STARTER_STORY_ART[st.id] ||
+            Object.values(STARTER_STORY_ART)[idx % 3];
           return (
             <button
               key={st.id}
               type="button"
               data-testid={`wizard-starter-story-${st.id}`}
               onClick={() => onSelectStory(st)}
-              className={`rounded-xl border text-left overflow-hidden transition flex flex-col ${
+              className={`group rounded-xl border text-left overflow-hidden transition flex flex-col ${
                 active
                   ? 'border-indigo-500 ring-2 ring-indigo-500/35 bg-studio-surface shadow-sm'
                   : 'border-studio-border bg-studio-surface/75 hover:bg-studio-surface hover:border-studio-borderStrong'
               }`}
             >
               <div
-                className="h-7 px-2 flex items-center justify-between text-[10px] font-semibold text-white"
+                className="relative h-14 px-2 py-1.5 flex items-start justify-between text-[10px] font-semibold text-white overflow-hidden"
                 style={{
                   background: `linear-gradient(125deg, ${st.cover_gradient[0]} 0%, ${st.cover_gradient[1]} 100%)`,
                 }}
               >
-                <span className="truncate">{st.genre}</span>
-                <Sparkles className="w-3 h-3 shrink-0 opacity-90" />
+                {artUrl && (
+                  <img
+                    src={artUrl}
+                    alt={st.title}
+                    loading="lazy"
+                    draggable={false}
+                    className="absolute inset-0 w-full h-full object-cover transition-transform duration-500 ease-out group-hover:scale-105"
+                  />
+                )}
+                <div className="absolute inset-0 bg-gradient-to-t from-black/70 via-black/25 to-black/20" />
+                <span className="relative z-10 px-1.5 py-0.5 rounded-full bg-black/45 backdrop-blur-sm border border-white/15 truncate">
+                  {st.genre.replace(/短篇$/, '')}
+                </span>
+                <Sparkles className="relative z-10 w-3 h-3 shrink-0 opacity-90 drop-shadow" />
               </div>
               <div className="p-2 space-y-0.5">
-                <div className="text-[11.5px] font-semibold text-studio-text truncate">{st.title}</div>
+                <div className="text-[11px] font-semibold text-studio-text leading-snug line-clamp-1" title={st.title}>
+                  {st.title}
+                </div>
                 <div className="text-[10px] text-studio-muted line-clamp-2 leading-snug">
                   {st.preview_hook}
                 </div>

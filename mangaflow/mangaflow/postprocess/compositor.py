@@ -30,7 +30,7 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-from PIL import Image, ImageDraw, ImageFilter, ImageFont
+from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
 
 from ..core.models import (
     BubbleKind,
@@ -1023,7 +1023,16 @@ def _tokenize_cjk_atomic(line: str) -> list[str]:
         elif line[i].isascii() and line[i].isalnum():
             # Keep contiguous ASCII words/numbers/model codes (e.g. BOSS, PK, v7, 8000, PR3-7150) together!
             j = i + 1
-            while j < n and (j - i) < 12 and line[j].isascii() and (line[j].isalnum() or line[j] in "%.-"):
+            while j < n:
+                if line[j].isascii() and line[j].isalnum():
+                    j += 1
+                elif (line[j] in ".-_:," and j + 1 < n
+                      and line[j + 1].isascii() and line[j + 1].isalnum()
+                      and (line[j] not in ",:" or (line[j - 1].isdigit() and line[j + 1].isdigit()))):
+                    j += 1
+                else:
+                    break
+            if j < n and line[j] == "%":
                 j += 1
             tokens.append(line[i:j])
             i = j
@@ -1038,44 +1047,31 @@ def _wrap_text_columns_vertical(text: str, max_chars_per_col: int) -> list[str]:
     norm = normalize_cjk_punctuation(text, is_cjk=_contains_cjk(text))
     raw_lines = [ln.strip() for ln in norm.split("\n") if ln.strip()]
     cols: list[str] = []
+    capacity = max(1, int(max_chars_per_col))
     for line in raw_lines:
-        if len(line) <= max_chars_per_col + 1:
-            cols.append(line)
-            continue
         tokens = _tokenize_cjk_atomic(line)
-        n_cols = math.ceil(len(line) / max_chars_per_col)
-        target = math.ceil(len(line) / n_cols)
-        cur = ""
-        for idx, tok in enumerate(tokens):
-            cur += tok
-            rem_tokens = tokens[idx + 1 :]
-            if not rem_tokens:
-                cols.append(cur)
-                cur = ""
-            elif len(cur) >= target:
-                next_tok = rem_tokens[0]
-                # Kinsoku: never allow forbidden punctuation at start of next column
-                if next_tok[0] in _KINSOKU_NO_START and next_tok not in ("……", "——"):
-                    continue
-                if len(rem_tokens) == 1 and rem_tokens[0][0] in _KINSOKU_NO_START:
-                    continue
-                cols.append(cur)
-                cur = ""
-        if cur:
-            cols.append(cur)
-
-    # Post-pass Kinsoku cleanup: fold orphan leading punctuation into previous column
-    merged: list[str] = []
-    for col in cols:
-        if merged and len(col) == 1 and col[0] in _KINSOKU_NO_START:
-            merged[-1] += col
-        elif merged and col and col[0] in _KINSOKU_NO_START and not col.startswith(("……", "——")):
-            merged[-1] += col[0]
-            if len(col) > 1:
-                merged.append(col[1:])
-        else:
-            merged.append(col)
-    return merged or [""]
+        cells = sum(_vertical_token_cells(t) for t in tokens)
+        target = min(capacity, math.ceil(cells / max(1, math.ceil(cells / capacity))) + 1)
+        current: list[str] = []
+        used = 0.0
+        for token in tokens:
+            cost = _vertical_token_cells(token)
+            hanging = token[0] in _KINSOKU_NO_START and token not in ("……", "——")
+            if current and used + cost > target and not hanging:
+                # Keep opening brackets with the following atom, closing punctuation
+                # with its preceding atom. An overlong code gets its own column.
+                split = len(current)
+                while split and current[split - 1] in "「『（《【〈〔":
+                    split -= 1
+                if split:
+                    cols.append("".join(current[:split]))
+                    current = current[split:]
+                    used = sum(_vertical_token_cells(t) for t in current)
+            current.append(token)
+            used += cost
+        if current:
+            cols.append("".join(current))
+    return cols or [""]
 
 
 def _wrap_text_lines_horizontal(text: str, max_chars_per_line: int) -> list[str]:
@@ -1175,7 +1171,7 @@ def _vertical_token_cells(tok: str) -> float:
         return 1.0
     if len(tok) >= 3 and tok.isascii() and tok[0].isalnum():
         # 90° clockwise rotated Latin word/number/code (e.g. BOSS, 8000, PR3-7150)
-        return max(1.8, len(tok) * 0.64)
+        return min(10.0, max(1.8, len(tok) * 0.64))
     return float(len(tok))
 
 
@@ -1209,6 +1205,26 @@ def _scaled_variant_font(
     except Exception:
         pass
     return font
+
+
+def draw_vertical_ascii_run(
+    image: Image.Image, token: str, font: ImageFont.ImageFont, fill: Any,
+    x: float, y: float, cell_width: float, span: float,
+) -> None:
+    """Use upright tate-chu-yoko for a pair, or one rotated run for longer codes."""
+    # Measure actual glyph bounds, including left bearings. Fit the whole run to
+    # exactly the span used by the wrapping and shell-measurement passes.
+    left, top, right, bottom = font.getbbox(token)
+    glyph = Image.new("RGBA", (max(1, right - left + 4), max(1, bottom - top + 4)))
+    ImageDraw.Draw(glyph).text((2 - left, 2 - top), token, font=font, fill=fill)
+    if len(token) > 2:
+        glyph = glyph.transpose(Image.Transpose.ROTATE_270)
+    glyph.thumbnail((max(1, round(cell_width * 0.96)), max(1, round(span * 0.96))), Image.Resampling.LANCZOS)
+    origin = (round(x - glyph.width / 2), round(y - glyph.height / 2))
+    if image.mode == "RGBA":
+        image.alpha_composite(glyph, origin)
+    else:
+        image.paste(glyph, origin, glyph)
 
 
 def _draw_vertical_text_block(
@@ -1294,39 +1310,16 @@ def _draw_vertical_text_block(
                 row_pos += 1.0
                 continue
 
-            if len(tok) == 2 and tok.isascii() and tok.isalnum():
-                y_center = top_y + row_pos * char_step + font_size * 0.52
-                draw.text((x_center, y_center), tok, font=tcy_font, fill=fill, anchor="mm")
-                row_pos += 1.0
-                continue
-
-            # 6) 3+ char ASCII word/number (e.g. BOSS, PR3, 8000) -> 90° clockwise rotated vertical run!
-            if len(tok) >= 3 and tok.isascii() and tok[0].isalnum():
+            if len(tok) >= 2 and tok.isascii() and tok[0].isalnum():
                 cells = _vertical_token_cells(tok)
-                span_h = cells * char_step
-                y_mid = top_y + (row_pos + cells * 0.5) * char_step
-                tile_w = max(int(font_size * len(tok) * 0.95), int(font_size * 2.5))
-                tile_h = int(font_size * 1.6)
-                tile = Image.new("RGBA", (tile_w, tile_h), (0, 0, 0, 0))
-                td = ImageDraw.Draw(tile)
-                td.text((tile_w / 2.0, tile_h / 2.0), tok, font=rot_word_font, fill=fill, anchor="mm")
-                rot = tile.rotate(-90, resample=Image.Resampling.BICUBIC, expand=True)
-                bb = rot.getbbox()
-                if bb:
-                    crop = rot.crop(bb)
-                    cw_g, ch_g = crop.size
-                    if ch_g > span_h * 0.96:
-                        sc = (span_h * 0.94) / max(ch_g, 1)
-                        crop = crop.resize((max(1, int(round(cw_g * sc))), max(1, int(round(ch_g * sc)))), Image.Resampling.LANCZOS)
-                        cw_g, ch_g = crop.size
-                    overlay_layer.alpha_composite(
-                        crop,
-                        (int(round(x_center - cw_g / 2.0)), int(round(y_mid - ch_g / 2.0))),
-                    )
+                draw_vertical_ascii_run(
+                    overlay_layer, tok, tcy_font if len(tok) == 2 else rot_word_font,
+                    fill, x_center, top_y + (row_pos + cells * 0.5) * char_step,
+                    font_size, cells * char_step,
+                )
                 row_pos += cells
                 continue
 
-            # 7) Single character (rotated CJK bracket or upright glyph)
             ch = tok
             y_center = top_y + row_pos * char_step + font_size * 0.52
             if ch in _VERTICAL_ROTATE_90_CHARS:
@@ -1618,7 +1611,7 @@ def _measure_bubble_box(
     lines: list[str] = []
     font = resolve_font(custom_font, font_list, fs, weight=vf_weight)
     bw = bh = float(fs * 3)
-    for _shrink in range(5):
+    while True:
         font = resolve_font(custom_font, font_list, fs, weight=vf_weight)
         if orient == TextOrientation.VERTICAL:
             max_chars_col = max(5, min(12, int(max_bh / (fs * 1.22))))
@@ -1643,9 +1636,10 @@ def _measure_bubble_box(
 
         bw = text_w + pad_x * 2
         bh = text_h + pad_y * 2
-        if bw <= max_bw * 1.15 and bh <= max_bh * 1.15:
+        # Never report a smaller fs than the font and bounds actually measured.
+        if (bw <= max_bw * 1.1 and bh <= max_bh * 1.1) or fs <= 7 * scale:
             break
-        fs = max(14 * scale, int(fs * 0.86))
+        fs = max(7 * scale, int(fs * 0.9))
 
     outer_mult = 1.24 if item.kind == BubbleKind.SHOUT else (1.14 if item.kind == BubbleKind.THOUGHT else 1.03)
     margin_in = max(16, style.border_width * 4) * scale
@@ -1972,6 +1966,19 @@ def _render_sfx_image(
     return tmp.crop(crop_bb) if crop_bb else tmp
 
 
+TITLE_BAND = 0.17
+
+
+def reserve_title_band(art: Image.Image, size: tuple[int, int], *, bottom: bool = False) -> Image.Image:
+    """Keep every pixel of the illustration outside the lettering strip, even for a high face."""
+    w, h = size
+    band = round(h * TITLE_BAND)
+    fitted = ImageOps.contain(art, (w, max(1, h - band)), Image.Resampling.LANCZOS)
+    page = Image.new(art.mode, size, "white")
+    page.paste(fitted, ((w - fitted.width) // 2, (0 if bottom else band) + (h - band - fitted.height) // 2))
+    return page
+
+
 def _render_cover_title(
     overlay_layer: Image.Image,
     panel: PanelSpec,
@@ -1992,6 +1999,13 @@ def _render_cover_title(
     tlines = [ln.strip() for ln in norm_text.split("\n") if ln.strip()] or [norm_text]
 
     # Bottom cover tagline / pull-quote (`pos.y >= 0.65`) -> sleek translucent dark editorial obi ribbon (<= 82% width)!
+    if panel.role == PanelRole.COVER:
+        bottom = item.pos[1] >= 0.65
+        cx = (px + pw * 0.5) * scale
+        cy = (py + ph * (1.0 - TITLE_BAND / 2 if bottom else TITLE_BAND / 2)) * scale
+        orient = TextOrientation.HORIZONTAL
+        fs = max(1, min(fs, int(ph * scale * TITLE_BAND / (1.65 * len(tlines))),
+                        int(pw * scale * 0.79 / max(1, max(map(len, tlines))))))
     if item.pos[1] >= 0.65 and orient == TextOrientation.HORIZONTAL:
         sub_fs = min(fs, int(round(30 * page_scale * scale)))
         max_rib_w = pw * scale * 0.80
@@ -2370,7 +2384,16 @@ def compose_page(page: PageSpec, style: StyleSpec, output_path: str | Path) -> s
             rw, rh = max(1, int(round(max(xs) - rx))), max(1, int(round(max(ys) - ry)))
 
         mask = Image.new("L", (W * SS, H * SS), 0)
-        ImageDraw.Draw(mask).polygon(poly_hi, fill=255)
+        # PIL draws the last point inclusively. Image crops use exclusive right/bottom.
+        box_hi = (rx * SS, ry * SS, (rx + rw) * SS - 1, (ry + rh) * SS - 1)
+        rectangular = len(poly) == 4 and all(
+            min(abs(x - rx), abs(x - rx - rw)) < 1 and min(abs(y - ry), abs(y - ry - rh)) < 1
+            for x, y in poly
+        )
+        if rectangular:
+            ImageDraw.Draw(mask).rectangle(box_hi, fill=255)
+        else:
+            ImageDraw.Draw(mask).polygon(poly_hi, fill=255)
         panel_masks[panel.id] = mask
 
         is_full_page_bleed = (
@@ -2383,14 +2406,14 @@ def compose_page(page: PageSpec, style: StyleSpec, output_path: str | Path) -> s
             if eff_color_mode == ColorMode.MONOCHROME:
                 raw_art = normalize_monochrome_image(raw_art, print_grain=True, grain_strength=3.0)
             art = raw_art.convert("RGBA")
-            fitted = smart_cover_crop_resize(
-                art,
-                rw * SS,
-                rh * SS,
-                polygon=poly,
-                rect=(rx, ry, rw, rh),
-                has_characters=(panel.role != PanelRole.SCENERY),
-            )
+            title = next((t for t in panel.texts if t.kind == BubbleKind.TITLE), None)
+            if panel.role == PanelRole.COVER and title:
+                fitted = reserve_title_band(art, (rw * SS, rh * SS), bottom=title.pos[1] >= 0.65)
+            else:
+                fitted = smart_cover_crop_resize(
+                    art, rw * SS, rh * SS, polygon=poly, rect=(rx, ry, rw, rh),
+                    has_characters=(panel.role != PanelRole.SCENERY),
+                )
             aligned_fg_mask: Image.Image | None = None
             if panel.fg_mask_path and Path(panel.fg_mask_path).is_file():
                 aligned_fg_mask = _align_fg_mask_to_panel(
@@ -2449,7 +2472,19 @@ def compose_page(page: PageSpec, style: StyleSpec, output_path: str | Path) -> s
         else:
             border_draw = ImageDraw.Draw(canvas_hi)
             bw = max(2, style.border_width * SS)
-            border_draw.line(poly_hi + [poly_hi[0]], fill=(15, 15, 15, 255), width=bw, joint="curve")
+            if panel.bleed:
+                # A bleed panel has no outer ink border on the trimmed page edge; only draw inner divider edges.
+                for a, b in zip(poly_hi, poly_hi[1:] + poly_hi[:1]):
+                    if (
+                        (a[0] == b[0] and a[0] in (0, W * SS))
+                        or (a[1] == b[1] and a[1] in (0, H * SS))
+                    ):
+                        continue
+                    border_draw.line([a, b], fill=(15, 15, 15, 255), width=bw)
+            elif rectangular:
+                border_draw.rectangle(box_hi, outline=(15, 15, 15, 255), width=bw)
+            else:
+                border_draw.line(poly_hi + [poly_hi[0]], fill=(15, 15, 15, 255), width=bw, joint="curve")
 
     # 1.5) Render dynamic subject pop-outs ("破框") AFTER panel borders and BEFORE speech bubbles/SFX!
     for pop_art, pop_mask, p_mask_full, rx, ry, rw, rh in pop_out_candidates:
@@ -2498,6 +2533,8 @@ def compose_page(page: PageSpec, style: StyleSpec, output_path: str | Path) -> s
 
     out = Path(output_path)
     out.parent.mkdir(parents=True, exist_ok=True)
+    if eff_color_mode == ColorMode.MONOCHROME:
+        final_rgb = final_rgb.convert("L").convert("RGB")
     final_rgb.save(out, format="PNG")
     final_rgb.close()
     overlay_hi.close()

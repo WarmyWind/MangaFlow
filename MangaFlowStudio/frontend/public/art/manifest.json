@@ -1,0 +1,85 @@
+{
+  "version": "2.0.0",
+  "assets": [
+    {
+      "filename": "preset_anime_watercolor.webp",
+      "url": "/art/preset_anime_watercolor.webp",
+      "width": 640,
+      "height": 320,
+      "bytes": 82354,
+      "usage": "Pro Style Preset Card — 日漫治愈全彩手绘水彩"
+    },
+    {
+      "filename": "preset_shonen_bw_ink.webp",
+      "url": "/art/preset_shonen_bw_ink.webp",
+      "width": 640,
+      "height": 320,
+      "bytes": 90216,
+      "usage": "Pro Style Preset Card — 热血少年黑白网点漫"
+    },
+    {
+      "filename": "preset_cyber_cinema.webp",
+      "url": "/art/preset_cyber_cinema.webp",
+      "width": 640,
+      "height": 320,
+      "bytes": 83892,
+      "usage": "Pro Style Preset Card — 赛博科幻霓虹漫"
+    },
+    {
+      "filename": "preset_guofeng_ink.webp",
+      "url": "/art/preset_guofeng_ink.webp",
+      "width": 640,
+      "height": 320,
+      "bytes": 81606,
+      "usage": "Pro Style Preset Card — 国风清透水墨"
+    },
+    {
+      "filename": "preset_webtoon_color.webp",
+      "url": "/art/preset_webtoon_color.webp",
+      "width": 640,
+      "height": 320,
+      "bytes": 58594,
+      "usage": "Pro Style Preset Card — 现代条漫全彩畅读"
+    },
+    {
+      "filename": "launchpad_book_cover.webp",
+      "url": "/art/launchpad_book_cover.webp",
+      "width": 540,
+      "height": 760,
+      "bytes": 40400,
+      "usage": "2100 Launchpad 3D Holographic Book Default Cover"
+    },
+    {
+      "filename": "starter_rain_tram.webp",
+      "url": "/art/starter_rain_tram.webp",
+      "width": 480,
+      "height": 240,
+      "bytes": 53238,
+      "usage": "Starter Story Card — 雨夜电车的旧发条"
+    },
+    {
+      "filename": "starter_summer_rooftop.webp",
+      "url": "/art/starter_summer_rooftop.webp",
+      "width": 480,
+      "height": 240,
+      "bytes": 43526,
+      "usage": "Starter Story Card — 夏末天台的第七张谱"
+    },
+    {
+      "filename": "starter_clocktower_mystery.webp",
+      "url": "/art/starter_clocktower_mystery.webp",
+      "width": 480,
+      "height": 240,
+      "bytes": 49344,
+      "usage": "Starter Story Card — 雾港钟楼的倒转指针"
+    },
+    {
+      "filename": "empty_studio_hero.webp",
+      "url": "/art/empty_studio_hero.webp",
+      "width": 960,
+      "height": 420,
+      "bytes": 94114,
+      "usage": "Empty Canvas / Studio Welcome Hero Banner"
+    }
+  ]
+}

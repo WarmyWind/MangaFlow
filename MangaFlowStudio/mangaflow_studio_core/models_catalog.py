@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 from pathlib import Path
 from typing import Any
 
@@ -267,6 +268,15 @@ def get_templates_catalog() -> list[dict[str, Any]]:
         return []
 
 
+_WORKSPACE_DOCUMENT = re.compile(
+    r"^(?:readme|handoff|licen[cs]e|copying|changelog|trial[_ -]?report|"
+    r"(?:agents?|claude|gemini|contributing|code_of_conduct|security|notice|authors|"
+    r"requirements|constraints|install|release[_ -]?notes|roadmap|todo|debug|"
+    r"pull_request_template|issue_template|test[_ -]?report|implementation[_ -]?plan)(?:$|[. _-]))",
+    re.IGNORECASE,
+)
+
+
 def discover_workspace_sources() -> dict[str, list[dict[str, Any]]]:
     """Discover sample novels (.txt/.md) and reference comics (.pdf/.mobi/.cbz/.epub/dirs) in workspace root."""
     novels: list[dict[str, Any]] = []
@@ -281,7 +291,16 @@ def discover_workspace_sources() -> dict[str, list[dict[str, Any]]]:
         "mangaflow",
         "mangaflow_outputs",
         "manga-editor-desu",
-        "MangaFlowStudio",
+        "mangaflowstudio",
+        "mangaflow-review",
+        "docs",
+        "node_modules",
+        "build",
+        "dist",
+        "tmp",
+        "temp",
+        "outputs",
+        "__pycache__",
         "hermes_workspace",
         "nonexistent_dir_xyz",
     }
@@ -291,7 +310,7 @@ def discover_workspace_sources() -> dict[str, list[dict[str, Any]]]:
             continue
         if item.is_file():
             ext = item.suffix.lower()
-            if ext in novel_exts:
+            if ext in novel_exts and not _WORKSPACE_DOCUMENT.match(item.stem):
                 novels.append(
                     {
                         "name": item.name,
@@ -309,7 +328,8 @@ def discover_workspace_sources() -> dict[str, list[dict[str, Any]]]:
                         "kind": ext.lstrip("."),
                     }
                 )
-        elif item.is_dir() and item.name not in ignored_dirs:
+        elif (item.is_dir() and item.name.casefold() not in ignored_dirs
+              and not item.name.casefold().startswith(("_codex_", "mangaflow-review-", "_pytest", "_tmp_"))):
             imgs = [p for p in item.iterdir() if p.is_file() and p.suffix.lower() in img_exts]
             if imgs:
                 comics.append(

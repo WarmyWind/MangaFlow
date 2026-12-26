@@ -550,7 +550,20 @@ export const GenerateWizardModal: React.FC<GenerateWizardModalProps> = ({
             value={mode}
             onChange={(m) => {
               setMode(m);
-              if (m === 'manga2manga' && styleId === 'monochrome_seinen') setStyleId('full_color_anime');
+              setErrorMsg('');
+              if (m === 'manga2manga') {
+                if (styleId === 'monochrome_seinen' && redrawMode !== 'bw_remaster_hd') {
+                  setStyleId('full_color_anime');
+                }
+                if (comicInfo) {
+                  const span = Math.max(1, Math.min(20, comicPageEnd - comicPageStart + 1));
+                  setPages(span);
+                }
+              } else {
+                const catalog = proPresets.length > 0 ? proPresets : BUILTIN_PRO_STYLE_PRESETS;
+                const matched = catalog.find((p) => p.id === selectedProPresetId);
+                if (matched) setStyleId(matched.style_preset);
+              }
             }}
             className="rounded-xl p-1"
             buttonClassName="h-8 px-3.5 rounded-lg text-xs font-semibold gap-1.5"
@@ -667,9 +680,13 @@ export const GenerateWizardModal: React.FC<GenerateWizardModalProps> = ({
                   )}
                 </div>
                 <div className="text-xs font-semibold text-studio-text">
-                  {mode === 'novel2manga'
-                    ? '拖入参考小说文件，或点击选择本地文件'
-                    : '拖入参考漫画文件/图集，或点击选择'}
+                  {uploading
+                    ? mode === 'novel2manga'
+                      ? '正在读取小说编码与智能分章…'
+                      : '正在解析漫画源文件并生成章节切片预览…'
+                    : mode === 'novel2manga'
+                      ? '拖入参考小说文件，或点击选择本地文件'
+                      : '拖入参考漫画文件/图集，或点击选择'}
                 </div>
                 <div className="mt-2 flex items-center justify-center flex-wrap gap-1.5">
                   {(mode === 'novel2manga'

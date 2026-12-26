@@ -3530,7 +3530,10 @@ const StudioWorkspace: React.FC = () => {
             setPipelineRefreshToken((n) => n + 1);
           }
         }}
-        onOpenReader={() => setReaderOpen(true)}
+        onOpenReader={() => {
+          setFilmstripOpen(false);
+          void handleOpenReader();
+        }}
         onClose={() => setFilmstripOpen(false)}
         onToast={pushToast}
       />

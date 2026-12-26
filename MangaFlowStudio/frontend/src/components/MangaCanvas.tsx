@@ -1817,7 +1817,13 @@ export const MangaCanvas = forwardRef<MangaCanvasHandle, MangaCanvasProps>(
           scene.panels.find((p) => Boolean(panelImageOverrides[p.id] || p.image_url))!.image_url
         : null;
 
-    const STARTER_AURORAS: Record<string, [string, string, string]> = {
+    const STARTER_CARD_ART: Record<string, string> = {
+  starter_healing_scifi: '/art/starter_rain_tram.webp',
+  starter_campus_youth: '/art/starter_summer_rooftop.webp',
+  starter_mystery_fantasy: '/art/starter_clocktower_mystery.webp',
+};
+
+const STARTER_AURORAS: Record<string, [string, string, string]> = {
       starter_healing_scifi: ['245, 158, 11', '236, 72, 153', '99, 102, 241'],
       starter_campus_youth: ['14, 165, 233', '99, 102, 241', '56, 189, 248'],
       starter_mystery_clocktower: ['139, 92, 246', '99, 102, 241', '236, 72, 153'],
@@ -1871,9 +1877,20 @@ export const MangaCanvas = forwardRef<MangaCanvasHandle, MangaCanvasProps>(
         {/* Project 2100 Panoramic 2-Column Spatial Studio Launchpad (Holographic 3D Tankobon + Live Hover-Aurora Starter Deck) */}
         {!scene && (
           <div className="absolute inset-0 z-10 flex items-center justify-center pointer-events-none p-5 overflow-y-auto">
-            <div className="pointer-events-auto max-w-5xl w-full rounded-3xl spatial-modal-sheet border border-studio-borderStrong p-6 lg:p-7 my-auto flex flex-col lg:flex-row items-center gap-6 lg:gap-7">
+            <div className="relative overflow-hidden pointer-events-auto max-w-5xl w-full rounded-3xl spatial-modal-sheet border border-studio-borderStrong p-6 lg:p-7 my-auto flex flex-col lg:flex-row items-center gap-6 lg:gap-7">
+              {/* Subtle Custom Studio Atmospheric Art Backdrop */}
+              <img
+                src="/art/empty_studio_hero.webp"
+                alt=""
+                aria-hidden="true"
+                className="pointer-events-none select-none absolute inset-0 w-full h-full object-cover object-center opacity-[0.12] dark:opacity-[0.18] mix-blend-luminosity"
+              />
+              <div
+                aria-hidden="true"
+                className="pointer-events-none absolute inset-0 bg-gradient-to-r from-[var(--mf-panel)]/90 via-[var(--mf-panel)]/82 to-[var(--mf-panel)]/92"
+              />
               {/* Left 3D Floating Holographic Manga Tankobon Showcase */}
-              <div className="flex flex-col items-center justify-center shrink-0 lg:w-[236px] py-1">
+              <div className="relative z-10 flex flex-col items-center justify-center shrink-0 lg:w-[236px] py-1">
                 <HolographicBookShowcase
                   coverUrl={recentProject?.cover_url || recentProject?.thumb_url || null}
                   title={recentProject?.title || '星港暮色 2100'}
@@ -1905,7 +1922,7 @@ export const MangaCanvas = forwardRef<MangaCanvasHandle, MangaCanvasProps>(
               </div>
 
               {/* Right Editorial Hero + Quick Command Pill + 3D Starter Deck */}
-              <div className="flex-1 min-w-0 space-y-4 text-left w-full">
+              <div className="relative z-10 flex-1 min-w-0 space-y-4 text-left w-full">
               <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 text-left">
                 <div className="flex items-center gap-3.5">
                   <div className="w-12 h-12 rounded-2xl bg-gradient-to-br from-indigo-500 via-violet-600 to-fuchsia-600 flex items-center justify-center shadow-lg shadow-indigo-500/35 ring-1 ring-white/25 shrink-0">
@@ -1978,21 +1995,23 @@ export const MangaCanvas = forwardRef<MangaCanvasHandle, MangaCanvasProps>(
                     >
                       <div aria-hidden="true" className="tilt-foil" />
                       <div
-                        className="h-20 px-3 py-2.5 flex flex-col justify-between relative overflow-hidden"
+                        className="h-24 px-3 py-2.5 flex flex-col justify-between relative overflow-hidden"
                         style={{
                           background: `linear-gradient(125deg, ${st.cover_gradient[0]} 0%, ${st.cover_gradient[1]} 100%)`,
                         }}
                       >
-                        {/* Subtle Manga Panel Grid Art Silhouette inside Starter Header */}
-                        <div aria-hidden="true" className="absolute right-2.5 bottom-2 flex gap-1 opacity-30">
-                          <div className="w-5 h-7 rounded-[3px] border border-white/80 bg-white/15" />
-                          <div className="flex flex-col gap-1">
-                            <div className="w-6 h-3 rounded-[2px] border border-white/80 bg-white/20" />
-                            <div className="w-6 h-3 rounded-[2px] border border-white/80 bg-white/10" />
-                          </div>
-                        </div>
+                        {(STARTER_CARD_ART[st.id] || Object.values(STARTER_CARD_ART)[idx % 3]) && (
+                          <img
+                            src={STARTER_CARD_ART[st.id] || Object.values(STARTER_CARD_ART)[idx % 3]}
+                            alt={st.title}
+                            loading="lazy"
+                            draggable={false}
+                            className="absolute inset-0 w-full h-full object-cover transition-transform duration-500 ease-out group-hover:scale-105"
+                          />
+                        )}
+                        <div className="absolute inset-0 bg-gradient-to-t from-black/80 via-black/30 to-black/20" />
                         <div className="flex items-center justify-between relative z-10">
-                          <span className="px-2 py-0.5 rounded-full bg-black/45 text-white text-[10px] font-semibold backdrop-blur-sm border border-white/15">
+                          <span className="px-2 py-0.5 rounded-full bg-black/50 text-white text-[10px] font-semibold backdrop-blur-sm border border-white/15">
                             {st.genre}
                           </span>
                           <Sparkles className="w-3.5 h-3.5 text-white/90 group-hover:scale-115 transition" />

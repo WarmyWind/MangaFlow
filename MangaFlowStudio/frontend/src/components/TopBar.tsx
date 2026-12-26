@@ -784,7 +784,7 @@ export const TopBar: React.FC<TopBarProps> = ({
               </span>
               {comfyOnline && vram && (
                 <span className="hidden 2xl:inline text-[10px] font-mono opacity-80">
-                  · {vram.free_gb.toFixed(0)}G
+                  · 空闲 {vram.free_gb.toFixed(0)}GB
                 </span>
               )}
             </div>

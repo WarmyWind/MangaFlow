@@ -27,38 +27,27 @@ import aiohttp
 from PIL import Image, ImageEnhance
 
 from .continuity_engine import (
-    ContinuityTracker,
     audit_manifest_continuity,
     audit_style_consistency,
-    build_character_lexicon,
     get_continuity_llm_directive,
 )
 from .lettering_export import (
     atomic_save_image,
-    normalize_bubble_text,
     render_scene_page_image,
     sanitize_bubble_text,
-    smart_face_avoiding_pos,
 )
 from .offline_planner import (
     DIAGONAL_TEMPLATE_IDS,
-    EMOTIONAL_BREATH_CUES_RE,
-    SHOCK_CUT_CUES_RE,
-    _clean_sentence_fragment,
     _extract_character_names,
-    _extract_dialogues,
-    _guess_shot_role,
-    _pick_template_for_count,
-    _split_chunk_by_sentences,
-    _translate_scene_to_visual_prompt,
     append_offline_novel_pages,
     build_adaptation_outline,
     build_offline_comic_manifest,
+    build_offline_novel_manifest,
+    compile_studio_panels,
     estimate_adaptation_pacing,
     infer_character_gender_tag,
     infer_locations_from_story,
     materialize_studio_template,
-    pick_cast_aware_template,
 )
 from .panel_ops import (
     _ensure_baseline_v1_archived,
@@ -772,6 +761,7 @@ def get_pipeline_status(projects_dir: Path, project_id: str) -> dict[str, Any]:
                     "character_ids": list(pnl.get("character_ids") or []),
                     "location_id": pnl.get("location_id"),
                     "redraw_mode": str(pnl.get("redraw_mode") or "auto"),
+                    "source_panel_path": pnl.get("source_panel_path") or pnl.get("redraw_source_path"),
                     "texts": texts_list,
                     "prompt_natural": str(gp.get("prompt_natural") or ""),
                     "prompt_danbooru": str(gp.get("prompt_danbooru") or ""),
@@ -794,7 +784,8 @@ def get_pipeline_status(projects_dir: Path, project_id: str) -> dict[str, Any]:
         src_pg_asset = resolve_project_asset(
             pdir,
             pg.get("source_manga_page_path"),
-            [pdir / "source_pages" / f"page_{pg_num:03d}.png", pdir / "source_pages" / f"page_{pg_num:02d}.png"],
+            [pdir / "source_pages" / f"source_page_{pg_num:02d}.png",
+             pdir / "source_pages" / f"page_{pg_num:03d}.png", pdir / "source_pages" / f"page_{pg_num:02d}.png"],
         )
         source_page_url = (
             f"{_file_url_for(pdir, src_pg_asset)}?t={int(src_pg_asset.stat().st_mtime * 1000)}"
@@ -1355,19 +1346,14 @@ def run_step_storyboard_plan(
     append: bool = False,
     story_excerpt: str = "",
     source_inputs: list[str] | None = None,
+    page_start: int | None = None,
+    page_end: int | None = None,
+    page_range: str | None = None,
+    fidelity: float | None = None,
+    panels_per_page: int = 4,
 ) -> dict[str, Any]:
     """Step 3A: Plan multi-page storyboard & polygon layouts ONLY (zero image rendering!), preserving edited Bible."""
-    from mangaflow.core.models import (
-        BubbleKind,
-        ColorMode,
-        PageSpec,
-        PanelRole,
-        PanelSpec,
-        ProjectManifest,
-        TextOverlay,
-    )
-    from mangaflow.director.prompt_compiler import compile_panel_prompts
-    from mangaflow.director.templates import materialize_template
+    from mangaflow.core.models import PageSpec, ProjectManifest
 
     pdir = _resolve_project_dir(projects_dir, project_id)
     mpath = pdir / "manifest.json"
@@ -1390,7 +1376,9 @@ def run_step_storyboard_plan(
             sp_fallback = str(script_meta.get("source_path") or manifest.metadata.get("source_path") or "").strip()
             if sp_fallback:
                 cand_sources.append(sp_fallback)
-        src_list = [Path(s) for s in cand_sources if Path(s).is_file()]
+        src_list = [Path(s) if Path(s).exists() else pdir / s for s in cand_sources]
+        if any(not p.exists() for p in src_list):
+            raise FileNotFoundError("参考漫画源文件缺失，请重新选择完整源文件")
         if not src_list:
             raise ValueError("请先在第 1 步上传或选择参考漫画文件（PDF/MOBI/CBZ/EPUB/图片）")
 
@@ -1405,15 +1393,18 @@ def run_step_storyboard_plan(
             style_overrides=manifest.style.model_dump(mode="json", exclude={"preset"}),
             redraw_mode=redraw_mode,
             redraw_layout_mode=redraw_layout_mode,
+            page_start=page_start, page_end=page_end, page_range=page_range,
+            fidelity=fidelity, panels_per_page=panels_per_page,
             max_pages=pages_count,
             language=manifest.language,
             work_dir=pdir,
         )
+        manifest.style = planned_comic.style
         manifest.source_pages = planned_comic.source_pages
         manifest.characters = saved_chars or planned_comic.characters
         manifest.locations = saved_locs or planned_comic.locations
         manifest.pages = planned_comic.pages
-        manifest.metadata = {**planned_comic.metadata, **saved_meta}
+        manifest.metadata = {**saved_meta, **planned_comic.metadata}
         mpath.write_text(manifest.model_dump_json(indent=2), encoding="utf-8")
         scene_dir = pdir / "scene"
         if scene_dir.is_dir():
@@ -1459,12 +1450,6 @@ def run_step_storyboard_plan(
     else:
         # Plan fresh pages 1..pages_count while strictly preserving manifest.characters & manifest.locations!
         style = manifest.style
-        is_mono = style.color_mode == ColorMode.MONOCHROME
-        characters = manifest.characters
-        loc_dicts = [l.model_dump(mode="json") if hasattr(l, "model_dump") else dict(l) for l in manifest.locations]
-        tracker = ContinuityTracker(build_character_lexicon(characters), loc_dicts)
-
-        # Optional LLM semantic director when llm_config is explicitly supplied (falls back cleanly to semantic offline tracker)
         planned_via = "continuity_offline"
         planned_pages: list[PageSpec] = []
         use_llm = str(planner_mode or "auto").lower() != "offline" and isinstance(llm_config, dict) and bool(
@@ -1515,227 +1500,17 @@ def run_step_storyboard_plan(
                 eff_pacing = str(pm_meta or manifest.metadata.get("pacing_mode") or "balanced").strip().lower()
                 if eff_pacing not in ("balanced", "lyrical", "action"):
                     eff_pacing = "balanced"
-            manifest.metadata["pacing_mode"] = eff_pacing
-
-            paragraphs = [p.strip() for p in re.split(r"\n+", clean_excerpt) if p.strip()] or [clean_excerpt]
-            story_pages = pages_count - (1 if include_cover and pages_count > 1 else 0)
-            per_page_paras = max(1, (len(paragraphs) + story_pages - 1) // max(1, story_pages))
-
-            para_cursor = 0
-            prev_panel_loc_id: str | None = None
-            prev_panel_cast: set[str] = set()
-            prev_template_id = ""
-            for pg_num in range(1, pages_count + 1):
-                is_cover = include_cover and pg_num == 1
-                first_story_pg = 2 if (include_cover and pages_count > 1) else 1
-                is_last_story_pg = (pg_num == pages_count) and not is_cover
-                if is_cover:
-                    page_chunk = paragraphs[0][:300]
-                    panel_count = 1
-                elif eff_pacing == "lyrical" and is_last_story_pg and story_pages >= 5:
-                    slice_paras = paragraphs[para_cursor:] or [paragraphs[-1]]
-                    para_cursor = len(paragraphs)
-                    page_chunk = "\n".join(slice_paras)
-                    panel_count = 1
-                elif eff_pacing == "lyrical" and pg_num == first_story_pg:
-                    slice_paras = paragraphs[para_cursor : para_cursor + per_page_paras] or [paragraphs[-1]]
-                    para_cursor += per_page_paras
-                    page_chunk = "\n".join(slice_paras)
-                    panel_count = 4
-                else:
-                    slice_paras = paragraphs[para_cursor : para_cursor + per_page_paras] or [paragraphs[-1]]
-                    para_cursor += per_page_paras
-                    page_chunk = "\n".join(slice_paras)
-                    panel_count = 5 if (SHOCK_CUT_CUES_RE.search(page_chunk) and len(page_chunk) > 200) else (4 if len(page_chunk) > 160 else 3)
-
-                page_loc_id = tracker.resolve_location(page_chunk)
-                segments = _split_chunk_by_sentences(page_chunk, panel_count)
-                pre_beats: list[tuple[str, str, str | None, list[str], dict[str, str], str]] = []
-                for p_idx in range(panel_count):
-                    seg = segments[p_idx] if p_idx < len(segments) and segments[p_idx] else _clean_sentence_fragment(page_chunk[:120])
-                    role_str = _guess_shot_role(p_idx, panel_count, is_cover, seg)
-                    if eff_pacing == "lyrical" and pg_num == first_story_pg and p_idx == 0:
-                        role_str = "establishing"
-                    elif eff_pacing == "lyrical" and is_last_story_pg and panel_count == 1:
-                        role_str = "impact"
-                    pnl_loc_id = tracker.resolve_location(seg, fallback_loc_id=page_loc_id)
-                    present_chars, panel_states, cont_hint = tracker.resolve_panel_cast_and_state(
-                        seg,
-                        is_scenery=(role_str == "scenery"),
-                    )
-                    pre_beats.append((seg, role_str, pnl_loc_id, present_chars, panel_states, cont_hint))
-
-                tpl_id, slots = pick_cast_aware_template(
-                    [len(b[3]) for b in pre_beats],
-                    pg_num if not (eff_pacing == "lyrical" and pg_num == first_story_pg) else 1,
-                    is_cover,
-                    style,
-                    pacing_mode=eff_pacing,
-                    page_text=page_chunk,
-                    prev_template_id=prev_template_id,
-                    total_pages=story_pages,
-                    is_last_page=is_last_story_pg,
-                )
-                prev_template_id = tpl_id
-                n_panels = len(slots)
-                panels: list[PanelSpec] = []
-
-                lyrical_silent_idx: int | None = None
-                if eff_pacing == "lyrical" and not is_cover and n_panels >= 3:
-                    if pg_num == first_story_pg:
-                        lyrical_silent_idx = 0
-                    elif pg_num % 2 == 0 or EMOTIONAL_BREATH_CUES_RE.search(page_chunk):
-                        lyrical_silent_idx = max(0, min(n_panels - 2, 2 if n_panels >= 4 else 1))
-
-                for p_idx, slot in enumerate(slots):
-                    seg, role_str, pnl_loc_id, present_chars, panel_states, cont_hint = (
-                        pre_beats[p_idx] if p_idx < len(pre_beats) else pre_beats[-1]
-                    )
-                    is_lyrical_opener = bool(eff_pacing == "lyrical" and pg_num == first_story_pg and p_idx == 0)
-                    is_lyrical_finale = bool(eff_pacing == "lyrical" and tpl_id == "full_page_finale_splash_1p")
-                    is_lyrical_ma_breath = bool(lyrical_silent_idx is not None and p_idx == lyrical_silent_idx and not is_lyrical_finale)
-                    try:
-                        role = PanelRole(role_str)
-                    except Exception:
-                        role = slot.suggested_role
-                    if is_lyrical_ma_breath and not is_lyrical_opener:
-                        role = PanelRole.SCENERY if p_idx % 2 == 0 else PanelRole.INSERT
-
-                    present_char_objs = [c for c in characters if c.id in present_chars]
-                    present_names = [c.name for c in present_char_objs]
-                    nat, dan = _translate_scene_to_visual_prompt(
-                        seg,
-                        role.value,
-                        present_names,
-                        is_mono and not (is_cover and cover_full_color),
-                        continuity_hint=cont_hint,
-                        char_objs=present_char_objs,
-                    )
-                    if is_lyrical_opener:
-                        nat = (
-                            "WORDLESS DISTANT ESTABLISHING OPENER (Lyrical Ma): ultra-wide pulled-back atmospheric panorama "
-                            "showing the vast setting and sky with characters as small peaceful silhouettes in the landscape; "
-                            f"generous visual breathing room, ZERO text clutter. {nat}"
-                        )
-                    elif is_lyrical_finale:
-                        nat = (
-                            "FULL-PAGE EMOTIONAL FINALE SPLASH: museum-grade sweeping scenic panorama with generous open "
-                            f"composition and clean serene lower margin for a single poetic closing line. {nat}"
-                        )
-                    elif is_lyrical_ma_breath:
-                        nat = (
-                            "SILENT EMOTIONAL MA (留白) BREATHER PANEL: quiet poetic environmental detail or contemplative "
-                            f"pause without dialogue clutter. {nat}"
-                        )
-
-                    texts: list[TextOverlay] = []
-                    if is_cover:
-                        texts.append(
-                            TextOverlay(
-                                kind=BubbleKind.TITLE,
-                                text=sanitize_bubble_text(manifest.title, kind="title"),
-                                pos=(0.5, 0.16),
-                                reading_order=1,
-                            )
-                        )
-                    elif is_lyrical_opener or is_lyrical_ma_breath:
-                        texts = []
-                    elif is_lyrical_finale:
-                        closing_line = sanitize_bubble_text(_clean_sentence_fragment(seg)[:38].rstrip("，,、 "), kind="narration")
-                        if closing_line:
-                            texts.append(
-                                TextOverlay(
-                                    kind=BubbleKind.NARRATION,
-                                    text=closing_line,
-                                    pos=(0.50, 0.89),
-                                    reading_order=1,
-                                )
-                            )
-                    else:
-                        dialogs = _extract_dialogues(seg)
-                        if dialogs:
-                            for d_i, dlg in enumerate(dialogs[:2], start=1):
-                                is_shout = "！" in dlg or "!" in dlg
-                                b_kind = BubbleKind.SHOUT if is_shout else BubbleKind.SPEECH
-                                pos_xy = smart_face_avoiding_pos(d_i - 1, len(dialogs[:2]), style.reading_direction.value)
-                                speaker_name = present_names[(d_i - 1) % len(present_names)] if present_names else ""
-                                texts.append(
-                                    TextOverlay(
-                                        kind=b_kind,
-                                        speaker=speaker_name,
-                                        text=sanitize_bubble_text(dlg[:42], kind=b_kind.value),
-                                        pos=pos_xy,
-                                        tail_target=(0.50, 0.56),
-                                        reading_order=d_i,
-                                    )
-                                )
-                        elif p_idx == 0 or len(seg) > 15:
-                            narr = sanitize_bubble_text(_clean_sentence_fragment(seg)[:34].rstrip("，,、 "), kind="narration")
-                            if narr:
-                                pos_xy = smart_face_avoiding_pos(0, 1, style.reading_direction.value)
-                                texts.append(
-                                    TextOverlay(
-                                        kind=BubbleKind.NARRATION,
-                                        text=narr,
-                                        pos=pos_xy,
-                                        reading_order=1,
-                                    )
-                                )
-
-                    same_scene_cont = bool(
-                        prev_panel_loc_id
-                        and pnl_loc_id == prev_panel_loc_id
-                        and bool(set(present_chars) & prev_panel_cast)
-                    )
-                    prev_panel_loc_id = pnl_loc_id
-                    prev_panel_cast = set(present_chars)
-
-                    panels.append(
-                        PanelSpec(
-                            id=f"p{pg_num}_{p_idx + 1}",
-                            page=pg_num,
-                            index_in_page=p_idx + 1,
-                            role=role,
-                            polygon=slot.polygon,
-                            rect=slot.rect,
-                            bleed=bool(slot.bleed),
-                            gen_size=slot.gen_size,
-                            aspect_ratio=slot.aspect_ratio,
-                            beat_summary=seg[:140],
-                            location_id=pnl_loc_id,
-                            character_ids=present_chars if role != PanelRole.SCENERY else [],
-                            character_states=panel_states,
-                            include_prev_panel_ref=same_scene_cont,
-                            action_and_expression=nat,
-                            prompt_natural=nat,
-                            prompt_danbooru=dan,
-                            texts=texts,
-                            seed=10000 + pg_num * 100 + p_idx + 1,
-                        )
-                    )
-
-                planned_pages.append(
-                    PageSpec(
-                        page=pg_num,
-                        template_id=tpl_id,
-                        summary=_clean_sentence_fragment(page_chunk[:120]),
-                        location_id=page_loc_id,
-                        panels=panels,
-                        color_mode_override=ColorMode.FULL_COLOR if (is_cover and cover_full_color) else None,
-                    )
-                )
-
+            build_offline_novel_manifest(
+                project_id=project_id, title=manifest.title, story_text=clean_excerpt,
+                style_preset=style.preset, pages_count=pages_count, existing=manifest,
+                include_cover=include_cover, cover_full_color=cover_full_color,
+                pacing_mode=eff_pacing, work_dir=pdir,
+            )
+        else:
+            manifest.pages = planned_pages
+            manifest.metadata.pop("studio_visual_tags", None)
+            compile_studio_panels(manifest, manifest.pages)
         manifest.metadata["storyboard_planner"] = planned_via
-        manifest.pages = planned_pages
-        for pg in manifest.pages:
-            for pnl in pg.panels:
-                try:
-                    nat_p, dan_p, neg_p = compile_panel_prompts(pnl, manifest)
-                    pnl.prompt_natural = nat_p
-                    pnl.prompt_danbooru = dan_p
-                    pnl.negative_prompt = neg_p
-                except Exception:
-                    pass
         mpath.write_text(manifest.model_dump_json(indent=2), encoding="utf-8")
         # Clear stale scene files & rebuild for newly planned pages
         scene_dir = pdir / "scene"

@@ -93,6 +93,19 @@ flowchart LR
   </tr>
 </table>
 
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/showcase/novel_weiwei_wuxia_p01.jpg" alt="微微一笑很倾城 校园切武侠跨世界分镜" /><br/>
+      <sub><b>多世界自动切换（校园寝室 ↔ 古风武侠网游）</b><br/>斜切张力分镜 · 零 AI 烤字 · 竖排英文 <code>YaoYao</code> 原子不拆行</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/showcase/novel_menglong_shonen_ink.jpg" alt="猛龙过江 纯黑白热血少年漫" /><br/>
+      <sub><b>纯黑白少年热血网点漫（<code>shonen_action_ink</code>）</b><br/>100% 零串色黑白硬锁 · 斜切爆发分格 · 竖排数字 <code>4000</code> 完整不折断</sub>
+    </td>
+  </tr>
+</table>
+
 ### 2. 原作草稿 → 商业全彩重绘与跨次元重构（`manga2manga`）
 
 > 直接读取 PDF / MOBI / CBZ / EPUB / 图像目录，自动混合分格 + 递归 XY-Cut 纠偏读序 + 全自动清除原字/汉化组水印，支持 **黑白草稿→商业全彩**、**黑白草稿→青年黑白网点精绘**、**2D→电影级 3D CG**、**3D 英文漫→2D 日漫并英译中竖排**。
@@ -108,19 +121,23 @@ flowchart LR
       <sub><b>高潮跨页（一拳必杀！）</b><br/>爆破能量光效 + 粗笔划艺术拟声词 + 锯齿怒吼泡</sub>
     </td>
     <td align="center" width="33%">
-      <img src="docs/showcase/redraw_sketch_to_seinen_ink.jpg" alt="草稿精绘青年黑白网点" /><br/>
-      <sub><b>草稿精绘 + 分镜重构（<code>remaster + recompose</code>）</b><br/>纯黑白零色偏，XY-Cut 因果顺序自动校正</sub>
+      <img src="docs/showcase/redraw_opm_vaccine_color.jpg" alt="黑白精稿官方级全彩上色" /><br/>
+      <sub><b>黑白精稿 → 官方级全彩上色（<code>bw_to_full_color</code>）</b><br/>原生 <code>Moss-Image-Edit</code> 像素级锁线稿，零构图偏移</sub>
     </td>
   </tr>
 </table>
 
 <table>
   <tr>
-    <td align="center" width="50%">
+    <td align="center" width="33%">
+      <img src="docs/showcase/redraw_sketch_to_seinen_ink.jpg" alt="草稿精绘青年黑白网点" /><br/>
+      <sub><b>草稿精绘 + 分镜重构（<code>remaster + recompose</code>）</b><br/>纯黑白零色偏，XY-Cut 因果顺序自动校正</sub>
+    </td>
+    <td align="center" width="33%">
       <img src="docs/showcase/redraw_2d_to_3d_cg.jpg" alt="2D黑白漫转电影级3D CG" /><br/>
       <sub><b>2D 黑白漫画 → 电影级 3D CG 图像小说（<code>2d_to_3d + repanel</code>）</b><br/>全角色 3D 资产统一，离线避脸跨象限分散拟声词</sub>
     </td>
-    <td align="center" width="50%">
+    <td align="center" width="33%">
       <img src="docs/showcase/redraw_3d_to_2d_manga.jpg" alt="3D英文单帧转2D黑白日漫" /><br/>
       <sub><b>3D 英文单帧 → 2D 青年黑白日漫 + 英译中竖排（<code>3d_to_2d + repanel</code>）</b><br/>100% 抹除原英文气泡与站内水印，自动重组 4 格右翻日漫</sub>
     </td>
@@ -130,6 +147,16 @@ flowchart LR
 ### 3. MangaFlowStudio v2.0.0（"2100 Edition"）空间级工作台实机
 
 <table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/showcase/studio_launchpad.jpg" alt="2100 全景双栏启动台与 3D 精装漫书" /><br/>
+      <sub><b>2100 全景双栏启动台</b> · 3D 全息漫书封面 + 3 套精选短篇 10 秒体验</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/showcase/studio_wizard_presets.jpg" alt="一键商业漫画向导与 5 套定制画风预设" /><br/>
+      <sub><b>一键商业漫画向导</b> · 5 套手绘封面商业预设 + 工作区素材智能发现</sub>
+    </td>
+  </tr>
   <tr>
     <td align="center" width="50%">
       <img src="docs/showcase/studio_light_porcelain.jpg" alt="浅色瓷釉日光主题" /><br/>
@@ -161,8 +188,8 @@ flowchart LR
 | **🤖 Agent 原生 99 工具总线** | `mangaflow_studio_core/commands.py` 单点注册 **99 个强类型 Pydantic 工具**，原生暴露为 **MCP Stdio Server**、**OpenAI/Gemini Function Calling Schema**、**CLI (`mangaflow-studio-ctl`)** 与 **HTTP/WebSocket API**。当桌面工作台打开时，Agent 的每一次调用自动通过 WebSocket 实时推流至画布（`scene_patch`），关闭工作台则无缝切换纯无头执行。 |
 | **📖 双核心全自动创作管线** | **`novel2manga`**：支持长篇 TXT/MD 自动识别编码与智能分章、商业节奏页数预算、分层角色/场景圣经、`--reuse-bible` 百话连载跨话继承老角色 ID 与参考图。<br/>**`manga2manga`**：纯 Python 解析 PDF/MOBI/CBZ/EPUB/图像目录，内置 8 种重绘模式（`remaster`/`colorize`/`monochrome_ink`/`3d_to_2d`/`2d_to_3d`/`artist_style`/`genre_shift`/`auto`）与 3 种布局策略（`preserve`/`repanel`/`recompose`），工作台内支持 4 大商业重绘快捷模式与实时滑块「对照原漫」。 |
 | **🎛️ 多引擎后端 + 零成本协同** | 原生适配 **本地 ComfyUI `MOSS-Image`**（超长自然语言、原生 JSON/BBox 多主体布局、CharRef v2 + KV-Cache、深度结构锁定与自动去旧气泡）、**本地 ComfyUI `Anima`**（LLLite 线稿锁构图、区域隔离条件、自动在线快训角色微 LoRA）、**SDXL / Flux**、**Google Nano Banana（含 Vertex AI 零 API Key OAuth）**、**OpenAI 兼容 API**，以及**零 API Key 离线渲染队列**（`--plan-only` → `render_queue.json` → 宿主 Agent 生图 → `sync-renders`）。 |
-| **🔒 Style Lock v2 & 4 维视觉质检** | 彻底攻克长篇漫画的画风分裂、性别柔化漂移与白衣逆光半透明穿透：提供 **512px 主画风视觉锚点**、**384px 同场景链式锚定**、**Cast-Subset 角色子集防串人安全门**、**BiRefNet 前景实体核锁**、**0 显存全本画风体检（离群格自动排名跳转）**、**可撤销护线 CIELAB 色调统一**、**人设微漂移检测器**与 **4 维闭环视觉质检自愈（失败自动版本回滚）**。 |
-| **🖋️ 出版级写植 & 4 语无损出海** | 内置 **3 套商用免版权 SIL OFL 中文字体**（`寒蝉半圆体` / `霞鹜文楷` / `得意黑`），支持真中文竖排 RTL 与横排、避头点禁则、无缝双遍矢量气泡尾尖、BiRefNet 前景扣像避脸排字、6 种艺术拟声词与 4 种程序化分格特效（速度线/集中线/网点/闪爆），以及 **中 / 英 / 日 / 韩 4 语无损音轨一键翻译与气泡自动重流**。 |
+| **🔒 Style Lock v2 & 4 维视觉质检** | 彻底攻克长篇漫画的画风分裂、黑白串色、AI 烤字/伪气泡、空格退化、原图构图跑偏、性别柔化漂移与白衣逆光半透明穿透：提供 **512px 主画风视觉锚点（自动排除问题格）**、**384px 同场景链式锚定**、**Cast-Subset 角色子集防串人安全门**、**BiRefNet 前景实体核锁**、**0 显存全本画风体检（空白格/串色/烤字/水印/源图结构相关度）**、**可撤销护线 CIELAB 色调统一**与 **4 维闭环视觉质检自愈（失败自动版本回滚）**。 |
+| **🖋️ 出版级写植 & 4 语无损出海** | 内置 **3 套商用免版权 SIL OFL 中文字体**（`寒蝉半圆体` / `霞鹜文楷` / `得意黑`），支持真中文竖排 RTL 与横排、**竖排英文单词/数字原子保护（如 `YaoYao`/`4000`/`HP99` 永不拆断）**、避头点禁则、无缝双遍矢量气泡尾尖、BiRefNet 前景扣像避脸排字、6 种艺术拟声词与 4 种程序化分格特效（速度线/集中线/网点/闪爆），以及 **中 / 英 / 日 / 韩 4 语无损音轨一键翻译与气泡自动重流**。 |
 | **🎬 零显存真 2.5D 动态漫画** | 遵循 Jump+ 级稀疏动效节奏（精选 15%–22% 高潮主格原地动起来，其余保持静态漫画质感）：**0 GPU 显存** BiRefNet CPU 分层 + 金字塔背景补全 + 4 层景深三明治（背景→后置特效→实体前景→柔光与清晰气泡），支持「破格而出（`frame_break_pop`）」「景深推镜」等 6 种防抖动效；集成 **多角色 Edge 神经配音（中/英/日/韩）**、**6 套内置免版权商用 BGM** 与 **8 种程序化漫画音效**，纯 CPU 导出 `16:9` / `9:16` MP4 + `.srt` + 单文件离线 HTML5 互动漫书。 |
 | **🖥️ 2100 空间工作台 & 显存守卫** | React 19 + Fabric.js v6 + Tauri 2 原生 Windows 11 壳体（深色曜石/浅色瓷釉双主题、`Ctrl+K` 空间指令舱、`Tab` 禅意专注、实体书脊阅读器），内置实时 `nvidia-smi` 显存遥测、空闲自动卸载 ComfyUI 显存与关闭窗口强清显存；支持一键构建**免 Python / 免 Node.js 的独立 Windows `.exe` / `.msi` / 便携版**。 |
 

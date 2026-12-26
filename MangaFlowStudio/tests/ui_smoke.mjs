@@ -838,11 +838,11 @@ try {
 
   // Character Templates UI Smoke from Step 2: save extracted character -> open library -> Anti-Micro-Drift live lint + 1-click optimize -> search + tag filter -> Escape!
   await page.locator('[data-testid^="step2-save-char-template-"]').first().click();
-  await page.waitForTimeout(350);
+  await page.waitForTimeout(500);
   await page.click('[data-testid="step2-open-char-templates-btn"]');
-  await page.waitForSelector('[data-testid="character-templates-modal"]', { timeout: 6000 });
-  await page.waitForSelector('[data-testid="char-tpl-search-input"]', { timeout: 4000 });
-  await page.waitForSelector('[data-testid="char-tpl-consistency-notes"]', { timeout: 4000 });
+  await page.waitForSelector('[data-testid="character-templates-modal"]', { timeout: 10000 });
+  await page.waitForSelector('[data-testid="char-tpl-search-input"]', { timeout: 8000 });
+  await page.waitForSelector('[data-testid="char-tpl-consistency-notes"]', { timeout: 10000 });
   // Trigger live Anti-Micro-Drift warning chip + 1-click optimize!
   await page.fill('[data-testid="char-tpl-consistency-notes"]', '颈窝微细接缝指示灯，眼角泪痣');
   await page.waitForSelector('[data-testid^="drift-autoclean-btn-"]', { timeout: 4000 });

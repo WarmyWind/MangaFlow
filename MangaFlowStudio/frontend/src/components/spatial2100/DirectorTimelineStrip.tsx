@@ -291,6 +291,30 @@ function renderPresetIcon(presetId: string): React.ReactNode {
   }
 }
 
+const ROLE_SHORT_ZH: Record<string, string> = {
+  establishing: '远景',
+  wide: '广角',
+  medium: '中景',
+  closeup: '特写',
+  close_up: '特写',
+  impact: '高潮',
+  action: '动作',
+  full: '全身',
+  full_body: '全身',
+  insert: '细节',
+  reaction: '反应',
+  splash: '跨页',
+  cover: '封面',
+  transition: '过渡',
+  dialogue: '对话',
+};
+
+function formatPanelRoleZh(role?: string): string {
+  const key = (role || '').trim().toLowerCase();
+  if (!key) return '静态格';
+  return ROLE_SHORT_ZH[key] || role || '静态格';
+}
+
 const WAVE_BAR_HEIGHTS = [0.46, 0.92, 0.68, 1.0, 0.56];
 
 /**
@@ -458,7 +482,7 @@ export const DirectorTimelineStrip: React.FC<DirectorTimelineStripProps> = ({
               ? 'AI 动态格'
               : item.isLiving
                 ? palette.label
-                : item.role || '静态格';
+                : formatPanelRoleZh(item.role);
             const activeTextColor = isGflow
               ? isLight
                 ? '#065f46'

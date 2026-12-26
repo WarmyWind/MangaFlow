@@ -17,9 +17,12 @@ from .offline_planner import (
     append_offline_novel_pages,
     build_offline_comic_manifest,
     build_offline_novel_manifest,
+    compile_studio_panels,
 )
 from .panel_ops import (
     _ensure_baseline_v1_archived,
+    bind_panel_source,
+    normalize_panel_output,
     pick_moss_panel_size,
     record_panel_render,
     run_comfyui_bg_dedetail,
@@ -35,7 +38,6 @@ from .project_service import (
     _read_json,
     _resolve_project_dir,
     _write_json,
-    atomic_save_image,
     atomic_write_bytes,
     coerce_provider_id,
     compose_project_artifacts,
@@ -54,6 +56,35 @@ from .vram_manager import VramIdleScheduler
 def _slugify(title: str) -> str:
     clean = re.sub(r"[^0-9A-Za-z\u4e00-\u9fff_-]+", "_", title.strip()).strip("_")
     return (clean[:36] or "manga") + "_" + time.strftime("%m%d_%H%M")
+
+
+def _reserve_project_dir(root: Path, title: str, explicit: str = "") -> Path:
+    """Claim an unused directory atomically, including concurrent same-second jobs."""
+    base = explicit or _slugify(title)
+    if (not re.fullmatch(r"[0-9A-Za-z\u4e00-\u9fff_-]+", base)
+            or re.fullmatch(r"con|prn|aux|nul|com[1-9]|lpt[1-9]", base, re.I)):
+        raise ValueError("Invalid project_id")
+    candidate = root / base
+    for attempt in range(1000):
+        try:
+            candidate.mkdir(parents=True, exist_ok=False)
+            return candidate
+        except FileExistsError:
+            suffix = time.strftime("%Y%m%d_%H%M%S")
+            candidate = root / f"{base}_{suffix}{'_' + str(attempt) if attempt else ''}"
+    raise FileExistsError(f"Unable to reserve a project directory for {base}")
+
+
+def _bind_render_panel(
+    work_dir: Path, manifest: Any, page: Any, panel: Any, params: dict[str, Any],
+    denoise_override: float | None,
+) -> bytes | None:
+    return bind_panel_source(
+        work_dir, {"mode": manifest.mode, "style": manifest.style.model_dump(mode="json"),
+                   "metadata": manifest.metadata},
+        {"color_mode_override": page.color_mode_override}, panel.model_dump(mode="json"),
+        params, denoise_override=denoise_override,
+    )
 
 
 class WorkbenchJobManager:
@@ -144,14 +175,11 @@ class WorkbenchJobManager:
 
     def start_job(self, session: aiohttp.ClientSession, payload: dict[str, Any]) -> dict[str, Any]:
         mode = str(payload.get("mode") or "novel2manga")
+        mode = {"novel_to_manga": "novel2manga", "comic_to_manga": "manga2manga"}.get(mode, mode)
         if mode not in ("novel2manga", "manga2manga"):
             raise ValueError("mode must be 'novel2manga' or 'manga2manga'")
 
         title = str(payload.get("title") or ("小说漫改" if mode == "novel2manga" else "漫画重绘")).strip()
-        project_id = str(payload.get("project_id") or _slugify(title))
-        work_dir = self.projects_dir / project_id
-        work_dir.mkdir(parents=True, exist_ok=True)
-
         job_id = uuid.uuid4().hex[:10]
         raw_provider = str(payload.get("provider") or "comfyui").strip().lower()
         if raw_provider in LEGACY_AGY_PROVIDERS:
@@ -164,6 +192,8 @@ class WorkbenchJobManager:
             else (DEFAULT_ANIMA_MODEL if provider == "comfyui" else "gemini-3.1-flash-image")
         )
 
+        work_dir = _reserve_project_dir(self.projects_dir, title, str(payload.get("project_id") or ""))
+        project_id = work_dir.name
         job: dict[str, Any] = {
             "id": job_id,
             "project_id": project_id,
@@ -313,17 +343,20 @@ class WorkbenchJobManager:
                 runner = MangaPipelineRunner(cfg, work_dir)
                 if mode == "novel2manga":
                     story_text = self._resolve_story_text(payload)
-                    return await runner.run_novel2manga(
+                    planned = await runner.run_novel2manga(
                         story_text=f"{story_text}\n\n{get_continuity_llm_directive()}",
                         title=job["title"],
                         style=style,
-                        pages=int(payload.get("pages") or 3),
+                        target_pages=int(payload.get("pages") or 3),
                         include_cover=bool(payload.get("cover")),
                         cover_full_color=bool(payload.get("cover_full_color")),
                         language=str(payload.get("language") or "zh"),
                         plan_only=True,
-                        skip_qa=True,
+                        run_qa=False,
                     )
+                    planned.project_id = job["project_id"]
+                    compile_studio_panels(planned, planned.pages)
+                    return planned
                 src_paths = self._resolve_comic_paths(payload)
                 from .pro_presets import get_comic_redraw_mode
 
@@ -336,17 +369,40 @@ class WorkbenchJobManager:
                     if (p_start is not None and p_end is not None and p_end >= p_start)
                     else int(payload.get("pages") or 3)
                 )
-                return await runner.run_manga2manga(
-                    input_paths=[str(p) for p in src_paths],
-                    title=job["title"],
-                    style=style,
-                    redraw_mode=eff_rm,
-                    redraw_layout_mode=str(payload.get("redraw_layout_mode") or (cur_rm["default_layout_mode"] if cur_rm else "preserve")),
-                    max_pages=eff_max_p,
-                    language=str(payload.get("language") or "zh"),
-                    plan_only=True,
-                    skip_qa=True,
+                from mangaflow.core.models import RedrawMode
+                from .panel_ops import clean_redraw_source
+
+                layout = str(payload.get("redraw_layout_mode") or "preserve")
+                group_size = max(1, min(5, int(payload.get("panels_per_page") or 4)))
+                if layout != "preserve" and p_end is None:
+                    eff_max_p *= group_size
+                page_range = str(payload.get("page_range") or "").strip() or None
+                if not page_range and (p_start or p_end):
+                    page_range = f"{p_start or 1}-{p_end or (p_start or 1) + eff_max_p - 1}"
+                if cur_rm and cur_rm.get("color_mode") and cur_rm["id"] != "style_transfer_2d":
+                    style = build_style_spec(style_preset, {**style_overrides, "color_mode": cur_rm["color_mode"]})
+                planned = await runner.run_manga2manga(
+                    source_pages=src_paths, title=job["title"], target_style=style,
+                    redraw_mode=RedrawMode(eff_rm), layout_mode=layout,
+                    source_reading_direction=style.reading_direction, panels_per_page=group_size,
+                    max_pages=eff_max_p, page_range=page_range,
+                    target_language=str(payload.get("language") or "zh"),
+                    plan_only=True, run_qa=False,
                 )
+                planned.project_id = job["project_id"]
+                bindings = {}
+                for page in planned.pages:
+                    for panel in page.panels:
+                        if not panel.redraw_source_path:
+                            raise ValueError(f"Missing source crop for {panel.id}")
+                        crop = Path(panel.redraw_source_path)
+                        clean = crop.with_stem(crop.stem + "_clean")
+                        clean.write_bytes(clean_redraw_source(crop))
+                        panel.redraw_source_path = str(clean)
+                        bindings[panel.id] = {"raw_panel_path": str(crop), "source_panel_path": str(clean)}
+                planned.metadata.update(source_panels=bindings, redraw_mode=payload.get("redraw_mode", eff_rm))
+                compile_studio_panels(planned, planned.pages)
+                return planned
             except Exception as exc:
                 self._log(job_id, f"LLM 规划不可用 ({exc})，自动切换离线快速分镜引擎…")
 
@@ -370,7 +426,8 @@ class WorkbenchJobManager:
         p_start = int(payload["page_start"]) if payload.get("page_start") is not None else None
         p_end = int(payload["page_end"]) if payload.get("page_end") is not None else None
         fidelity_val = float(payload["fidelity"]) if payload.get("fidelity") is not None else None
-        return build_offline_comic_manifest(
+        return await asyncio.to_thread(
+            build_offline_comic_manifest,
             project_id=job["project_id"],
             title=job["title"],
             source_inputs=src_paths,
@@ -379,6 +436,7 @@ class WorkbenchJobManager:
             redraw_mode=str(payload.get("redraw_mode") or "auto"),
             redraw_layout_mode=str(payload.get("redraw_layout_mode") or "preserve"),
             max_pages=int(payload.get("pages") or 3),
+            panels_per_page=int(payload.get("panels_per_page") or 4),
             page_start=p_start,
             page_end=p_end,
             page_range=str(payload.get("page_range") or "").strip() or None,
@@ -462,6 +520,8 @@ class WorkbenchJobManager:
                 "denoise": float(payload.get("denoise") if payload.get("denoise") is not None else 0.65),
                 "flow_shift": float(payload["flow_shift"]) if payload.get("flow_shift") is not None else (DEFAULT_MOSS_SETTINGS["flow_shift"] if is_moss else None),
                 "moss_use_json_layout": bool(payload.get("moss_use_json_layout", DEFAULT_MOSS_SETTINGS["moss_use_json_layout"])),
+                "moss_depth_control_lora": str(payload.get("moss_depth_control_lora") or ""),
+                "anima_lllite_model": str(payload.get("anima_lllite_model") or ""),
                 "moss_skip_neg_layer": payload.get("moss_skip_neg_layer", DEFAULT_MOSS_SETTINGS["moss_skip_neg_layer"]),
                 "moss_kv_cache": bool(payload.get("moss_kv_cache", DEFAULT_MOSS_SETTINGS["moss_kv_cache"])),
                 "moss_charref_lora": str(payload.get("moss_charref_lora") if payload.get("moss_charref_lora") is not None else DEFAULT_MOSS_SETTINGS["moss_charref_lora"]),
@@ -582,16 +642,15 @@ class WorkbenchJobManager:
                         "moss_json_prompt": moss_json_prompt,
                         "negative_prompt": pnl.negative_prompt,
                         "redraw_mode": pnl.redraw_mode.value,
-                        "mode": "i2i" if (pnl.redraw_source_path and Path(pnl.redraw_source_path).is_file()) else "t2i",
+                        "mode": "t2i",
                         "references": panel_refs,
                         "characters_meta": panel_chars_meta,
                         "style_bible": sb_live,
                         "api_key": str(payload.get("api_key") or ""),
                     }
-                    src_bytes = (
-                        Path(pnl.redraw_source_path).read_bytes()
-                        if pnl.redraw_source_path and Path(pnl.redraw_source_path).is_file()
-                        else None
+                    src_bytes = _bind_render_panel(
+                        work_dir, manifest, pg, pnl, panel_params,
+                        None if payload.get("fidelity") is not None else payload.get("denoise"),
                     )
 
                     async def _on_step(step_info: dict[str, Any], _pg=pg.page, _ps=page_snap, _pn=pnl_snap) -> None:
@@ -642,7 +701,7 @@ class WorkbenchJobManager:
                                 self._log(job_id, f"警告：{pnl.id} 背景降细节失败（保留 Pass 1 原图）：{bg_exc}")
 
                     out_img = panels_dir / f"{pnl.id}.png"
-                    atomic_write_bytes(out_img, raw_png)
+                    atomic_write_bytes(out_img, normalize_panel_output(raw_png, panel_params["monochrome"]))
                     pnl.image_path = str(out_img)
                     pnl.seed = actual_seed
                     pnl.status = "generated"
@@ -1102,9 +1161,7 @@ class WorkbenchJobManager:
     ) -> None:
         job = self.jobs[job_id]
         try:
-            from mangaflow.core.models import ColorMode, ProjectManifest
-            from mangaflow.postprocess.ink_normalize import normalize_monochrome_image
-            from PIL import Image as PILImage
+            from mangaflow.core.models import ProjectManifest
             # Optionally persist overrides back into project's default config
             overrides = payload.get("overrides") if isinstance(payload.get("overrides"), dict) else {}
             if payload.get("save_overrides_as_default") and (overrides or payload.get("style_overrides")):
@@ -1274,7 +1331,6 @@ class WorkbenchJobManager:
                 page_snap["status"] = "drawing"
                 self._emit(job_id, "page_progress", {"page": page_snap, "overall_pct": job["overall_pct"]})
 
-                eff_cm = pg.color_mode_override or manifest.style.color_mode
                 ordered_panels = sorted(pg.panels, key=lambda x: x.index_in_page)
                 for pnl_idx, pnl in enumerate(ordered_panels):
                     if job["cancel_requested"]:
@@ -1405,17 +1461,16 @@ class WorkbenchJobManager:
                         "moss_json_prompt": moss_json_prompt,
                         "negative_prompt": eff_neg,
                         "redraw_mode": pnl.redraw_mode.value,
-                        "mode": "i2i" if (pnl.redraw_source_path and Path(pnl.redraw_source_path).is_file()) else "t2i",
+                        "mode": "t2i",
                         "references": panel_refs,
                         "character_ids": list(getattr(pnl, "character_ids", None) or []),
                         "characters_meta": panel_chars_meta,
                         "style_bible": sb_live,
                         "api_key": str(payload.get("api_key") or eff_defaults.get("api_key") or ""),
                     }
-                    src_bytes = (
-                        Path(pnl.redraw_source_path).read_bytes()
-                        if pnl.redraw_source_path and Path(pnl.redraw_source_path).is_file()
-                        else None
+                    src_bytes = _bind_render_panel(
+                        work_dir, manifest, pg, pnl, panel_params,
+                        explicit_job_overrides.get("denoise", panel_overrides.get("denoise")),
                     )
 
                     async def _on_step(step_info: dict[str, Any], _pg=pg.page, _ps=page_snap, _pn=pnl_snap) -> None:
@@ -1467,13 +1522,7 @@ class WorkbenchJobManager:
                                 self._log(job_id, f"警告：{pnl.id} 背景降细节失败（保留 Pass 1 原图）：{bg_exc}")
 
                     out_img = panels_dir / f"{pnl.id}.png"
-                    atomic_write_bytes(out_img, raw_png)
-                    if eff_cm == ColorMode.MONOCHROME:
-                        try:
-                            with PILImage.open(out_img) as _raw_im:
-                                atomic_save_image(normalize_monochrome_image(_raw_im), out_img, fmt="PNG")
-                        except Exception:
-                            pass
+                    atomic_write_bytes(out_img, normalize_panel_output(raw_png, panel_params["monochrome"]))
                     pnl.image_path = str(out_img)
                     pnl.seed = actual_seed
                     pnl.status = "generated"

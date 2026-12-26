@@ -105,6 +105,21 @@ def normalize_legacy_manifest_dict(raw: dict[str, Any] | None) -> dict[str, Any]
         return {}
     data = copy.deepcopy(raw)
 
+    # 0. Hydrate missing style.color_mode from known style preset so Pydantic defaults never coerce color presets to monochrome
+    raw_style = data.get("style")
+    if isinstance(raw_style, dict) and raw_style.get("preset") and not raw_style.get("color_mode"):
+        try:
+            from mangaflow.core.styles import STYLE_PRESETS
+
+            preset_spec = STYLE_PRESETS.get(str(raw_style.get("preset")))
+            if isinstance(preset_spec, dict) and preset_spec.get("color_mode") is not None:
+                cm = preset_spec["color_mode"]
+                raw_style = dict(raw_style)
+                raw_style["color_mode"] = cm.value if hasattr(cm, "value") else str(cm)
+                data["style"] = raw_style
+        except Exception:
+            pass
+
     # 1. Story text fallback (`source_text` / `story_text` -> `source_story`)
     if not str(data.get("source_story") or "").strip():
         fallback_story = str(data.get("source_text") or data.get("story_text") or "").strip()

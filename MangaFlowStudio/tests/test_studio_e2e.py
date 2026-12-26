@@ -55,8 +55,9 @@ def _make_png_bytes(color: tuple[int, int, int], size: tuple[int, int] = (256, 2
 class MockComfyServer:
     """In-process mock ComfyUI server supporting /system_stats, /object_info, /upload/image, /prompt, /ws, /history, /view."""
 
-    def __init__(self, fill_color: tuple[int, int, int] = (60, 120, 210)) -> None:
+    def __init__(self, fill_color: tuple[int, int, int] = (60, 120, 210), *, textured: bool = False) -> None:
         self.fill_color = fill_color
+        self.textured = textured
         self.prompts: dict[str, dict[str, Any]] = {}
         self.submitted_workflows: list[dict[str, Any]] = []
         self.free_calls: list[dict[str, Any]] = []
@@ -225,6 +226,20 @@ class MockComfyServer:
         )
 
     async def _view(self, _req: web.Request) -> web.Response:
+        if self.textured:
+            from PIL import ImageDraw
+
+            im = Image.new("RGB", (320, 320), self.fill_color)
+            d = ImageDraw.Draw(im)
+            r, g, b = self.fill_color
+            c_dark = (max(0, r - 24), max(0, g - 24), max(0, b - 24))
+            c_hi = (min(255, r + 32), min(255, g + 30), min(255, b + 28))
+            d.rectangle((0, 210, 319, 319), fill=c_dark)
+            d.ellipse((96, 68, 224, 196), fill=c_hi, outline=(18, 20, 26), width=4)
+            d.rectangle((86, 196, 234, 315), fill=c_dark, outline=(18, 20, 26), width=4)
+            buf = io.BytesIO()
+            im.save(buf, format="PNG")
+            return web.Response(body=buf.getvalue(), content_type="image/png")
         return web.Response(body=_make_png_bytes(self.fill_color), content_type="image/png")
 
 
@@ -514,8 +529,14 @@ def test_relocated_project_asset_healing(tmp_path: Path) -> None:
 
 def test_offline_comic_redraw_layout_modes(tmp_path: Path) -> None:
     """QA-R1-09: repanel and recompose must produce distinct multi-panel manga templates vs preserve."""
+    from PIL import ImageDraw
+
     src_img = tmp_path / "source_scan.png"
-    src_img.write_bytes(_make_png_bytes((220, 220, 220), (800, 1120)))
+    scan = Image.new("RGB", (800, 1120), (255, 255, 255))
+    draw = ImageDraw.Draw(scan)
+    for idx, box in enumerate(((32, 32, 384, 536), (416, 32, 768, 536), (32, 576, 384, 1088), (416, 576, 768, 1088))):
+        draw.rectangle(box, fill=(90 + idx * 30, 110 + idx * 20, 140 + idx * 15), outline=(10, 10, 10), width=6)
+    scan.save(src_img, format="PNG")
 
     m_preserve = build_offline_comic_manifest(
         project_id="c_preserve",
@@ -6197,7 +6218,11 @@ def test_full_scope_4domain_cybernetics_and_scene_visual_qa(tmp_path: Path) -> N
     # Panel 3: Non-diegetic holographic commercial cutaway (bright neon blue!) — must NOT trigger scene drift
     # and must be skipped when Panel 4 returns to the dim indigo night apartment!
     p3 = pdir / "panels" / "p1_3.png"
-    Image.new("RGB", (1024, 1024), (20, 195, 255)).save(p3, "PNG")
+    im3 = Image.new("RGB", (1024, 1024), (20, 195, 255))
+    d3 = ImageDraw.Draw(im3)
+    d3.ellipse((240, 160, 784, 704), fill=(95, 228, 255), outline=(12, 110, 180), width=8)
+    d3.rectangle((180, 740, 844, 920), fill=(16, 150, 225), outline=(10, 90, 160), width=6)
+    im3.save(p3, "PNG")
     p4 = pdir / "panels" / "p1_4.png"
     im1.save(p4, "PNG")
 
@@ -7132,7 +7157,7 @@ def test_batch_render_auto_visual_qa_guard(tmp_path: Path, monkeypatch: pytest.M
     projects_dir = tmp_path / "outputs"
 
     async def _run() -> None:
-        mock = MockComfyServer(fill_color=(160, 170, 185))
+        mock = MockComfyServer(fill_color=(160, 170, 185), textured=True)
         comfy_url = await mock.start()
         daemon = EmbeddedDaemonServer(
             host="127.0.0.1",
@@ -7390,12 +7415,25 @@ def test_milestone2_starter_stories_whole_book_qa_smart_bubbles_and_page_repair(
     (pdir / "panels").mkdir(parents=True)
     (pdir / "pages").mkdir(parents=True)
 
+    from PIL import ImageDraw
+
+    def _make_scene_panel(base_rgb: tuple[int, int, int]) -> Image.Image:
+        im = Image.new("RGB", (320, 320), base_rgb)
+        d = ImageDraw.Draw(im)
+        r, g, b = base_rgb
+        shade = (max(0, r - 20), max(0, g - 20), max(0, b - 20))
+        hi = (min(255, r + 28), min(255, g + 26), min(255, b + 24))
+        d.rectangle((0, 212, 319, 319), fill=shade)
+        d.ellipse((98, 66, 222, 190), fill=hi, outline=(18, 20, 26), width=4)
+        d.rectangle((88, 190, 232, 314), fill=shade, outline=(18, 20, 26), width=4)
+        return im
+
     # Page 1: 2 consistent dark evening panels
-    Image.new("RGB", (320, 320), (35, 42, 58)).save(pdir / "panels" / "p1_1.png", "PNG")
-    Image.new("RGB", (320, 320), (42, 48, 65)).save(pdir / "panels" / "p1_2.png", "PNG")
+    _make_scene_panel((35, 42, 58)).save(pdir / "panels" / "p1_1.png", "PNG")
+    _make_scene_panel((42, 48, 65)).save(pdir / "panels" / "p1_2.png", "PNG")
     # Page 2: p2_1 dark evening -> p2_2 blinding bright white (triggers cross-panel scene_palette_drift!)
-    Image.new("RGB", (320, 320), (28, 34, 48)).save(pdir / "panels" / "p2_1.png", "PNG")
-    Image.new("RGB", (320, 320), (248, 245, 236)).save(pdir / "panels" / "p2_2.png", "PNG")
+    _make_scene_panel((28, 34, 48)).save(pdir / "panels" / "p2_1.png", "PNG")
+    _make_scene_panel((248, 245, 236)).save(pdir / "panels" / "p2_2.png", "PNG")
     # Page 3: intentionally unrendered pending panel
 
     manifest = {
@@ -7507,7 +7545,7 @@ def test_milestone2_starter_stories_whole_book_qa_smart_bubbles_and_page_repair(
 
     async def _run() -> None:
         # MockComfy returns matching dark evening tone (34, 40, 56) so repairing p2_2 cures the scene lighting jump!
-        mock = MockComfyServer(fill_color=(34, 40, 56))
+        mock = MockComfyServer(fill_color=(34, 40, 56), textured=True)
         comfy_url = await mock.start()
         daemon = EmbeddedDaemonServer(
             host="127.0.0.1",

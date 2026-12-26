@@ -222,7 +222,8 @@ export const HolographicBookShowcase: React.FC<HolographicBookShowcaseProps> = (
   const { w, h, d } = BOOK_DIMENSIONS[size];
   const halfD = d / 2;
   const isLight = resolvedTheme === 'light';
-  const showCoverImage = Boolean(coverUrl) && !imgFailed;
+  const effectiveCoverUrl = coverUrl || '/art/launchpad_book_cover.webp';
+  const showCoverImage = Boolean(effectiveCoverUrl) && !imgFailed;
 
   const handleActivate = () => {
     if (!onOpen) return;
@@ -306,7 +307,7 @@ export const HolographicBookShowcase: React.FC<HolographicBookShowcaseProps> = (
           >
             {showCoverImage ? (
               <img
-                src={coverUrl ?? undefined}
+                src={effectiveCoverUrl}
                 alt={title}
                 draggable={false}
                 onError={() => setImgFailed(true)}

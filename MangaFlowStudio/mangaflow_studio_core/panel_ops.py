@@ -249,6 +249,70 @@ def _prepare_moss_charref_bytes(ref_path: str, *, panel_role: str = "", crop_sin
         return buf.getvalue()
 
 
+def clean_redraw_source(source: Path) -> bytes:
+    """Make a conditioning image, keeping the archival crop completely untouched."""
+    import numpy as np
+    from PIL import ImageFilter
+    from mangaflow.providers.comfyui import ComfyUIProvider
+
+    cleaned = ComfyUIProvider._suppress_source_bubbles_for_depth(str(source))
+    with Image.open(io.BytesIO(cleaned) if cleaned else source) as opened:
+        im = opened.convert("RGB")
+    # Only treat a compact run of contrasting, text-sized components at the outer
+    # margin as a possible scan credit. Keep broad contours and isolated highlights.
+    if min(im.size) >= 80:
+        from mangaflow.director.manga_redraw import _connected_components_bboxes
+
+        preview = im.copy()
+        preview.thumbnail((900, 900))
+        w, h = preview.size
+        arr = np.asarray(preview, dtype=np.int16)
+        base = np.asarray(preview.filter(ImageFilter.GaussianBlur(3)), dtype=np.int16)
+        contrast = np.max(np.abs(arr - base), axis=2)
+        mask = np.zeros((h, w), dtype=np.uint8)
+        band = max(8, round(h * 0.12))
+        for top in (0, h - band):
+            diff = contrast[top:top + band]
+            rgb = arr[top:top + band]
+            # Saturated corner stamps (e.g. red/blue/green scanlation watermarks) are always targeted.
+            # Neutral B&W credits are ONLY targeted when sitting on a uniform flat strip, never dense manga rubble/hatching.
+            sat_ink = (diff > 62) & (np.ptp(rgb, axis=2) > 95)
+            neutral_ink = (diff > 62) & ((rgb.max(axis=2) < 85) | (rgb.min(axis=2) > 184)) & ~sat_ink
+            for is_sat, ink in ((True, sat_ink), (False, neutral_ink)):
+                letters = [b for b in _connected_components_bboxes(
+                    ink, min_pixel_area=4, min_bbox_area=6,
+                ) if 2 <= b[2] <= w * 0.10 and 3 <= b[3] <= h * 0.065]
+                if not is_sat and len(letters) > 28:
+                    # Dense cross-hatching / debris texture along margin, not a compact scan credit
+                    continue
+                for x, y, cw, ch in letters:
+                    if x > w * 0.36 and x + cw < w * 0.64:
+                        continue
+                    peers = [b for b in letters if abs(b[1] + b[3] / 2 - y - ch / 2) <= ch * 0.35
+                             and abs(b[0] - x) < ch * 5 and ch * 0.5 <= b[3] <= ch * 1.8]
+                    if len(peers) >= 3:
+                        if not is_sat:
+                            # Require compact cluster & low surrounding texture variance so rubble lineart is untouched
+                            px0 = max(0, min(b[0] for b in peers) - 4)
+                            px1 = min(w, max(b[0] + b[2] for b in peers) + 4)
+                            py0 = max(0, min(b[1] for b in peers) - 4)
+                            py1 = min(band, max(b[1] + b[3] for b in peers) + 4)
+                            if (px1 - px0) > w * 0.34:
+                                continue
+                            surround = base[top + py0 : top + py1, px0:px1]
+                            if surround.size and float(surround.std()) > 22.0:
+                                continue
+                        patch = mask[top + y:top + y + ch, x:x + cw]
+                        patch[ink[y:y + ch, x:x + cw]] = 255
+        if mask.any():
+            dilated = Image.fromarray(mask).filter(ImageFilter.MaxFilter(5))
+            smooth = preview.filter(ImageFilter.GaussianBlur(max(4, min(w, h) / 44)))
+            im.paste(smooth.resize(im.size), (0, 0), dilated.resize(im.size))
+    buf = io.BytesIO()
+    im.save(buf, format="PNG")
+    return buf.getvalue()
+
+
 def _build_comfyui_workflow(
     *,
     prompt: str,
@@ -281,9 +345,40 @@ def _build_comfyui_workflow(
     moss_image_strength: float = 1.0,
     uploaded_moss_refs: list[tuple[Any, ...]] | None = None,
     available_nodes: set[str] | None = None,
+    source_panel_path: str = "",
+    moss_depth_control_lora: str = "",
+    anima_lllite_model: str = "",
+    is_monochrome: bool = False,
 ) -> dict[str, Any]:
     """Construct a ComfyUI API workflow supporting Anima, MOSS-Image (v0.49 native CharRef + SLG + AuraFlow), Flux, SDXL, Custom, LoRAs, I2I, and Inpaint."""
     arch = (architecture or "anima").lower()
+    if source_panel_path:
+        mode = "inpaint" if mode == "inpaint" else "i2i"
+    if mode in ("i2i", "inpaint") and not uploaded_image_name:
+        raise ValueError("Source-conditioned generation requires an uploaded image")
+    if mode == "inpaint" and not uploaded_mask_name:
+        raise ValueError("Inpaint requires an uploaded mask")
+    use_moss_source_edit = bool(
+        arch == "moss_image"
+        and source_panel_path
+        and mode == "i2i"
+        and moss_edit_backend == "native"
+        and uploaded_moss_refs
+        and any(len(r) >= 2 and r[1] == "source" for r in uploaded_moss_refs)
+    )
+    if source_panel_path and mode == "i2i" and not use_moss_source_edit:
+        denoise = max(0.05, min(0.68, float(denoise)))
+    nodes = available_nodes or set()
+    use_depth = (
+        arch == "moss_image"
+        and mode == "i2i"
+        and not use_moss_source_edit
+        and bool(moss_depth_control_lora)
+        and {"MOSSImageControl", "DepthAnythingV2Preprocessor"} <= nodes
+    )
+    if use_depth:
+        loras = [l for l in loras or [] if l.get("name") != moss_depth_control_lora]
+        loras.append({"name": moss_depth_control_lora, "strength": 1.0})
     is_sdxl = arch == "sdxl" or (
         arch in ("auto", "custom")
         and "anima" not in model_name.lower()
@@ -358,17 +453,22 @@ def _build_comfyui_workflow(
             }
             model_ref = [lid, 0]
 
-    # MOSS-Image flow shift (ModelSamplingAuraFlow 5.0) & negative Skip-Layer Guidance (layer 22)
+    # MOSS-Image flow shift (ModelSamplingAuraFlow 5.0) & negative Skip-Layer Guidance (layer 22; skip on Moss-Image-Edit!)
     nodes_avail = available_nodes
     if arch == "moss_image":
-        eff_shift = 5.0 if flow_shift is None else float(flow_shift)
+        eff_shift = (4.5 if use_moss_source_edit else 5.0) if flow_shift is None else float(flow_shift)
         if nodes_avail is not None and "ModelSamplingAuraFlow" in nodes_avail:
             wf["moss_shift"] = {
                 "class_type": "ModelSamplingAuraFlow",
                 "inputs": {"model": model_ref, "shift": eff_shift},
             }
             model_ref = ["moss_shift", 0]
-        if moss_skip_neg_layer is not None and nodes_avail is not None and "SkipLayerGuidanceDiTSimple" in nodes_avail:
+        if (
+            not use_moss_source_edit
+            and moss_skip_neg_layer is not None
+            and nodes_avail is not None
+            and "SkipLayerGuidanceDiTSimple" in nodes_avail
+        ):
             wf["moss_slg"] = {
                 "class_type": "SkipLayerGuidanceDiTSimple",
                 "inputs": {
@@ -381,6 +481,10 @@ def _build_comfyui_workflow(
             }
             model_ref = ["moss_slg", 0]
 
+    align = 16 if arch == "moss_image" else 8
+    w = max(256, int(round(width / align) * align))
+    h = max(256, int(round(height / align) * align))
+
     moss_refs = list(uploaded_moss_refs or [])
     if arch == "moss_image" and moss_refs and moss_edit_backend == "native":
         can_scale = nodes_avail is None or "FluxKontextImageScale" in nodes_avail
@@ -388,11 +492,26 @@ def _build_comfyui_workflow(
         # Lift cap to 4 resolution-weighted multi-refs (CharRef 1..2 @ ~1MP, Style Anchor @ 512px, Scene Chain @ 384px)!
         for r_idx, ref_tuple in enumerate(moss_refs[:4]):
             up_name = str(ref_tuple[0])
+            ref_role = str(ref_tuple[1]) if len(ref_tuple) >= 2 else ""
             target_scale_px = int(ref_tuple[3]) if len(ref_tuple) >= 4 and ref_tuple[3] else 0
             lid = f"moss_ref_load_{r_idx}"
             wf[lid] = {"class_type": "LoadImage", "inputs": {"image": up_name}}
             ref_out: list[Any] = [lid, 0]
-            if target_scale_px > 0:
+            if use_moss_source_edit and ref_role == "source":
+                # Moss-Image-Edit RoPE requires exact 1:1 token-grid match between source image_0 and target latent (w, h)!
+                sid = f"moss_ref_scale_{r_idx}"
+                wf[sid] = {
+                    "class_type": "ImageScale",
+                    "inputs": {
+                        "image": [lid, 0],
+                        "upscale_method": "lanczos",
+                        "width": w,
+                        "height": h,
+                        "crop": "disabled",
+                    },
+                }
+                ref_out = [sid, 0]
+            elif target_scale_px > 0:
                 sid = f"moss_ref_scale_{r_idx}"
                 wf[sid] = {
                     "class_type": "ImageScale",
@@ -421,17 +540,22 @@ def _build_comfyui_workflow(
                 **img_inputs,
             },
         }
-        wf["5"] = {
-            "class_type": "TextEncodeMOSSImageEdit",
-            "inputs": {
-                "clip": clip_ref,
-                "vae": vae_ref,
-                "prompt": negative,
-                "edit_format": moss_edit_format,
-                "image_strength": float(moss_image_strength),
-                **img_inputs,
-            },
-        }
+        if moss_edit_format == "Moss-Image-Edit":
+            # Moss-Image-Edit (vision=False) requires unconditioned CLIPTextEncode("") negative
+            # so CFG doesn't subtract Picture 1's ref_kv out!
+            wf["5"] = {"class_type": "CLIPTextEncode", "inputs": {"text": "", "clip": clip_ref}}
+        else:
+            wf["5"] = {
+                "class_type": "TextEncodeMOSSImageEdit",
+                "inputs": {
+                    "clip": clip_ref,
+                    "vae": vae_ref,
+                    "prompt": negative,
+                    "edit_format": moss_edit_format,
+                    "image_strength": float(moss_image_strength),
+                    **img_inputs,
+                },
+            }
     elif arch == "moss_image" and moss_refs and moss_edit_backend == "ostris_edit":
         wf["moss_ostris_patch"] = {
             "class_type": "MOSSImageOstrisEditModelPatch",
@@ -450,11 +574,7 @@ def _build_comfyui_workflow(
         wf["4"] = {"class_type": "CLIPTextEncode", "inputs": {"text": prompt, "clip": clip_ref}}
         wf["5"] = {"class_type": "CLIPTextEncode", "inputs": {"text": negative, "clip": clip_ref}}
 
-    align = 16 if arch == "moss_image" else 8
-    w = max(256, int(round(width / align) * align))
-    h = max(256, int(round(height / align) * align))
-
-    if mode in ("i2i", "inpaint") and uploaded_image_name:
+    if mode in ("i2i", "inpaint") and uploaded_image_name and not use_moss_source_edit:
         wf["10"] = {"class_type": "LoadImage", "inputs": {"image": uploaded_image_name}}
         wf["11"] = {
             "class_type": "ImageScale",
@@ -504,12 +624,49 @@ def _build_comfyui_workflow(
         latent_ref = ["6", 0]
         eff_denoise = 1.0
 
+    # Keep the VAE source latent even when an optional control node is active.
+    # The same scaled image feeds both branches, without a second center crop.
+    positive, negative_ref = ["4", 0], ["5", 0]
+    if use_depth:
+        wf["depth"] = {
+            "class_type": "DepthAnythingV2Preprocessor",
+            "inputs": {"image": ["11", 0], "resolution": max(w, h),
+                       "ckpt_name": "depth_anything_v2_vitl.pth"},
+        }
+        wf["depth_scale"] = {
+            "class_type": "ImageScale",
+            "inputs": {**wf["11"]["inputs"], "image": ["depth", 0]},
+        }
+        wf["depth_control"] = {
+            "class_type": "MOSSImageControl",
+            "inputs": {"positive": positive, "negative": negative_ref, "vae": vae_ref,
+                       "depth_map": ["depth_scale", 0], "strength": 0.85,
+                       "start_percent": 0.0, "end_percent": 0.78},
+        }
+        positive, negative_ref = ["depth_control", 0], ["depth_control", 1]
+        eff_denoise = max(eff_denoise, 0.72)
+    if arch == "anima" and mode == "i2i" and anima_lllite_model:
+        ctrl = {"model": model_ref, "image": ["11", 0], "strength": 0.8,
+                "start_percent": 0.0, "end_percent": 0.9}
+        if "AnimaLLLiteApply_sdscripts" in nodes:
+            wf["lllite"] = {
+                "class_type": "AnimaLLLiteApply_sdscripts",
+                "inputs": {**ctrl, "lllite_name": anima_lllite_model, "preserve_wrapper": True},
+            }
+        elif {"AnimaLLLiteApply", "ModelPatchLoader"} <= nodes:
+            wf["patch"] = {"class_type": "ModelPatchLoader", "inputs": {"name": anima_lllite_model}}
+            wf["lllite"] = {
+                "class_type": "AnimaLLLiteApply",
+                "inputs": {**ctrl, "model_patch": ["patch", 0]},
+            }
+        if "lllite" in wf:
+            model_ref = ["lllite", 0]
     wf["7"] = {
         "class_type": "KSampler",
         "inputs": {
             "model": model_ref,
-            "positive": ["4", 0],
-            "negative": ["5", 0],
+            "positive": positive,
+            "negative": negative_ref,
             "latent_image": latent_ref,
             "seed": seed,
             "steps": max(1, min(100, int(steps))),
@@ -602,6 +759,8 @@ async def _probe_comfy_moss_nodes(session: aiohttp.ClientSession, base: str) -> 
         "FluxKontextImageScale",
         "TextEncodeMOSSImageOstrisEdit",
         "MOSSImageOstrisEditModelPatch",
+        "MOSSImageControl",
+        "DepthAnythingV2Preprocessor",
     ):
         try:
             async with session.get(f"{base}/object_info/{node_name}", timeout=timeout) as resp:
@@ -624,6 +783,82 @@ async def _probe_comfy_moss_nodes(session: aiohttp.ClientSession, base: str) -> 
     except Exception:
         pass
     return found_nodes, available_loras, loras_probed
+
+
+async def _probe_anima_control(
+    session: aiohttp.ClientSession, base: str, requested: str,
+) -> tuple[set[str], str]:
+    """Select an installed LLLite model for the node that actually exposes it."""
+    async def definition(name: str) -> dict[str, Any] | None:
+        try:
+            async with session.get(f"{base}/object_info/{name}", timeout=aiohttp.ClientTimeout(total=4)) as response:
+                if response.status == 200:
+                    return (await response.json()).get(name)
+        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError, AttributeError):
+            pass
+        return None
+
+    for node, field in (("AnimaLLLiteApply_sdscripts", "lllite_name"), ("ModelPatchLoader", "name")):
+        spec = await definition(node)
+        if not spec:
+            continue
+        options = _extract_comfy_combo_options(spec.get("input", {}).get("required", {}).get(field))
+        name = _match_comfy_lora_name(requested, set(options), bool(options))
+        if not name and not requested:
+            name = next((v for v in options if "anima" in v.lower() and "lllite" in v.lower()), "")
+        if name:
+            if node == "ModelPatchLoader":
+                if await definition("AnimaLLLiteApply") is None:
+                    continue
+                return {node, "AnimaLLLiteApply"}, name
+            return {node}, name
+    return set(), ""
+
+
+def is_monochrome_panel(style: dict[str, Any], page: dict[str, Any], metadata: dict[str, Any]) -> bool:
+    """A page-level color exception (e.g. a color frontispiece) wins over the book."""
+    override = page.get("color_mode_override")
+    if override:
+        return override == "monochrome"
+    if metadata.get("redraw_mode") == "bw_remaster_hd":
+        return True
+    if style.get("color_mode"):
+        return style["color_mode"] == "monochrome"
+    return style.get("preset") in ("monochrome_seinen", "shonen_action_ink", "bw_remaster_hd")
+
+
+def normalize_panel_output(raw: bytes, monochrome: bool) -> bytes:
+    if not monochrome:
+        return raw
+    from mangaflow.postprocess.ink_normalize import normalize_monochrome_image
+
+    buf = io.BytesIO()
+    with Image.open(io.BytesIO(raw)) as image:
+        normalize_monochrome_image(image).save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def bind_panel_source(
+    project_dir: Path, manifest: dict[str, Any], page: dict[str, Any], panel: dict[str, Any],
+    params: dict[str, Any], *, denoise_override: float | None = None,
+) -> bytes | None:
+    """Resolve the binding fail-closed for first render, page jobs and single-panel retries."""
+    meta = manifest.get("metadata") or {}
+    params["monochrome"] = is_monochrome_panel(manifest.get("style") or {}, page, meta)
+    params["studio_visual"] = True
+    binding = (meta.get("source_panels") or {}).get(panel["id"]) or {}
+    raw_path = panel.get("source_panel_path") or panel.get("redraw_source_path") or binding.get("source_panel_path")
+    if not raw_path and manifest.get("mode") not in ("manga2manga", "comic_to_manga"):
+        return None
+    source = resolve_project_asset(project_dir, raw_path)
+    if not source:
+        raise FileNotFoundError(f"Missing redraw source for {panel['id']}. Replan or restore the source crop.")
+    denoise = denoise_override if denoise_override is not None else panel.get("redraw_denoise", 0.6)
+    params.update(source_panel_path=str(source), mode="i2i", denoise=max(0.05, min(0.68, float(denoise))))
+    if binding.get("source_panel_path") and Path(binding["source_panel_path"]).name == source.name:
+        return source.read_bytes()
+    # Imported and older projects can point directly at the untreated crop.
+    return clean_redraw_source(source)
 
 
 async def _submit_comfyui_workflow_and_wait(
@@ -1008,6 +1243,13 @@ async def run_comfyui_generation(
 
     mode = str(params.get("mode") or "t2i").lower()
     architecture = str(params.get("architecture") or "anima").lower()
+    source_path = str(params.get("source_panel_path") or params.get("redraw_source_path") or "")
+    if source_path:
+        if not source_image_bytes:
+            raise FileNotFoundError("Missing prepared source image for comic redraw")
+        mode = "inpaint" if mode == "inpaint" else "i2i"
+    if mode in ("i2i", "inpaint") and not source_image_bytes:
+        raise ValueError("Source-conditioned generation requires image bytes")
     uploaded_img = ""
     uploaded_mask = ""
     if source_image_bytes and mode in ("i2i", "inpaint"):
@@ -1029,8 +1271,28 @@ async def run_comfyui_generation(
         prompt_text = str(params.get("prompt_danbooru") or params.get("prompt") or params.get("prompt_natural") or "").strip()
     negative_text = str(params.get("negative_prompt") or "low quality, worst quality, blurry, watermark, text, speech bubble").strip()
 
+    # Apply visual prompt lock BEFORE MOSS Picture-N reference bindings so raw prose is stripped
+    # while explicit user inpaint edit_instruction and MOSS Picture-to-Character bindings stay intact.
+    if source_path or params.get("studio_visual") or params.get("monochrome"):
+        from mangaflow.director.prompt_compiler import lock_visual_prompt
+
+        edit_instr_raw = str(params.get("edit_instruction") or "").strip()
+        if mode == "inpaint" and edit_instr_raw:
+            base_wo_instr = prompt_text
+            if base_wo_instr.startswith(edit_instr_raw):
+                base_wo_instr = base_wo_instr[len(edit_instr_raw):].lstrip(",;:. \n")
+            locked_base, negative_text = lock_visual_prompt(base_wo_instr, negative_text, bool(params.get("monochrome")))
+            prompt_text = f"{edit_instr_raw}, {locked_base}" if locked_base else edit_instr_raw
+        else:
+            prompt_text, negative_text = lock_visual_prompt(prompt_text, negative_text, bool(params.get("monochrome")))
+
     loras_list: list[dict[str, Any]] = [dict(l) for l in (params.get("loras") or []) if isinstance(l, dict)]
     moss_nodes: set[str] | None = None
+    depth_lora, lllite = "", ""
+    if architecture == "anima" and source_path and mode == "i2i":
+        moss_nodes, lllite = await _probe_anima_control(
+            session, base, str(params.get("anima_lllite_model") or ""),
+        )
     moss_edit_backend = "none"
     moss_edit_format = "ai-toolkit"
     uploaded_moss_refs: list[tuple[str, str, str, int]] = []
@@ -1061,7 +1323,65 @@ async def run_comfyui_generation(
         found_nodes, avail_loras, _loras_probed = await _probe_comfy_moss_nodes(session, base)
         moss_nodes = found_nodes
         edit_mode = str(params.get("moss_edit_node_mode") or "auto").lower()
-        if edit_mode != "none" and (
+        # Prefer native MOSS-Image-Edit (Qwen3.5-9B multimodal vision + Edit LoRA) for comic redraws when installed!
+        # Unlike blind depth-only ControlNet, MOSS-Image-Edit sees the exact B&W/3D source panel pixels and colorizes/redraws
+        # in-place with near-100% lineart & silhouette fidelity and zero hallucinated scenery.
+        moss_source_edit_lora = ""
+        if (
+            source_path
+            and mode == "i2i"
+            and uploaded_img
+            and edit_mode != "none"
+            and "TextEncodeMOSSImageEdit" in found_nodes
+            and _loras_probed
+        ):
+            moss_source_edit_lora = _match_comfy_lora_name(
+                str(params.get("moss_edit_lora") or "moss_image_edit_lora_rank_64_bf16.safetensors"),
+                avail_loras,
+                _loras_probed,
+            ) or next(
+                (
+                    name for name in sorted(avail_loras)
+                    if "moss" in name.lower() and "edit" in name.lower() and "charref" not in name.lower()
+                ),
+                "",
+            )
+        if moss_source_edit_lora:
+            moss_edit_backend = "native"
+            moss_edit_format = "Moss-Image-Edit"
+            uploaded_moss_refs.append((uploaded_img, "source", "Original Manga Panel", 0))
+            if not any(str(l.get("name") or "").lower() == moss_source_edit_lora.lower() for l in loras_list):
+                loras_list.append({"name": moss_source_edit_lora, "strength": 1.0, "enabled": True})
+            # Moss-Image-Edit uses vision=False (source pixels live purely in VAE ref_kv), so keep the edit prompt
+            # concise & direct without generic character-description buzzwords that hallucinate people into landscapes!
+            rm_low = str(params.get("redraw_mode") or "").lower()
+            if bool(params.get("monochrome")) or rm_low in ("monochrome_ink", "bw_remaster_hd", "remaster"):
+                prompt_text = (
+                    "Redraw this comic panel into crisp authentic Japanese black-and-white manga ink lineart with "
+                    "clean halftone screentones. Keep every ink line, subject, pose, composition, and background "
+                    "detail completely identical to the original image while removing any printed text or watermarks."
+                )
+            elif rm_low in ("colorize", "bw_to_full_color", "webcomic_to_anime_color", "auto", ""):
+                prompt_text = (
+                    "Colorize this black and white manga panel into a vibrant full-color Japanese anime illustration "
+                    "with rich cel shading and dramatic atmospheric lighting. Keep every ink line, subject, anatomy, "
+                    "expression, and background detail completely identical to the original image."
+                )
+            else:
+                prompt_text = (
+                    "Redraw this comic panel into polished full-color Japanese anime manga artwork with clean lineart "
+                    "and cinematic lighting. Keep every subject, pose, composition, and background detail completely "
+                    "identical to the original image while removing any printed text or watermarks."
+                )
+        elif source_path and mode == "i2i":
+            requested = str(params.get("moss_depth_control_lora") or "moss_image_color_depth_control.safetensors")
+            depth_lora = _match_comfy_lora_name(requested, avail_loras, _loras_probed) or ""
+            if not _loras_probed and not params.get("moss_depth_control_lora"):
+                depth_lora = ""
+            if not depth_lora and not params.get("moss_depth_control_lora"):
+                depth_lora = next((name for name in sorted(avail_loras)
+                                   if all(k in name.lower() for k in ("moss", "depth", "control"))), "")
+        if not moss_source_edit_lora and edit_mode != "none" and (
             mode == "t2i"
             or (mode == "inpaint" and bool(params.get("moss_inpaint_use_charref", True)))
         ):
@@ -1352,7 +1672,11 @@ async def run_comfyui_generation(
         height=int(params.get("height") or 1024),
         seed=seed,
         steps=int(params.get("steps") or (36 if architecture == "moss_image" else 28)),
-        cfg=float(params.get("cfg") or (3.0 if architecture == "moss_image" else 4.5)),
+        cfg=float(
+            min(2.5, float(params.get("cfg") or 2.5))
+            if (architecture == "moss_image" and moss_edit_format == "Moss-Image-Edit" and source_path)
+            else (params.get("cfg") or (3.0 if architecture == "moss_image" else 4.5))
+        ),
         sampler_name=str(params.get("sampler_name") or ("euler" if architecture == "moss_image" else "er_sde")),
         scheduler=str(params.get("scheduler") or "simple"),
         model_name=str(params.get("model") or (DEFAULT_MOSS_MODEL if architecture == "moss_image" else DEFAULT_ANIMA_MODEL)),
@@ -1375,6 +1699,10 @@ async def run_comfyui_generation(
         moss_image_strength=eff_moss_img_str,
         uploaded_moss_refs=uploaded_moss_refs,
         available_nodes=moss_nodes,
+        source_panel_path=source_path,
+        moss_depth_control_lora=depth_lora,
+        anima_lllite_model=lllite,
+        is_monochrome=bool(params.get("monochrome")),
     )
 
     # Automatic VRAM hygiene for heavy MOSS-Image multi-ref workflows (prevents 24GB WDDM shared-VRAM thrash!)
@@ -1817,6 +2145,24 @@ async def execute_panel_operation(
     elif existing_target_file is not None and mode in ("i2i", "inpaint"):
         source_bytes = existing_target_file.read_bytes()
 
+    source_params: dict[str, Any] = {}
+    if pdir is not None and target_kind == "panel":
+        manifest = _read_json(pdir / "manifest.json") or {}
+        match = next(((pg, pnl) for pg in manifest.get("pages", []) for pnl in pg.get("panels", [])
+                      if pnl.get("id") == panel_id), None)
+        if match:
+            page, panel = match
+            original = bind_panel_source(pdir, manifest, page, panel, source_params,
+                                         denoise_override=payload.get("denoise"))
+            if original is not None:
+                if mode == "inpaint":
+                    # The mask belongs to the current render. Preserve those exact pixels.
+                    source_bytes = source_bytes or original
+                    source_params["mode"] = "inpaint"
+                else:
+                    source_bytes, mode = original, "i2i"
+        elif manifest.get("mode") == "manga2manga":
+            raise ValueError(f"Unknown redraw panel {panel_id}")
     if payload.get("mask_image_data_url"):
         mask_bytes = _decode_data_url(str(payload["mask_image_data_url"]))
     elif payload.get("mask_path"):
@@ -1911,7 +2257,7 @@ async def execute_panel_operation(
             if inherited_styles:
                 explicit_overrides["references"] = [*explicit_overrides["references"], *inherited_styles]
 
-    eff_params = {**inherited_base, **explicit_overrides}
+    eff_params = {**inherited_base, **explicit_overrides, **source_params}
     # Defense-in-depth Cast-Subset Anchor Safety Gate (`#324`) for explicit caller-supplied `style`/`scene_chain` refs:
     if pdir is not None and isinstance(eff_params.get("references"), list):
         from .style_lock import resolve_panel_cast_ids_for_asset
@@ -2048,6 +2394,10 @@ async def execute_panel_operation(
         else:
             final_img = composite_masked_inpaint(orig_full_img, final_img, mask_full_img, feather_radius=feather)
 
+    if source_params.get("monochrome"):
+        from mangaflow.postprocess.ink_normalize import normalize_monochrome_image
+
+        final_img = normalize_monochrome_image(final_img)
     atomic_save_image(final_img, out_path, fmt="PNG")
     data_url = _pil_to_data_url(final_img, "PNG")
 
@@ -2240,6 +2590,8 @@ async def apply_panel_bg_dedetail(
 
     dest_path = pdir / "panels" / f"{panel_id}.png"
     dest_path.parent.mkdir(parents=True, exist_ok=True)
+    mono = is_monochrome_panel(manifest.get("style") or {}, pg, manifest.get("metadata") or {})
+    out_bytes = normalize_panel_output(out_bytes, mono)
     atomic_write_bytes(dest_path, out_bytes)
 
     used_seed = int(meta.get("seed") or panel_gp.get("seed") or 0)

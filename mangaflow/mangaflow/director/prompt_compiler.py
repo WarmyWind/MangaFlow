@@ -654,11 +654,84 @@ def _framing_guidance_natural(role: PanelRole) -> str:
     }[role]
 
 
+# Studio keeps prose, lettering and cast labels in the manifest only. The renderer
+# consumes visual descriptions, including on Step 4 recompiles and MOSS JSON layouts.
+FRAME_LOCK = (
+    "single continuous frame, strictly no text, no Chinese/Japanese/English letters, "
+    "no speech bubbles, no book cover typography, no watermark, no inset or split panels"
+)
+INK_LOCK = "pure black and white ink, monochrome, neutral grayscale halftone screentones, zero color"
+TEXT_NEGATIVE = (
+    "text, Chinese text, Japanese text, English letters, gibberish, garbled text, "
+    "book cover typography, subtitles, speech bubbles, legacy speech bubble, balloon outlines, "
+    "SFX lettering, watermark, scanlation credit, signature, logo, UI, multi-panel comic page, "
+    "split screen, inset panel, picture-in-picture, panel borders, duplicate composition"
+)
+
+
+def visual_english(value: str) -> str:
+    """Keep only printable English prompt syntax. Never transliterate prose or names."""
+    return " ".join(re.sub(r"[^\x20-\x7e]+", " ", value or "").split()).strip(" ,")
+
+
+def lock_visual_prompt(prompt: str, negative: str, monochrome: bool) -> tuple[str, str]:
+    """Idempotent at the provider boundary. Preserve structured MOSS coordinates."""
+    def lock_caption(caption: str) -> str:
+        clean = visual_english(caption)
+        if FRAME_LOCK not in clean:
+            clean = f"{clean}, {FRAME_LOCK}".strip(", ")
+        if monochrome and INK_LOCK not in clean:
+            clean = f"{INK_LOCK}. {clean}"
+        return clean
+
+    layout = None
+    if prompt.lstrip().startswith("{"):
+        try:
+            layout = json.loads(prompt)
+        except ValueError:
+            pass
+    if isinstance(layout, dict) and isinstance(layout.get("summary"), dict):
+        summary = layout["summary"]
+        summary["caption"] = lock_caption(str(summary.get("caption") or ""))
+        for item in layout.get("items") or []:
+            if isinstance(item, dict) and "caption" in item:
+                item["caption"] = visual_english(str(item["caption"]))
+        positive = json.dumps(layout, ensure_ascii=True)
+    else:
+        positive = lock_caption(prompt)
+    ink_negative = "color, full color, chromatic tint, colored ink, saturated, sepia" if monochrome else ""
+    return positive, _dedupe_tags(", ".join((TEXT_NEGATIVE, ink_negative, negative)))
+
+
+def _studio_visual_prompts(
+    panel: PanelSpec, manifest: ProjectManifest, color_mode: ColorMode, tags: str,
+) -> tuple[str, str, str]:
+    mono = color_mode == ColorMode.MONOCHROME
+    style = manifest.style
+    if mono:
+        medium = "Japanese manga, crisp variable weight ink contours and expressive hatching"
+    elif color_mode != style.color_mode:
+        medium = "luminous full color anime illustration, painterly shading"
+    else:
+        medium = style.art_style
+    action = visual_english(panel.action_and_expression)
+    negative = _dedupe_tags(", ".join((
+        COLOR_MODE_DANBOORU_NEGATIVE[color_mode], COMMON_ARTIFACT_NEGATIVES, style.extra_negative or "",
+        "scanlation watermark, translator credit box, garbled katakana" if panel.redraw_source_path else "",
+    )))
+    natural, negative = lock_visual_prompt(f"{action} {medium}. {style.line_style}.", negative, mono)
+    dan, _ = lock_visual_prompt(f"{tags}, {medium}, clean lineart", negative, mono)
+    return sanitize_for_visual_safety(natural), sanitize_for_visual_safety(dan), negative
+
+
 def compile_panel_prompts(panel: PanelSpec, manifest: ProjectManifest) -> tuple[str, str, str]:
     """Compile (prompt_natural, prompt_danbooru, negative_prompt) for a single PanelSpec."""
     style = manifest.style
     page_obj = next((pg for pg in manifest.pages if pg.page == panel.page), None)
     eff_color_mode = (page_obj.color_mode_override if page_obj and page_obj.color_mode_override else style.color_mode)
+    studio_tags = (manifest.metadata.get("studio_visual_tags") or {}).get(panel.id)
+    if studio_tags is not None:
+        return _studio_visual_prompts(panel, manifest, eff_color_mode, studio_tags)
     eff_style = style.model_copy(update={"color_mode": eff_color_mode}) if eff_color_mode != style.color_mode else style
     target_is_3d = is_3d_style(eff_style, panel.redraw_mode)
     chars = [c for cid in panel.character_ids if (c := manifest.get_character(cid)) is not None]
@@ -1731,332 +1804,6 @@ def compile_character_sheet_prompt(
 
 # ---------------- MOSS-Image Native JSON/BBox & CharRef Prompt Compiler ----------------
 
-def _align16(v: int) -> int:
-    return max(64, int(round(v / 16.0)) * 16)
-
-
-def _norm_rect_to_moss_yxyx(
-    x0_frac: float,
-    y0_frac: float,
-    x1_frac: float,
-    y1_frac: float,
-    width: int,
-    height: int,
-) -> list[int]:
-    """Convert normalized [0..1] box to MOSS-Image `abs_centralized` `yxyx` `[ymin, xmin, ymax, xmax]`.
-
-    MOSS-Image centers `(0, 0)` at the canvas center so coordinates span `[-H/2, +H/2]` and `[-W/2, +W/2]`.
-    """
-    half_w = width / 2.0
-    half_h = height / 2.0
-    ymin = int(round(max(0.0, min(1.0, y0_frac)) * height - half_h))
-    xmin = int(round(max(0.0, min(1.0, x0_frac)) * width - half_w))
-    ymax = int(round(max(0.0, min(1.0, y1_frac)) * height - half_h))
-    xmax = int(round(max(0.0, min(1.0, x1_frac)) * width - half_w))
-    if ymax <= ymin:
-        ymax = min(int(round(half_h)), ymin + 16)
-    if xmax <= xmin:
-        xmax = min(int(round(half_w)), xmin + 16)
-    return [ymin, xmin, ymax, xmax]
-
-
-def compile_moss_json_layout(
-    panel: PanelSpec,
-    manifest: ProjectManifest,
-    *,
-    width: int | None = None,
-    height: int | None = None,
-    ref_anchors: list[str] | None = None,
-) -> dict[str, Any] | None:
-    """Compile a multi-character OR wide single-character PanelSpec into MOSS-Image's official JSON/BBox layout schema.
-
-    Uses `summary.caption`, `items[{label, caption, bbox}]`, `bbox_format="yxyx"`,
-    `bbox_coord_space="abs_centralized"` so MOSS-Image isolates multiple characters cleanly without attribute bleed,
-    and anchors wide (`aspect >= 1.35`) solo panels into one continuous scene without multi-panel splitting or cloning.
-    """
-    w = _align16(int(width or panel.gen_size[0]))
-    h = _align16(int(height or panel.gen_size[1]))
-    regions_pack = compile_panel_regions(panel, manifest)
-    has_multi_regions = bool(regions_pack and len(regions_pack.get("regions") or []) >= 2)
-    is_wide_solo = bool(
-        not has_multi_regions
-        and len(panel.character_ids) == 1
-        and panel.role not in (PanelRole.SCENERY, PanelRole.COVER)
-        and (w / max(1, h)) >= 0.90
-    )
-    if not has_multi_regions and not is_wide_solo:
-        return None
-
-    style = manifest.style
-    page_obj = next((pg for pg in manifest.pages if pg.page == panel.page), None)
-    eff_cm = page_obj.color_mode_override if (page_obj and page_obj.color_mode_override) else style.color_mode
-    eff_style = style.model_copy(update={"color_mode": eff_cm}) if eff_cm != style.color_mode else style
-    loc = manifest.get_location(panel.location_id) if panel.location_id else None
-    id_to_name: dict[str, str] = {c.id: c.name for c in manifest.characters}
-    id_to_name.update({l.id: l.name for l in manifest.locations})
-
-    action_txt = clean_prompt_placeholders_and_ids(panel.action_and_expression or panel.beat_summary, id_to_name)
-    if eff_cm == ColorMode.MONOCHROME:
-        action_txt = sanitize_for_monochrome(action_txt)
-
-    summary_bits = [
-        f"{style.art_style}. {style.line_style}.",
-        f"Camera: {_framing_guidance_natural(panel.role)} ({panel.camera_angle}).",
-    ]
-    if loc and panel.role != PanelRole.INSERT:
-        loc_s = clean_prompt_placeholders_and_ids(
-            f"{loc.name} ({loc.time_of_day}): {loc.architecture_and_props}. Lighting: {loc.lighting}.",
-            id_to_name,
-        )
-        summary_bits.append(sanitize_for_monochrome(loc_s) if eff_cm == ColorMode.MONOCHROME else loc_s)
-    if action_txt:
-        summary_bits.append(f"Scene action: {action_txt}")
-    if ref_anchors:
-        summary_bits.insert(0, " ".join(ref_anchors))
-    if eff_cm == ColorMode.MONOCHROME:
-        summary_bits.append("Strictly pure monochrome black ink, white paper, and crisp halftone screentones, zero color.")
-    summary_bits.append("Single continuous borderless illustration filling 100% of the canvas edge-to-edge with zero panel borders, zero split lines, and zero printed text.")
-
-    items: list[dict[str, Any]] = []
-    if has_multi_regions:
-        regions = regions_pack["regions"]  # type: ignore[index]
-        # Distribute non-overlapping horizontal bounding boxes cleanly across the canvas
-        n = len(regions)
-        for idx, reg in enumerate(regions):
-            cid = str(reg.get("character_id", ""))
-            ch = manifest.get_character(cid)
-            if ch is None:
-                continue
-            sv = (panel.character_states or {}).get(cid, "")
-            c_desc = character_descriptor_for_role(ch, panel.role, eff_style, state_variant=sv)
-            x0 = 0.04 + (idx * (0.92 / n))
-            x1 = min(0.96, x0 + (0.92 / n) - 0.02)
-            y0 = 0.08 if panel.role != PanelRole.FULL else 0.05
-            y1 = 0.96
-            items.append(
-                {
-                    "label": "character",
-                    "caption": sanitize_for_visual_safety(f"{ch.name}: {c_desc}"),
-                    "bbox": _norm_rect_to_moss_yxyx(x0, y0, x1, y1, w, h),
-                }
-            )
-    else:
-        cid = panel.character_ids[0]
-        ch = manifest.get_character(cid)
-        if ch is not None:
-            sv = (panel.character_states or {}).get(cid, "")
-            c_desc = character_descriptor_for_role(ch, panel.role, eff_style, state_variant=sv)
-            items.append(
-                {
-                    "label": "character",
-                    "caption": sanitize_for_visual_safety(f"{ch.name} (solo single character in frame): {c_desc}"),
-                    "bbox": _norm_rect_to_moss_yxyx(0.16, 0.05, 0.84, 0.97, w, h),
-                }
-            )
-
-    if not items:
-        return None
-    return {
-        "summary": {"caption": sanitize_for_visual_safety(" ".join(summary_bits))},
-        "items": items,
-        "bbox_format": "yxyx",
-        "bbox_coord_space": "abs_centralized",
-    }
-
-
-def compile_moss_whole_page_json_layout(
-    page: PageSpec,
-    manifest: ProjectManifest,
-    *,
-    width: int | None = None,
-    height: int | None = None,
-    include_text_items: bool = False,
-) -> dict[str, Any]:
-    """Compile an entire multi-panel `PageSpec` into MOSS-Image native JSON/BBox layout for `whole_page` rendering."""
-    style = manifest.style
-    pw = max(1, int(style.page_width))
-    ph = max(1, int(style.page_height))
-    out_w = _align16(int(width or pw))
-    out_h = _align16(int(height or ph))
-    eff_cm = page.color_mode_override or style.color_mode
-    eff_style = style.model_copy(update={"color_mode": eff_cm}) if eff_cm != style.color_mode else style
-    id_to_name: dict[str, str] = {c.id: c.name for c in manifest.characters}
-    id_to_name.update({l.id: l.name for l in manifest.locations})
-
-    summary_caption = (
-        f"Full-page multi-panel manga page ({len(page.panels)} panels, {style.reading_direction.value.upper()} reading order). "
-        f"{style.art_style}. {style.line_style}. Palette: {style.color_palette}. "
-        f"Clean white gutters and crisp black panel borders between panels; strictly NO baked-in speech bubbles or text unless explicitly specified."
-    )
-    items: list[dict[str, Any]] = []
-    for p in page.panels:
-        rx, ry, rw, rh = p.rect
-        x0_f, y0_f = rx / pw, ry / ph
-        x1_f, y1_f = (rx + rw) / pw, (ry + rh) / ph
-        char_bits = []
-        for cid in p.character_ids:
-            ch = manifest.get_character(cid)
-            if ch is not None:
-                sv = (p.character_states or {}).get(cid, "")
-                char_bits.append(f"{ch.name} ({character_descriptor_for_role(ch, p.role, eff_style, state_variant=sv)})")
-        act = clean_prompt_placeholders_and_ids(p.action_and_expression or p.beat_summary, id_to_name)
-        if eff_cm == ColorMode.MONOCHROME:
-            act = sanitize_for_monochrome(act)
-        cap_parts = [f"Panel P{p.index_in_page} ({p.role.value}, {p.camera_angle}): {act}"]
-        if char_bits:
-            cap_parts.append("Characters: " + "; ".join(char_bits))
-        items.append(
-            {
-                "label": "panel",
-                "caption": sanitize_for_visual_safety(" ".join(cap_parts)),
-                "bbox": _norm_rect_to_moss_yxyx(x0_f, y0_f, x1_f, y1_f, out_w, out_h),
-            }
-        )
-        if include_text_items:
-            for t in p.texts:
-                if not t.text.strip():
-                    continue
-                tx = x0_f + float(t.pos[0]) * (rw / pw)
-                ty = y0_f + float(t.pos[1]) * (rh / ph)
-                bw_f = min(0.18, max(0.06, (rw / pw) * 0.28))
-                bh_f = min(0.16, max(0.05, (rh / ph) * 0.26))
-                items.append(
-                    {
-                        "label": "text",
-                        "caption": f"{t.kind.value} text inside Panel P{p.index_in_page}",
-                        "text": t.text,
-                        "bbox": _norm_rect_to_moss_yxyx(
-                            max(x0_f, tx - bw_f / 2),
-                            max(y0_f, ty - bh_f / 2),
-                            min(x1_f, tx + bw_f / 2),
-                            min(y1_f, ty + bh_f / 2),
-                            out_w,
-                            out_h,
-                        ),
-                    }
-                )
-    return {
-        "summary": {"caption": sanitize_for_visual_safety(summary_caption)},
-        "items": items,
-        "bbox_format": "yxyx",
-        "bbox_coord_space": "abs_centralized",
-    }
-
-
-def build_moss_reference_prefix(ref_roles: list[tuple[str, str]]) -> str:
-    """Build MOSS-Image Edit / CharRef natural reference preamble (`Picture 1`, `Picture 2`, ...).
-
-    `ref_roles` is a list of `(role, label)` tuples ordered identically to `image_0`, `image_1`, `image_2`.
-    """
-    if not ref_roles:
-        return ""
-    clauses: list[str] = []
-    for idx, (role, label) in enumerate(ref_roles, start=1):
-        lbl = (label or "subject").strip()
-        if role == "source":
-            clauses.append(
-                f"Follow the core layout, camera framing, and subject silhouettes of Picture {idx} ({lbl}) while cleanly re-rendering in target style without legacy text or bubbles."
-            )
-        elif role == "character":
-            clauses.append(
-                f"Strictly preserve Picture {idx} ({lbl})'s exact facial features, hairstyle, bangs, clothing details, and visual identity; do NOT invent extra hairpins, hair ornaments, or unrelated accessories."
-            )
-        elif role == "style":
-            clauses.append(f"Match the exact ink linework, shading, and art style of Picture {idx} ({lbl}).")
-        else:
-            clauses.append(f"Maintain visual continuity with Picture {idx} ({lbl}).")
-    return " ".join(clauses)
-
-
-def bind_moss_json_picture_refs(
-    base_prompt: str,
-    moss_refs: list[tuple[str, str, str]],
-) -> str:
-    """Bind `Picture 1..N` reference anchors into BOTH `summary.caption` and each matching JSON BBox character item.
-
-    On multi-character panels (e.g. 2-3 characters with separate BBoxes), anchoring each `items[i].caption`
-    directly to its exact `Picture N` prevents identity swap and attribute bleed across bounding boxes.
-    """
-    if not moss_refs:
-        return base_prompt
-    ref_prefix = build_moss_reference_prefix([(role, lbl) for _, role, lbl in moss_refs])
-    if not ref_prefix:
-        return base_prompt
-
-    if base_prompt.lstrip().startswith("{"):
-        try:
-            parsed = json.loads(base_prompt)
-            if isinstance(parsed, dict) and isinstance(parsed.get("summary"), dict):
-                cur_cap = str(parsed["summary"].get("caption", "")).strip()
-                if "Picture 1" not in cur_cap:
-                    parsed["summary"]["caption"] = f"{ref_prefix} {cur_cap}".strip()
-
-                # Match each character BBox item to its exact Picture N index by normalized character name
-                char_pic_pairs: list[tuple[int, str, str]] = []
-                for idx, (_up, role, lbl) in enumerate(moss_refs, start=1):
-                    if role == "character":
-                        raw_lbl = (lbl or "").strip()
-                        base_name = re.sub(r"\s*\([^)]*\)\s*$", "", raw_lbl).strip()
-                        if base_name:
-                            char_pic_pairs.append((idx, base_name, raw_lbl))
-
-                items = parsed.get("items")
-                if isinstance(items, list) and char_pic_pairs:
-                    for item in items:
-                        if not isinstance(item, dict) or item.get("label") != "character":
-                            continue
-                        cap = str(item.get("caption", "")).strip()
-                        if not cap or "Picture " in cap:
-                            continue
-                        cap_low = cap.lower()
-                        for pic_idx, base_name, raw_lbl in char_pic_pairs:
-                            bn_low = base_name.lower()
-                            if cap_low.startswith(bn_low) or f"{bn_low}:" in cap_low or f"{bn_low}：" in cap_low:
-                                item["caption"] = (
-                                    f"Exact character from Picture {pic_idx} ({raw_lbl}), strictly matching Picture {pic_idx}'s face, hairstyle, and outfit — {cap}"
-                                )
-                                break
-                return json.dumps(parsed, ensure_ascii=False)
-        except Exception:
-            pass
-
-    if "Picture 1" in base_prompt:
-        return base_prompt
-    return f"{ref_prefix}\n\n{base_prompt}"
-
-
-def compile_moss_panel_prompt(
-    panel: PanelSpec,
-    manifest: ProjectManifest,
-    *,
-    width: int | None = None,
-    height: int | None = None,
-    use_json_layout: bool = True,
-    ref_roles: list[tuple[str, str]] | None = None,
-) -> str:
-    """Compile the optimal prompt string for MOSS-Image (Qwen3.5-9B 4K-context encoder).
-
-    - Uses MOSS native structured JSON/BBox layout for multi-character panels when `use_json_layout=True`.
-    - Otherwise emits rich natural-language prompt (keeping full Qwen3.5-9B semantic expressiveness rather
-      than compressing to Danbooru tags), prepended with `Picture 1..N` CharRef/Control anchors when present.
-    """
-    ref_prefix = build_moss_reference_prefix(ref_roles or [])
-    if use_json_layout:
-        layout = compile_moss_json_layout(
-            panel,
-            manifest,
-            width=width,
-            height=height,
-            ref_anchors=[ref_prefix] if ref_prefix else None,
-        )
-        if layout is not None:
-            return json.dumps(layout, ensure_ascii=False)
-    base_nat = (panel.prompt_natural or "").strip()
-    if not base_nat:
-        base_nat, _, _ = compile_panel_prompts(panel, manifest)
-    return f"{ref_prefix}\n\n{base_nat}".strip() if ref_prefix else base_nat
-
-
 def compile_location_sheet_prompt(
     loc: LocationBible,
     style: StyleSpec,
@@ -2264,6 +2011,15 @@ def compile_moss_json_layout(
 
     if not items:
         return None
+    if panel.id in (manifest.metadata.get("studio_visual_tags") or {}):
+        # The generic layout includes location names and default outfits. Keep only
+        # the visual plan and stable facial traits when crossing worlds.
+        summary_bits = [visual_english(a) for a in ref_anchors or []]
+        summary_bits.append(compile_panel_prompts(panel, manifest)[0])
+        for idx, item in enumerate(items):
+            char = manifest.get_character(panel.character_ids[idx]) if idx < len(panel.character_ids) else None
+            head = visual_english(char.slots.head) if char and char.slots else ""
+            item["caption"] = f"Subject {idx + 1}, {head}".rstrip(", ")
     return {
         "summary": {"caption": sanitize_for_visual_safety(" ".join(summary_bits))},
         "items": items,

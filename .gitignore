@@ -52,6 +52,10 @@ MangaFlowStudio/dist_release/
 
 # --- Internal Dev Scratchpads ---
 /mangaflow/COORDINATE.md
+/AGENTS.md
+/HANDOFF*.md
+/MangaFlow-Review/
+debug.log
 
 # --- Secrets, Credentials & Local Overrides ---
 .env

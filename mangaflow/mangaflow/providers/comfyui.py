@@ -895,11 +895,13 @@ class ComfyUIProvider(ImageProvider):
                     bubble_small[min_y : max_y + 1, min_x : max_x + 1] |= filled
                     found_any = True
 
-            # General bottom-margin watermark suppressor (catches white-outlined dark text stamps like `pixiv...:xxx`, URLs, credits)
+            # General bottom-margin watermark suppressor (catches white-outlined dark text stamps on COLOR / 3D frames;
+            # skip on pure monochrome B&W ink scans where white paper + black rubble/hatching fills every column!)
+            is_colored_source = float((chroma >= 24.0).mean()) >= 0.08
             wm_y0 = max(0, int(round(ah * 0.925)))
             wm_band = gray[wm_y0:ah, :]
             wm_ch = chroma[wm_y0:ah, :]
-            if wm_band.size > 0:
+            if is_colored_source and wm_band.size > 0:
                 hi_pix = (wm_band >= 215.0) & (wm_ch <= 24.0)
                 lo_pix = wm_band <= 75.0
                 # Columns containing BOTH stark white halo/text AND pitch-black ink stroke inside the bottom 7.5% strip

@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import math
 import re
+from tempfile import TemporaryDirectory
 from pathlib import Path
 from typing import Any
 
-from PIL import Image
+from PIL import Image, ImageOps, ImageStat
 
 from .continuity_engine import (
     ContinuityTracker,
@@ -59,7 +60,49 @@ def _clean_sentence_fragment(s: str) -> str:
     cleaned = re.sub(r"[\r\n\t]+", " ", str(s or "")).strip()
     cleaned = re.sub(r'^[\s.,\u00b7·，。、：;:；”"\'’！？!?—\-]+', "", cleaned)
     cleaned = re.sub(r"[ \t]{2,}", " ", cleaned).strip()
-    return normalize_bubble_text(cleaned)
+    return sanitize_bubble_text(cleaned, kind="narration")
+
+
+_RANK = re.compile(
+    r"排行榜|等级榜|战力榜|排名榜|榜单|(?:^|\s)(?:rank|lv\.?)\s*\d+|"
+    r"^(?:第?\s*[一二三四五六七八九十\d]+\s*(?:名|位|[.、]))[^。！？]{0,48}\d|"
+    r"(?:等级|攻击力|防御力|经验值|生命值|属性点|战斗力)\s*[:：]?\s*\d+", re.I
+)
+
+
+def _is_stat_block(line: str) -> bool:
+    values = re.findall(r"\d+(?:\.\d+)?", line)
+    if not values:
+        return bool(re.fullmatch(r".{0,12}(?:榜单|排行榜|等级榜|战力榜)[:：]?", line))
+    return bool(_RANK.search(line) or (len(values) >= 4 and sum(map(len, values)) * 4 >= len(line)))
+
+
+def _story_beats(text: str, title: str) -> list[str]:
+    beats: list[str] = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.strip("《》 ") == title or re.fullmatch(
+            r"(?:第[零〇一二三四五六七八九十百千\d]+[章回卷节]|序章|作者[:：]|小说名称[:：]|书名[:：]|内容简介[:：]|\d+\s*[～~\-—]\s*\d+).{0,48}", line
+        ):
+            continue
+        # Quoted speech can contain gameplay numbers which are meaningful dialogue.
+        if _is_stat_block(line) and not re.search(r'[“「『"]', line):
+            continue
+        beats.extend(seg for seg in _split_into_sentences(line)
+                     if not _is_stat_block(seg) or re.search(r'[“「『"]', seg))
+    return beats or [""]
+
+
+def _lettering_excerpt(text: str, limit: int) -> str:
+    if len(text) <= limit:
+        return text
+    prefix = text[:limit]
+    breaks = list(re.finditer(r"[，。；！？、,!?]", prefix))
+    if breaks and breaks[-1].end() >= limit // 2:
+        return prefix[:breaks[-1].end()].rstrip("，、, ")
+    if text[limit].isascii() and text[limit].isalnum():
+        prefix = re.sub(r"[A-Za-z0-9]+$", "", prefix) or re.match(r"[A-Za-z0-9]+", text)[0]
+    return prefix.rstrip("，、, ") + "……"
 
 
 def _split_into_sentences(text: str) -> list[str]:
@@ -68,7 +111,7 @@ def _split_into_sentences(text: str) -> list[str]:
     if not raw:
         return []
     # Match complete sentences including trailing punctuation & optional closing quotes (zero variable-width lookbehind!)
-    parts = re.findall(r'[^。！？!?\n]+(?:[。！？!?]+[”」』"\']*)?', raw)
+    parts = re.findall(r'(?:“[^”\n]*”|「[^」\n]*」|『[^』\n]*』|"[^"\n]*"|[^。！？!?\n“「『"])+(?:[。！？!?]+[”」』"\']*)?', raw)
     out: list[str] = []
     for p in parts:
         c = _clean_sentence_fragment(p)
@@ -92,39 +135,40 @@ def _split_chunk_by_sentences(chunk: str, n_panels: int) -> list[str]:
     clauses: list[str] = []
     for s in sents:
         sub = [c for c in (_clean_sentence_fragment(x) for x in re.split(r"(?<=[，；;])", s)) if c]
-        clauses.extend(sub if sub else [s])
+        clauses.extend(sub if sub and not _extract_dialogues(s) else [s])
     if len(clauses) >= n_panels:
         buckets = [[] for _ in range(n_panels)]
         for idx, c in enumerate(clauses):
             b_idx = min(n_panels - 1, (idx * n_panels) // len(clauses))
             buckets[b_idx].append(c)
         return ["".join(b).strip() for b in buckets]
-    # Pad cleanly by reusing the primary sentence
-    res = list(clauses)
-    while len(res) < n_panels:
-        res.append(res[-1])
-    return res[:n_panels]
+    # A spare slot is a reaction or setting, never a duplicate speech bubble.
+    return clauses + [""] * (n_panels - len(clauses))
 
 
 def _extract_dialogues(chunk: str) -> list[str]:
     """Extract balanced spoken dialogue lines ONLY — rejecting narrator tags & third-person prose."""
-    patterns = [
-        r"「([^「」\n]{2,56})」",
-        r"“([^“”\n]{2,56})”",
-        r"『([^『』\n]{2,56})』",
-        r'"([^"\n]{2,56})"',
-    ]
+    patterns = [r'“([^“”\n]{1,180})”|「([^「」\n]{1,180})」|『([^『』\n]{1,180})』|"([^"\n]{1,180})"']
     found: list[str] = []
     for pat in patterns:
         for m in re.finditer(pat, chunk):
-            raw = m.group(1).strip()
+            raw = next(part for part in m.groups() if part).strip()
+            if _is_stat_block(raw):
+                continue
             # Reject leaked narrator tags inside mis-paired quotes (e.g. `”坐在一旁的少女回答。“`)
             if _NARRATOR_TAG_RE.search(raw):
                 continue
             if any(bad in raw for bad in ("一旁的", "旁边的", "面前的", "接着说", "沉默了")):
                 continue
+            # Reject inline scare-quote terms/nicknames (e.g. `游戏里的“老公”`, `所谓的“考古专家”`, `新游戏“第二世界”`)
+            # unless preceded by a speech cue or containing terminal/pause punctuation!
+            before_ctx = chunk[max(0, m.start() - 6) : m.start()]
+            has_speech_punct = bool(re.search(r"[，。！？!?…~～、,.]", raw))
+            has_speech_verb = bool(re.search(r"[说道问喊叫回笑道答骂叹低轻冷笑][:：]?\s*$", before_ctx))
+            if not has_speech_punct and not has_speech_verb and len(raw) <= 6:
+                continue
             s = sanitize_bubble_text(_clean_sentence_fragment(raw), kind="speech")
-            if len(s) >= 2 and s not in found:
+            if s and s not in found:
                 found.append(s)
     return found
 
@@ -369,8 +413,10 @@ def _guess_shot_role(panel_idx: int, total_panels: int, is_cover: bool, text_sni
         return "establishing"
     if panel_idx == total_panels - 1 and any(k in text_snippet for k in ("！", "!", "轰", "炸", "冲", "斩", "吼", "怒")):
         return "impact"
-    cycle = ["medium", "closeup", "full", "medium", "closeup"]
-    return cycle[panel_idx % len(cycle)]
+    if panel_idx == total_panels - 1 and _BATTLE.search(text_snippet):
+        return "impact"
+    cycle = ["medium", "closeup", "full", "insert", "impact"]
+    return cycle[(panel_idx - 1) % len(cycle)]
 
 
 # 6 Canonical Professional Mangaka Koma-wari (コマ割り) & Lyrical Ma (間) Polygon Templates
@@ -650,8 +696,8 @@ def pick_cast_aware_template(
 
     pm = str(pacing_mode or "balanced").strip().lower()
     count = max(1, len(beat_cast_counts))
-    if is_cover and "full_bleed" in PAGE_TEMPLATES:
-        tid = "full_bleed"
+    if is_cover and "full_bleed_splash" in PAGE_TEMPLATES:
+        tid = "full_bleed_splash"
         return tid, materialize_studio_template(tid, style)
 
     # Lyrical Pacing Rule 4: Dedicated Full-Page Emotional Finale Splash on final page!
@@ -663,7 +709,7 @@ def pick_cast_aware_template(
         return "lyrical_wide_opener_4p", materialize_studio_template("lyrical_wide_opener_4p", style)
 
     # Shock-Cut Trigger Rule (with Rule of Contrast: forbid 2 consecutive diagonal pages!)
-    has_shock_cue = bool(page_text and SHOCK_CUT_CUES_RE.search(page_text))
+    has_shock_cue = bool(page_text and (SHOCK_CUT_CUES_RE.search(page_text) or _BATTLE.search(page_text)))
     prev_was_diagonal = str(prev_template_id or "") in DIAGONAL_TEMPLATE_IDS
     if (has_shock_cue or (pm == "action" and page_num % 2 == 0)) and not prev_was_diagonal:
         if count >= 5:
@@ -674,7 +720,7 @@ def pick_cast_aware_template(
         if count == 3:
             return "diagonal_slash_3p", materialize_studio_template("diagonal_slash_3p", style)
 
-    candidates = [tid for tid, tpl in PAGE_TEMPLATES.items() if tpl.panel_count == count and tid != "full_bleed"]
+    candidates = [tid for tid, tpl in PAGE_TEMPLATES.items() if tpl.panel_count == count and tid != "full_bleed_splash"]
     extra_by_count = {
         1: ["full_page_finale_splash_1p"],
         2: ["finale_2_spread_impact"],
@@ -687,7 +733,7 @@ def pick_cast_aware_template(
         if etid not in candidates:
             candidates.append(etid)
     if not candidates:
-        candidates = [tid for tid in PAGE_TEMPLATES if tid != "full_bleed"]
+        candidates = [tid for tid in PAGE_TEMPLATES if tid != "full_bleed_splash"]
 
     # If NO panel on the page has >= 3 characters, keep diverse page-by-page template variety
     has_crowd_beat = any(c >= 3 for c in beat_cast_counts)
@@ -749,11 +795,11 @@ def pick_cast_aware_template(
 def _pick_template_for_count(count: int, page_num: int, is_cover: bool) -> str:
     from mangaflow.director.templates import PAGE_TEMPLATES
 
-    if is_cover and "full_bleed" in PAGE_TEMPLATES:
-        return "full_bleed"
-    candidates = [tid for tid, tpl in PAGE_TEMPLATES.items() if tpl.panel_count == count and tid != "full_bleed"]
+    if is_cover and "full_bleed_splash" in PAGE_TEMPLATES:
+        return "full_bleed_splash"
+    candidates = [tid for tid, tpl in PAGE_TEMPLATES.items() if tpl.panel_count == count and tid != "full_bleed_splash"]
     if not candidates:
-        candidates = [tid for tid in PAGE_TEMPLATES if tid != "full_bleed"]
+        candidates = [tid for tid in PAGE_TEMPLATES if tid != "full_bleed_splash"]
     return candidates[(page_num - 1) % len(candidates)]
 
 
@@ -791,6 +837,110 @@ def _build_costume_anchors_clause(char_objs: list[Any], role: str) -> str:
     return f" Character costume locks: {' | '.join(parts)}.{framing_hint}{holo_hint}{sleeve_lock}"
 
 
+_BATTLE = re.compile(r"开战|激战|战斗|冲锋|挥剑|拔剑|斩杀|劈|出拳|反击|厮杀|爆炸|巨龙|魔王|怪物|boss|battle|attack", re.I)
+_WORLDS = {
+    "wuxia": (r"武侠|古风|仙侠|修仙|修真|仙剑|古装|轻功|内力|江湖|门派|帮派|剑客|御剑|武林|侠女|侠客|长安|红衣女侠|飞剑|剑气|剑仙|灵力|客栈|武功|师门|道袍|长袍|武当|少林|wuxia|xianxia",
+              "ancient Chinese wuxia, misty mountains, timber pavilions and curved tiled eaves",
+              "layered hanfu robes, silk sash and tied hair, a sheathed sword"),
+    "fantasy": (r"西幻|魔幻|魔法|魔杖|法师|骑士|精灵|兽人|恶魔|地牢|地下城|巨龙|魔王|魔兽|城堡|圣骑|骷髅|巫师|魔族|魔神|魔龙|dragon|dungeon|fantasy",
+                "western fantasy, medieval stone fortress and vaulted dungeon arches lit by torches",
+                "engraved plate armor, travel cloak and leather gauntlets"),
+    "cyber": (r"赛博|义体|全息|芯片|电路|机器人|机甲|太空|飞船|星舰|仿生|量子|科幻|人工智能|cyberpunk|android",
+              "science fiction cyberpunk city, layered infrastructure, luminous circuitry and reflected light",
+              "technical utility layers and precise mechanical fittings"),
+    "mystery": (r"凶手|尸体|线索|犯罪|案发|侦探|刑警|推理|悬疑|证据|密室|谋杀|法医|detective",
+                "detective mystery, crime scene, scattered evidence and hard shadows across a doorway",
+                "plain investigative clothing and examination gloves"),
+    "office": (r"办公室|上班|公司|职场|写字楼|加班|会议室|经理|同事|工位|office",
+               "modern city office, shared workstations and glass meeting room", "business shirt and tailored trousers"),
+    "campus": (r"校园|学校|大学|教室|同学|学生|学院|上课|课堂|教授|校门|图书馆|食堂|campus|university",
+               "university campus, classroom windows and tree lined paths", "casual student hoodie and backpack"),
+    "dorm": (r"宿舍|寝室|室友|舍友|床铺|上下铺|dorm",
+             "university campus dormitory, bunk beds, shared study desks and laptops", "casual cotton student clothes"),
+    "court": (r"篮球场|球场|操场|篮球|足球|球赛|体育馆|球馆|basketball",
+              "campus sports court, painted boundary lines and spectator benches", "sports jersey and sneakers"),
+    "home": (r"家里|客厅|卧室|厨房|沙发|公寓", "lived-in home interior with domestic furniture", "relaxed everyday clothes"),
+    "game": (r"网游|副本|玩家|服务器|打怪|新手村|游戏中|游戏里|boss|online game|mmorpg",
+             "fantasy MMORPG adventure, fortified town and wilderness", "adventurer armor and travel boots"),
+    "neutral": (r"(?!)", "layered surroundings with natural spatial depth", "simple everyday clothing"),
+}
+_WORLD_CUES = {key: re.compile(entry[0], re.I) for key, entry in _WORLDS.items()}
+_ENTER = re.compile(r"进入游戏|登陆游戏|登录游戏|上线|戴上.{0,4}头盔|游戏(?:中|里|世界)|虚拟世界|传送到|副本|打怪|boss|log in", re.I)
+_EXIT = re.compile(r"下线|退出游戏|离开游戏|摘下.{0,5}头盔|回到现实|现实(?:中|世界)|关掉电脑|log out", re.I)
+_MEMORY = re.compile(r"回忆|想起|记忆中|当年|多年前|小时候|童年|flashback", re.I)
+_PRESENT = re.compile(r"回过神|回到现在|回到现实|从回忆|眼前一亮|醒来|present day", re.I)
+_ANGLES = (
+    "elevated wide view, subjects small against the horizon",
+    "eye-level over the shoulder, listener in the right foreground",
+    "tight reverse angle on the left profile and eyes",
+    "ground-level side view, full silhouette crossing the frame",
+    "oblique overhead view focused on hands and a key object",
+    "low-angle foreshortening, movement toward the foreground",
+)
+
+
+class _VisualWorld:
+    """Track the active setting separately from the novel's global genre priors."""
+
+    def __init__(self, text: str):
+        scores = {key: len(rx.findall(text)) for key, rx in _WORLD_CUES.items()}
+
+        def primary(keys: tuple[str, ...], default: str) -> str:
+            key = max(keys, key=scores.get)
+            return key if scores[key] else default
+
+        self.reality = primary(("dorm", "court", "campus", "office", "cyber", "mystery", "home"), "neutral")
+        self.game = primary(("wuxia", "fantasy"), "game")
+        self.current = primary(tuple(_WORLDS), "neutral")
+        if self.current == "game":
+            self.current = self.game
+        self.memory: str | None = None
+
+    def advance(self, beat: str) -> tuple[str, bool]:
+        if self.memory is not None and _PRESENT.search(beat):
+            self.current, self.memory = self.memory, None
+        elif self.memory is None and _MEMORY.search(beat):
+            self.memory = self.current
+        # The last explicit transition wins, e.g. a student putting on a headset
+        # in a dorm versus an avatar logging out after the fight.
+        signals = [(m.start(), key) for key, rx in _WORLD_CUES.items() for m in rx.finditer(beat)]
+        signals.extend((m.start(), "enter") for m in _ENTER.finditer(beat))
+        signals.extend((m.start(), "exit") for m in _EXIT.finditer(beat))
+        for _, key in sorted(signals, key=lambda x: x[0]):
+            if key in ("wuxia", "fantasy"):
+                self.game = self.current = key
+            elif key in ("enter", "game"):
+                self.current = self.game
+            elif key == "exit":
+                self.current = self.reality
+            else:
+                self.current = key
+                if self.memory is None:
+                    self.reality = key
+        return self.current, self.memory is not None
+
+
+def _gesture(beat: str, role: str) -> str:
+    for pat, action in (
+        (r"boss|巨龙|魔王|怪物", "party facing a towering boss in battle, tense defensive stances"),
+        (r"剑|刀|斩|劈", "sword sweeping in a decisive arc, narrowed eyes"),
+        (r"魔法|施法|法术", "casting a spell with outstretched hands, focused gaze"),
+        (_BATTLE.pattern, "lunging into combat, clenched fists, flying debris and speed lines"),
+        (r"投篮|运球|篮球", "driving the ball forward, athletic footwork"),
+        (r"键盘|鼠标|电脑|登录", "leaning toward the computer, fingers poised on the keyboard, screen turned away"),
+        (r"奔|跑|追赶", "running forward, hair trailing behind"),
+        (r"回头|回眸|转身", "turning with a startled backward glance"),
+        (r"哭|泪|悲|难过", "trembling lips and tearful downcast eyes"),
+        (r"笑|喜|乐", "relaxed shoulders and a small genuine smile"),
+        (r"怒|气愤", "furrowed brow and clenched jaw"),
+        (r"问|说|答|道[：:]|“|「", "speaking with a subtle hand gesture, attentive gaze toward a companion"),
+    ):
+        if re.search(pat, beat, re.I):
+            return action
+    return {"insert": "a telling detail in sharp focus", "closeup": "searching eyes and a quiet reaction",
+            "scenery": "wind stirring small background details"}.get(role, "natural weight shift and alert posture")
+
+
 def _translate_scene_to_visual_prompt(
     snippet: str,
     role: str,
@@ -800,8 +950,16 @@ def _translate_scene_to_visual_prompt(
     continuity_hint: str = "",
     char_objs: list[Any] | None = None,
     scene_env_lock: str = "",
+    world: str = "",
+    flashback: bool = False,
+    camera: str = "",
 ) -> tuple[str, str]:
+    from mangaflow.director.prompt_compiler import lock_visual_prompt, visual_english
+
     snippet_clean = re.sub(r"\s+", " ", snippet).strip()
+    if not world:
+        world, flashback = _VisualWorld(snippet).advance(snippet)
+    _, environment, wardrobe = _WORLDS[world]
     if any(w in snippet_clean for w in ("夜", "暗", "月", "黑", "灯", "night", "dark", "moon")):
         nat_mood, dan_mood = ("nighttime dramatic rim lighting, atmospheric shadows", "night, moonlight, dramatic_lighting")
     elif any(w in snippet_clean for w in ("雨", "泪", "哭", "湿", "rain", "tears")):
@@ -814,7 +972,7 @@ def _translate_scene_to_visual_prompt(
         nat_mood, dan_mood = ("cinematic editorial manga composition, crisp depth of field", "cinematic_composition, detailed_background")
 
     role_desc = {
-        "cover": "iconic full-page manga chapter cover illustration, heroic dramatic framing",
+        "cover": "wordless standalone illustration, faces in the middle third, leave the upper and lower fifth empty",
         "establishing": "wide cinematic establishing shot of the environment and characters",
         "full": "full-body manga shot showing posture, spatial relationship, and surroundings",
         "medium": "waist-up medium shot capturing expressive gesture and conversation",
@@ -835,24 +993,73 @@ def _translate_scene_to_visual_prompt(
         "scenery": "no_humans, scenery, wide_shot",
     }.get(role, "upper_body")
 
-    char_hint = f"Featuring {', '.join(char_names[:3])}." if char_names and role != "scenery" else ""
-    gaze_hint = (
-        " Three-quarter conversational blocking: characters angled toward each other making authentic eye contact in active interaction (NOT looking at the camera)."
-        if (len(char_names) >= 2 and role not in ("cover", "scenery"))
+    gesture = _gesture(snippet_clean, role)
+    if role == "scenery":
+        gesture, wardrobe = "unoccupied landscape and atmospheric depth", ""
+    if flashback:
+        environment = f"flashback, diffused memory light, soft edges, {environment}"
+    if world in ("wuxia", "fantasy", "game") and _ENTER.search(snippet_clean):
+        environment = f"immersive MMORPG game world, {environment}"
+    env_anchor = (
+        f"Continuous scene & lighting anchor: {scene_env_lock.strip()}."
+        if (world in ("cyber", "neutral") and scene_env_lock and scene_env_lock.strip())
         else ""
     )
-    costume_clause = _build_costume_anchors_clause(list(char_objs or []), role)
-    env_block = f" Continuous scene & lighting anchor: {scene_env_lock.strip()}." if scene_env_lock and scene_env_lock.strip() else ""
-    cont_block = f" {continuity_hint.strip()}" if continuity_hint and continuity_hint.strip() else ""
-    nat = (
-        f"{role_desc}. {char_hint}{gaze_hint}{costume_clause}{env_block} Scene beat: {snippet_clean[:220]}.{cont_block} "
-        f"{nat_mood}. Clean full-bleed manga artwork with clean headroom for speech bubbles, strictly NO baked-in text or bubbles."
-    )
-    gender_tag = "1girl, 1boy" if len(char_names) >= 2 else ("1girl, solo" if role != "scenery" else "no_humans")
-    dan = f"{gender_tag}, {dan_role}, {dan_mood}, expressive_face, clean_lineart"
-    if is_monochrome:
-        dan += ", monochrome, greyscale, screentone"
-    return nat, dan
+    gaze = ("Three-quarter conversational blocking, facing each other across the scene."
+            if len(char_names) >= 2 and role not in ("cover", "scenery", "insert") else "")
+    traits, genders = [], []
+    for idx, char in enumerate((char_objs or [])[:3], 1):
+        data = char if isinstance(char, dict) else char.model_dump(mode="json")
+        slots = data.get("slots") or {}
+        gender = data.get("gender_tag", "1other")
+        genders.append(gender)
+        head = visual_english(slots.get("head") or "")
+        gender_label = {"1girl": "female", "1boy": "male"}.get(gender, "person")
+        traits.append(f"Subject {idx}, {gender_label}, {head}")
+    if role in ("scenery", "insert"):
+        traits = []
+    # Names and raw beats are deliberately never interpolated. Costume details are
+    # limited to the active world, so a real-world uniform cannot follow an avatar.
+    anchors = ""
+    if world in ("neutral", "cyber", "home", "office"):
+        anchors = visual_english(_build_costume_anchors_clause(list(char_objs or []), role))
+    hints = visual_english(continuity_hint)
+    for name in char_names:
+        if name and name.isascii():
+            anchors = anchors.replace(name, "subject")
+            hints = hints.replace(name, "subject")
+    cast = ", ".join(f"{genders.count(t)}{t[1:]}" for t in dict.fromkeys(genders) if t in ("1girl", "1boy"))
+    if role == "scenery":
+        cast = "no humans"
+    nat_core = ". ".join(filter(None, [role_desc, camera, environment, wardrobe, *traits, gesture, gaze, anchors, hints, nat_mood]))
+    nat_locked = lock_visual_prompt(nat_core, "", is_monochrome)[0]
+    if env_anchor:
+        nat_locked = f"{env_anchor} {nat_locked}"
+    dan = ", ".join(filter(None, [cast, dan_role, camera, environment, wardrobe, gesture, dan_mood, "clean_lineart"]))
+    return nat_locked, lock_visual_prompt(dan, "", is_monochrome)[0]
+
+
+def compile_studio_panels(manifest: Any, pages: list[Any], *, planned: bool = False) -> None:
+    """Keep an immutable visual tag source for repeatable Step 4 compilation."""
+    from mangaflow.director.prompt_compiler import compile_panel_prompts, visual_english
+
+    tags = manifest.metadata.setdefault("studio_visual_tags", {})
+    for page in pages:
+        for panel in page.panels:
+            if not planned:
+                # Never use prose or the label of an imported panel as a fallback prompt.
+                action = visual_english(panel.action_and_expression)
+                if not action or panel.role.value == "cover":
+                    cast = [c for c in manifest.characters if c.id in panel.character_ids]
+                    world = _VisualWorld(manifest.source_story or panel.beat_summary)
+                    action, panel.prompt_danbooru = _translate_scene_to_visual_prompt(
+                        panel.beat_summary, panel.role.value, [c.name for c in cast],
+                        (page.color_mode_override or manifest.style.color_mode).value == "monochrome",
+                        char_objs=cast, world=world.advance(panel.beat_summary)[0],
+                    )
+                panel.action_and_expression = action
+            tags[panel.id] = visual_english(panel.prompt_danbooru or panel.action_and_expression)
+            panel.prompt_natural, panel.prompt_danbooru, panel.negative_prompt = compile_panel_prompts(panel, manifest)
 
 
 def build_offline_novel_manifest(
@@ -863,6 +1070,8 @@ def build_offline_novel_manifest(
     style_preset: str,
     style_overrides: dict[str, Any] | None = None,
     pages_count: int = 3,
+    existing: Any = None,
+    append: bool = False,
     include_cover: bool = False,
     cover_full_color: bool = False,
     pacing_mode: str = "balanced",
@@ -883,15 +1092,14 @@ def build_offline_novel_manifest(
         TextOverlay,
     )
     from mangaflow.core.styles import build_style_spec
-    from mangaflow.director.prompt_compiler import compile_panel_prompts
-    from mangaflow.director.templates import materialize_template
-
-    style = build_style_spec(style_preset, style_overrides or {})
+    style = existing.style if existing else build_style_spec(style_preset, style_overrides or {})
     is_mono = style.color_mode == ColorMode.MONOCHROME
     clean_story = story_text.strip() or f"{title} 的开篇故事。"
 
-    names = _extract_character_names(clean_story) or ["主角"]
-    characters: list[CharacterBible] = []
+    beats = _story_beats(clean_story, title)
+    visual_story = "\n".join(beats)
+    names = [] if existing and existing.characters else (_extract_character_names(visual_story) or ["主角"])
+    characters: list[CharacterBible] = list(existing.characters) if existing else []
     female_archetype = ("expressive dark eyes, sleek shoulder-length hair with soft bangs", "fitted collared dress or cardigan over crisp shirt", "pleated skirt and flat shoes", "distinctive hair accessory")
     male_archetype = ("sharp focused eyes, slightly tousled dark hair, clean jawline", "tailored matte commuter coat over collared shirt", "dark slacks and leather shoes", "subtle collar pin")
     for idx, cname in enumerate(names):
@@ -914,53 +1122,66 @@ def build_offline_novel_manifest(
             )
         )
 
-    loc_dicts = infer_locations_from_story(clean_story, title, is_mono)
-    locations = [LocationBible(**d) for d in loc_dicts]
+    locations = list(existing.locations) if existing and existing.locations else [
+        LocationBible(**d) for d in infer_locations_from_story(visual_story, title, is_mono)
+    ]
+    loc_dicts = [loc.model_dump(mode="json") for loc in locations]
     tracker = ContinuityTracker(build_character_lexicon(characters), loc_dicts)
-
-    paragraphs = [p.strip() for p in re.split(r"\n+", clean_story) if p.strip()] or [clean_story]
     pages_count = max(1, min(20, int(pages_count)))
-
     pages: list[PageSpec] = []
-    story_pages = pages_count - (1 if include_cover and pages_count > 1 else 0)
-    per_page_paras = max(1, (len(paragraphs) + story_pages - 1) // max(1, story_pages))
+    story_pages = max(1, pages_count - int(include_cover))
+    prior = sorted(existing.pages, key=lambda pg: pg.page) if existing and append else []
+    offset = prior[-1].page if prior else 0
+    context = (existing.source_story + "\n" if existing else "") + visual_story
+    world_state = _VisualWorld(context)
+    prev_world = ""
+    for old_page in prior:
+        for old in old_page.panels:
+            tracker.active_location_id = old.location_id
+            tracker.resolve_panel_cast_and_state(
+                old.beat_summary, speakers=[t.speaker for t in old.texts if t.speaker],
+                is_scenery=old.role == PanelRole.SCENERY,
+            )
+            prev_world, _ = world_state.advance(old.beat_summary)
 
     eff_pacing = str(pacing_mode or "balanced").strip().lower()
     if eff_pacing not in ("balanced", "lyrical", "action"):
         eff_pacing = "balanced"
-    para_cursor = 0
-    prev_panel_loc_id: str | None = None
-    prev_panel_cast: set[str] = set()
-    prev_template_id = ""
-    for pg_num in range(1, pages_count + 1):
-        is_cover = include_cover and pg_num == 1
-        first_story_pg = 2 if (include_cover and pages_count > 1) else 1
-        is_last_story_pg = (pg_num == pages_count) and not is_cover
+    prev_panel_loc_id = tracker.active_location_id
+    prev_panel_cast = set(tracker.recent_char_ids)
+    prev_template_id = prior[-1].template_id if prior else ""
+    for local_page in range(1, pages_count + 1):
+        pg_num = offset + local_page
+        is_cover = include_cover and local_page == 1
+        first_story_pg = offset + 1 + int(include_cover)
+        is_last_story_pg = local_page == pages_count and not is_cover
         if is_cover:
-            page_chunk = paragraphs[0][:300]
-            panel_count = 1
-        elif eff_pacing == "lyrical" and is_last_story_pg and story_pages >= 5:
-            slice_paras = paragraphs[para_cursor:] or [paragraphs[-1]]
-            para_cursor = len(paragraphs)
-            page_chunk = "\n".join(slice_paras)
-            panel_count = 1
-        elif eff_pacing == "lyrical" and pg_num == first_story_pg:
-            slice_paras = paragraphs[para_cursor : para_cursor + per_page_paras] or [paragraphs[-1]]
-            para_cursor += per_page_paras
-            page_chunk = "\n".join(slice_paras)
-            panel_count = 4
+            page_chunk, panel_count = beats[0][:300], 1
         else:
-            slice_paras = paragraphs[para_cursor : para_cursor + per_page_paras] or [paragraphs[-1]]
-            para_cursor += per_page_paras
-            page_chunk = "\n".join(slice_paras)
-            panel_count = 5 if (SHOCK_CUT_CUES_RE.search(page_chunk) and len(page_chunk) > 200) else (4 if len(page_chunk) > 160 else 3)
+            story_idx = pg_num - first_story_pg
+            lo = math.ceil(story_idx * len(beats) / story_pages)
+            hi = math.ceil((story_idx + 1) * len(beats) / story_pages)
+            page_chunk = "\n".join(beats[lo:hi])
+            intensity = len(_BATTLE.findall(page_chunk)) + len(SHOCK_CUT_CUES_RE.findall(page_chunk))
+            if eff_pacing == "lyrical" and is_last_story_pg and story_pages >= 5:
+                panel_count = 1
+            elif eff_pacing == "lyrical" and pg_num == first_story_pg:
+                panel_count = 4
+            elif intensity >= 3 or (intensity and len(page_chunk) > 200):
+                panel_count = 5
+            elif intensity or len(page_chunk) > 160 or hi - lo >= 4 or eff_pacing == "action":
+                panel_count = 4
+            else:
+                panel_count = 3
 
         page_loc_id = tracker.resolve_location(page_chunk)
         segments = _split_chunk_by_sentences(page_chunk, panel_count)
         pre_beats: list[tuple[str, str, str | None, list[str], dict[str, str], str]] = []
         for p_idx in range(panel_count):
-            seg = segments[p_idx] if p_idx < len(segments) and segments[p_idx] else _clean_sentence_fragment(page_chunk[:120])
+            seg = segments[p_idx]
             role_str = _guess_shot_role(p_idx, panel_count, is_cover, seg)
+            if not is_cover and p_idx == panel_count - 1 and intensity:
+                role_str = "impact"
             if eff_pacing == "lyrical" and pg_num == first_story_pg and p_idx == 0:
                 role_str = "establishing"
             elif eff_pacing == "lyrical" and is_last_story_pg and panel_count == 1:
@@ -1020,6 +1241,10 @@ def build_offline_novel_manifest(
                 if (loc_obj is not None and prev_panel_loc_id == pnl_loc_id)
                 else ""
             )
+            world, flashback = world_state.advance(seg)
+            angle = _ANGLES[5 if role == PanelRole.IMPACT else min(p_idx, 4)]
+            if is_cover:
+                angle = "centered three-quarter view with clear open headroom"
             nat, dan = _translate_scene_to_visual_prompt(
                 seg,
                 role.value,
@@ -1028,6 +1253,9 @@ def build_offline_novel_manifest(
                 continuity_hint=cont_hint,
                 char_objs=present_char_objs,
                 scene_env_lock=env_lock_str,
+                world=world,
+                flashback=flashback,
+                camera=angle,
             )
             if is_lyrical_opener:
                 nat = (
@@ -1043,7 +1271,7 @@ def build_offline_novel_manifest(
                 )
             elif is_lyrical_ma_breath:
                 nat = (
-                    "SILENT EMOTIONAL MA (留白) BREATHER PANEL: quiet poetic environmental detail or contemplative "
+                    "SILENT EMOTIONAL MA BREATHER PANEL: quiet poetic environmental detail or contemplative "
                     f"pause without dialogue clutter. {nat}"
                 )
 
@@ -1053,7 +1281,8 @@ def build_offline_novel_manifest(
                     TextOverlay(
                         kind=BubbleKind.TITLE,
                         text=sanitize_bubble_text(title, kind="title"),
-                        pos=(0.5, 0.16),
+                        pos=(0.5, 0.085),
+                        orientation="horizontal",
                         reading_order=1,
                     )
                 )
@@ -1062,7 +1291,7 @@ def build_offline_novel_manifest(
                 texts = []
             elif is_lyrical_finale:
                 # Full-page finale splash: 0 speech bubbles, at most 1 understated bottom narration caption!
-                closing_line = sanitize_bubble_text(_clean_sentence_fragment(seg)[:38].rstrip("，,、 "), kind="narration")
+                closing_line = sanitize_bubble_text(_lettering_excerpt(_clean_sentence_fragment(seg), 38), kind="narration")
                 if closing_line:
                     texts.append(
                         TextOverlay(
@@ -1084,14 +1313,14 @@ def build_offline_novel_manifest(
                             TextOverlay(
                                 kind=b_kind,
                                 speaker=speaker_name,
-                                text=sanitize_bubble_text(dlg[:42], kind=b_kind.value),
+                                text=sanitize_bubble_text(_lettering_excerpt(dlg, 36), kind=b_kind.value),
                                 pos=pos_xy,
                                 tail_target=(0.50, 0.56),
                                 reading_order=d_i,
                             )
                         )
                 elif p_idx == 0 or len(seg) > 15:
-                    narr = sanitize_bubble_text(_clean_sentence_fragment(seg)[:34].rstrip("，,、 "), kind="narration")
+                    narr = sanitize_bubble_text(_lettering_excerpt(_clean_sentence_fragment(seg), 32), kind="narration")
                     if narr:
                         pos_xy = smart_face_avoiding_pos(0, 1, style.reading_direction.value)
                         texts.append(
@@ -1126,7 +1355,8 @@ def build_offline_novel_manifest(
                     location_id=pnl_loc_id,
                     character_ids=present_chars if role != PanelRole.SCENERY else [],
                     character_states=panel_states,
-                    include_prev_panel_ref=same_scene_cont,
+                    include_prev_panel_ref=same_scene_cont and world == prev_world and not flashback,
+                    camera_angle=angle,
                     action_and_expression=nat,
                     prompt_natural=nat,
                     prompt_danbooru=dan,
@@ -1134,6 +1364,8 @@ def build_offline_novel_manifest(
                     seed=10000 + pg_num * 100 + p_idx + 1,
                 )
             )
+
+            prev_world = world
 
         pages.append(
             PageSpec(
@@ -1146,27 +1378,16 @@ def build_offline_novel_manifest(
             )
         )
 
-    manifest = ProjectManifest(
-        project_id=project_id,
-        title=title,
-        mode="novel2manga",
-        language=language,
-        style=style,
-        source_story=clean_story[:20000],
-        characters=characters,
-        locations=locations,
-        pages=pages,
-        metadata={"planner": "studio_offline_fallback", "pacing_mode": eff_pacing},
+    manifest = existing or ProjectManifest(
+        project_id=project_id, title=title, mode="novel2manga", language=language,
+        style=style, source_story=clean_story[:20000],
     )
-    for pg in manifest.pages:
-        for pnl in pg.panels:
-            try:
-                nat_p, dan_p, neg_p = compile_panel_prompts(pnl, manifest)
-                pnl.prompt_natural = nat_p
-                pnl.prompt_danbooru = dan_p
-                pnl.negative_prompt = neg_p
-            except Exception:
-                pass
+    manifest.characters, manifest.locations = characters, locations
+    manifest.pages = prior + pages
+    manifest.metadata.update(planner="studio_offline_fallback", pacing_mode=eff_pacing)
+    if not append:
+        manifest.metadata.pop("studio_visual_tags", None)
+    compile_studio_panels(manifest, pages, planned=True)
     work_dir.mkdir(parents=True, exist_ok=True)
     (work_dir / "manifest.json").write_text(manifest.model_dump_json(indent=2), encoding="utf-8")
     return manifest
@@ -1182,6 +1403,7 @@ def build_offline_comic_manifest(
     redraw_mode: str = "auto",
     redraw_layout_mode: str = "preserve",
     max_pages: int = 4,
+    panels_per_page: int = 4,
     page_start: int | None = None,
     page_end: int | None = None,
     page_range: str | None = None,
@@ -1205,11 +1427,11 @@ def build_offline_comic_manifest(
         SourceDomain,
     )
     from mangaflow.core.styles import build_style_spec
-    from mangaflow.director.prompt_compiler import compile_panel_prompts
-    from mangaflow.director.templates import PAGE_TEMPLATES, materialize_template
+    from mangaflow.director.manga_redraw import _choose_best_template_for_units, detect_panels_from_page
+    from mangaflow.director.templates import materialize_template
     from mangaflow.providers.base import pick_aspect_ratio, pick_sdxl_bucket
 
-    from .panel_ops import pick_moss_panel_size
+    from .panel_ops import clean_redraw_source, pick_moss_panel_size
     from .pro_presets import get_comic_redraw_mode
 
     curated_mode = get_comic_redraw_mode(redraw_mode)
@@ -1223,7 +1445,7 @@ def build_offline_comic_manifest(
     eff_style_overrides = dict(style_overrides or {})
     eff_style_preset = style_preset
     if curated_mode is not None:
-        if curated_mode.get("color_mode") and "color_mode" not in eff_style_overrides:
+        if curated_mode.get("color_mode") and curated_mode["id"] != "style_transfer_2d":
             eff_style_overrides["color_mode"] = curated_mode["color_mode"]
         if not eff_style_preset or eff_style_preset == "monochrome_seinen":
             eff_style_preset = str(curated_mode.get("recommended_style") or eff_style_preset or "watercolor_shojo")
@@ -1234,6 +1456,10 @@ def build_offline_comic_manifest(
     src_pages_dir.mkdir(parents=True, exist_ok=True)
     src_crops_dir.mkdir(parents=True, exist_ok=True)
 
+    layout_mode = str(redraw_layout_mode or "preserve").lower()
+    if layout_mode not in ("preserve", "repanel", "recompose"):
+        layout_mode = "preserve"
+    group_size = max(1, min(5, int(panels_per_page or 4)))
     # Resolve explicit chapter/page slice (`page_range` or `page_start..page_end`)
     eff_range = str(page_range or "").strip() or None
     eff_max_pages = max(1, int(max_pages or 4))
@@ -1243,35 +1469,35 @@ def build_offline_comic_manifest(
         eff_range = f"{p_lo}-{p_hi}"
         eff_max_pages = max(1, p_hi - p_lo + 1)
 
-    extracted_pages: list[Path] = extract_comic_pages(
-        source_inputs,
-        src_pages_dir,
-        page_range=eff_range,
-        max_pages=eff_max_pages,
-        reading_direction=style.reading_direction,
+    # Replanning may read from our previous archive. Stage extraction before writing any
+    # canonical page so a subset or reordered selection cannot overwrite an unread input.
+    is_comic_archive = any(
+        Path(p).is_file() and Path(p).suffix.lower() in {".pdf", ".cbz", ".cbr", ".zip", ".epub", ".mobi", ".azw", ".azw3"}
+        for p in source_inputs
     )
-    extracted_pages = extracted_pages[:eff_max_pages]
-    if not extracted_pages:
-        raise ValueError("Unable to extract any pages from uploaded comic source.")
-
-    # Normalize every extracted source page to canonical `source_pages/source_page_XX.png` for reliable Compare UI!
+    if layout_mode != "preserve" and page_end is None and not is_comic_archive:
+        eff_max_pages *= group_size
+        if page_start and not page_range:
+            eff_range = f"{p_lo}-{p_lo + eff_max_pages - 1}"
     normalized_source_pages: list[Path] = []
-    for pg_i, raw_sp in enumerate(extracted_pages, start=1):
-        canon_sp = src_pages_dir / f"source_page_{pg_i:02d}.png"
-        if raw_sp.resolve() != canon_sp.resolve():
+    with TemporaryDirectory(dir=work_dir) as staging:
+        extracted = extract_comic_pages(
+            source_inputs, Path(staging), page_range=eff_range, max_pages=eff_max_pages,
+            reading_direction=style.reading_direction,
+        )
+        if not extracted:
+            raise ValueError("Unable to extract any pages from uploaded comic source.")
+        for pg_i, raw_sp in enumerate(extracted, start=1):
+            canon_sp = src_pages_dir / f"source_page_{pg_i:02d}.png"
             with Image.open(raw_sp) as src_im:
                 src_im.convert("RGB").save(canon_sp, format="PNG")
-        normalized_source_pages.append(canon_sp)
+            normalized_source_pages.append(canon_sp)
 
     legacy_mode_str = str(curated_mode["legacy_redraw_mode"]) if curated_mode is not None else str(redraw_mode or "auto")
     try:
         rmode = RedrawMode(legacy_mode_str)
     except Exception:
         rmode = RedrawMode.AUTO
-
-    layout_mode = str(redraw_layout_mode or (curated_mode["default_layout_mode"] if curated_mode else "preserve")).lower()
-    if layout_mode not in ("preserve", "repanel", "recompose"):
-        layout_mode = "preserve"
 
     # Compute fidelity-aware denoise (`fidelity=1.0` -> faithful 0.48, `fidelity=0.0` -> bold creative 0.78)
     eff_fidelity: float | None = None
@@ -1290,176 +1516,153 @@ def build_offline_comic_manifest(
     cw, ch = style.page_width, style.page_height
     margin = style.margin
 
-    repanel_pool = [
-        tid for tid in ("balanced_3_portrait_flow", "balanced_4_portrait_grid", "balanced_4_portrait_stagger")
-        if tid in PAGE_TEMPLATES
-    ]
-    recompose_pool = [
-        tid for tid in ("dynamic_4_slanted_bleed", "cinematic_4_strips", "escalation_5_dramatic")
-        if tid in PAGE_TEMPLATES
-    ]
-
-    for pg_idx, spath in enumerate(normalized_source_pages, start=1):
-        im = Image.open(spath).convert("RGB")
-        rects_norm: list[tuple[float, float, float, float]] = []
-        try:
-            from mangaflow.director.manga_redraw import detect_panels_hybrid
-
-            boxes = detect_panels_hybrid(im)
-            if boxes:
-                iw, ih = im.size
-                for bx, by, bw, bh in boxes[:6]:
-                    rects_norm.append((bx / iw, by / ih, bw / iw, bh / ih))
-        except Exception:
-            rects_norm = []
-
-        if not rects_norm:
-            rects_norm = [(0.02, 0.02, 0.96, 0.96)]
-
-        # Extract source crops (or slice vertical/grid beats when repanel/recompose expands a single-box scan)
-        iw, ih = im.size
-        src_crops: list[Path] = []
-        for c_idx, (nx, ny, nw, nh) in enumerate(rects_norm, start=1):
-            crop_box = (
-                max(0, int(round(nx * iw))),
-                max(0, int(round(ny * ih))),
-                min(iw, int(round((nx + nw) * iw))),
-                min(ih, int(round((ny + nh) * ih))),
-            )
-            crop = im.crop(crop_box)
-            crop_path = src_crops_dir / f"p{pg_idx}_src{c_idx}.png"
-            crop.save(crop_path, format="PNG")
-            src_crops.append(crop_path)
-
-        mode_desc = (
-            str(curated_mode["prompt_directive"])
-            if curated_mode is not None and curated_mode.get("prompt_directive")
-            else {
-                RedrawMode.COLORIZE: "vibrant full-color anime manga colorization preserving exact linework and composition",
-                RedrawMode.REMASTER: "high-resolution professional manga remaster with refined anatomy, crisp ink lineart and clean tones",
-                RedrawMode.MONOCHROME_INK: "authentic Japanese black-and-white ink and halftone screentone manga adaptation",
-                RedrawMode.THREE_D_TO_2D: "authentic hand-drawn 2D anime manga redraw converting 3D render into crisp ink and cel tones",
-                RedrawMode.TWO_D_TO_3D: "volumetric stylized 3D CGI rendered comic frame",
-                RedrawMode.ARTIST_STYLE: "masterwork artist-style manga redraw preserving panel layout and character poses",
-                RedrawMode.GENRE_SHIFT: "re-styled manga panel adapting demographic aesthetic while keeping composition",
-                RedrawMode.AUTO: "polished commercial manga redraw preserving composition, clean artwork with zero text",
-            }.get(rmode, "polished commercial manga redraw")
-        )
-
-        panels: list[PanelSpec] = []
-        chosen_template_id = "preserve"
-
-        if layout_mode in ("repanel", "recompose"):
-            if layout_mode == "repanel":
-                if repanel_pool:
-                    chosen_template_id = repanel_pool[(pg_idx - 1) % len(repanel_pool)]
-                else:
-                    chosen_template_id = _pick_template_for_count(max(3, min(4, len(rects_norm))), pg_idx, False)
+    # A unit is always a real detector box. Neither slicing a still into bands nor
+    # cycling a short source list is permitted, including the final partial page.
+    groups: list[list[dict[str, Any]]] = []
+    sequence: list[dict[str, Any]] = []
+    bindings: dict[str, dict[str, Any]] = {}
+    for src_no, spath in enumerate(normalized_source_pages, 1):
+        (iw, ih), boxes = detect_panels_from_page(spath, reading_direction=style.reading_direction)
+        if not boxes:
+            raise ValueError(f"No source panels detected in {spath.name}")
+        units = []
+        with Image.open(spath) as im:
+            for idx, (x, y, w, h) in enumerate(boxes, 1):
+                if min(x, y) < 0 or min(w, h) < 1 or x + w > iw or y + h > ih:
+                    raise ValueError(f"Invalid source box on {spath.name}: {(x, y, w, h)}")
+                raw = src_crops_dir / f"p{src_no}_src{idx}.png"
+                clean = raw.with_stem(raw.stem + "_clean")
+                crop = im.crop((x, y, x + w, y + h))
+                crop.save(raw, format="PNG")
+                clean.write_bytes(clean_redraw_source(raw))
+                # Relate the prompt to measured source framing and distribution of light.
+                luminance = ImageStat.Stat(crop.convert("L")).mean[0]
+                tone = ("deep shadow masses" if luminance < 90 else
+                        "high key negative space" if luminance > 180 else "balanced midtones")
+                framing = ("wide horizontal staging" if w > 1.3 * h else
+                           "vertical silhouette composition" if h > 1.2 * w else "compact central framing")
+                units.append({
+                    "source_page": src_no, "source_page_path": str(spath),
+                    "source_panel_path": str(clean), "raw_panel_path": str(raw),
+                    "source_rect": [x, y, w, h], "source_size": [iw, ih],
+                    "src_w": w, "src_h": h, "framing": f"{framing}, {tone}",
+                })
+        if layout_mode == "preserve" or is_comic_archive:
+            if len(units) <= 5:
+                groups.append(units)
             else:
-                if recompose_pool:
-                    chosen_template_id = recompose_pool[(pg_idx - 1) % len(recompose_pool)]
-                else:
-                    chosen_template_id = _pick_template_for_count(4, pg_idx, False)
-
-            slots = materialize_template(chosen_template_id, style)
-            n_slots = len(slots)
-            # If source page only had 1 full-page crop, slice thematic horizontal/overlapping bands for each slot
-            if len(src_crops) == 1 and n_slots > 1:
-                band_crops: list[Path] = []
-                for s_i in range(n_slots):
-                    y0 = int(round((s_i / n_slots) * ih))
-                    y1 = int(round(((s_i + 1) / n_slots) * ih))
-                    y0 = max(0, y0 - int(ih * 0.04))
-                    y1 = min(ih, y1 + int(ih * 0.04))
-                    band = im.crop((0, y0, iw, max(y0 + 16, y1)))
-                    bp = src_crops_dir / f"p{pg_idx}_{s_i + 1}.png"
-                    band.save(bp, format="PNG")
-                    band_crops.append(bp)
-                slot_crops = band_crops
-            else:
-                slot_crops = [src_crops[i % len(src_crops)] for i in range(n_slots)]
-
-            director_note = (
-                "Dynamic cinematic camera re-staging with dramatic depth, expressive angles, and impact framing. "
-                if layout_mode == "recompose"
-                else "Reflowed into clean editorial manga panel geometry preserving character continuity. "
-            )
-            layout_zh = "重构分镜" if layout_mode == "recompose" else "重排版面"
-            for p_idx, slot in enumerate(slots, start=1):
-                panels.append(
-                    PanelSpec(
-                        id=f"p{pg_idx}_{p_idx}",
-                        page=pg_idx,
-                        index_in_page=p_idx,
-                        role=slot.suggested_role,
-                        polygon=slot.polygon,
-                        rect=slot.rect,
-                        bleed=bool(slot.bleed),
-                        gen_size=slot.gen_size,
-                        aspect_ratio=slot.aspect_ratio,
-                        beat_summary=f"{layout_zh} · 第 {pg_idx} 页第 {p_idx} 格",
-                        action_and_expression=f"{director_note}{mode_desc}. Clean artwork, erase all legacy text and speech bubbles.",
-                        prompt_natural=f"{director_note}{mode_desc}. Clean full-bleed panel artwork, strictly NO text, NO speech bubbles.",
-                        prompt_danbooru=f"masterpiece, best quality, {style.art_style}, dynamic_composition, clean artwork, no_text",
-                        negative_prompt=extra_redraw_neg,
-                        redraw_source_path=str(slot_crops[p_idx - 1]),
-                        redraw_mode=rmode,
-                        redraw_denoise=base_denoise,
-                        redraw_layout_mode=layout_mode,
-                        source_domain=SourceDomain.THREE_D if rmode == RedrawMode.THREE_D_TO_2D else SourceDomain.MANGA,
-                        seed=20000 + pg_idx * 100 + p_idx,
-                    )
-                )
+                groups.extend(units[i:i + group_size] for i in range(0, len(units), group_size))
         else:
-            for p_idx, (nx, ny, nw, nh) in enumerate(rects_norm, start=1):
-                crop_path = src_crops[p_idx - 1]
-                rx = int(round(margin + nx * (cw - 2 * margin)))
-                ry = int(round(margin + ny * (ch - 2 * margin)))
-                rw = max(120, int(round(nw * (cw - 2 * margin))))
-                rh = max(120, int(round(nh * (ch - 2 * margin))))
-                poly = [
-                    (float(rx), float(ry)),
-                    (float(rx + rw), float(ry)),
-                    (float(rx + rw), float(ry + rh)),
-                    (float(rx), float(ry + rh)),
+            sequence.extend(units)
+    groups.extend(sequence[i:i + group_size] for i in range(0, len(sequence), group_size))
+
+    mode_desc = (curated_mode or {}).get("prompt_directive") or {
+        RedrawMode.COLORIZE: "Apply luminous cel color over the exact original ink contours",
+        RedrawMode.REMASTER: "Refine the original ink contours, anatomy and crisp tonal edges",
+        RedrawMode.MONOCHROME_INK: "Translate shading to black ink hatching and halftone screens",
+        RedrawMode.THREE_D_TO_2D: "Translate rendered surfaces into hand drawn contours and cel shading",
+        RedrawMode.TWO_D_TO_3D: "Rebuild the same silhouettes with volumetric lighting and depth",
+    }.get(rmode, "Refine the original composition with clean controlled line weight and coherent lighting")
+    from mangaflow.director.templates import PAGE_TEMPLATES
+
+    _recompose_preferred = (
+        "dynamic_4_slanted_bleed",
+        "cinematic_4_strips",
+        "escalation_5_dramatic",
+        "dynamic_3_diagonal_cut",
+        "dynamic_5_action",
+        "shonen_4_l_focus",
+    )
+    _repanel_clean_preferred = (
+        "balanced_4_portrait_grid",
+        "balanced_4_portrait_stagger",
+        "classic_4_grid",
+        "balanced_3_portrait_flow",
+        "classic_3_tiers",
+        "classic_5_story",
+    )
+    recent: list[str] = []
+    for pg_idx, group in enumerate(groups, 1):
+        panels: list[PanelSpec] = []
+        template_id, slots = "preserve", []
+        if layout_mode != "preserve":
+            if layout_mode == "recompose" and len(group) >= 3:
+                recomp_cands = [
+                    tid for tid in _recompose_preferred
+                    if tid in PAGE_TEMPLATES and PAGE_TEMPLATES[tid].panel_count == len(group) and tid not in recent
                 ]
-                gen_w, gen_h = pick_moss_panel_size(rw, rh) if is_webcomic_anime else pick_sdxl_bucket(rw, rh)
-                ar = pick_aspect_ratio(rw, rh)
-
-                panels.append(
-                    PanelSpec(
-                        id=f"p{pg_idx}_{p_idx}",
-                        page=pg_idx,
-                        index_in_page=p_idx,
-                        role=PanelRole.MEDIUM,
-                        polygon=poly,
-                        rect=(rx, ry, rw, rh),
-                        gen_size=(gen_w, gen_h),
-                        aspect_ratio=ar,
-                        beat_summary=f"重绘第 {pg_idx} 页第 {p_idx} 格",
-                        action_and_expression=f"{mode_desc}. Clean artwork, erase all legacy text and speech bubbles.",
-                        prompt_natural=f"{mode_desc}. Clean full-bleed panel artwork, strictly NO text, NO speech bubbles.",
-                        prompt_danbooru=f"masterpiece, best quality, {style.art_style}, clean artwork, no_text",
-                        negative_prompt=extra_redraw_neg,
-                        redraw_source_path=str(crop_path),
-                        redraw_mode=rmode,
-                        redraw_denoise=base_denoise,
-                        redraw_layout_mode="preserve",
-                        source_domain=SourceDomain.THREE_D if rmode == RedrawMode.THREE_D_TO_2D else SourceDomain.MANGA,
-                        seed=20000 + pg_idx * 100 + p_idx,
-                    )
+                template_id = recomp_cands[0] if recomp_cands else _choose_best_template_for_units(
+                    group, style, last_template_id=recent[-1] if recent else None, recent_templates=recent,
                 )
-
-        layout_summary_zh = {"preserve": "保留原版面", "repanel": "智能重排版面", "recompose": "电影感重构分镜"}.get(layout_mode, "保留原版面")
-        pages.append(
-            PageSpec(
-                page=pg_idx,
-                template_id=chosen_template_id,
-                summary=f"参考漫画第 {pg_idx} 页（{layout_summary_zh}）",
-                panels=panels,
-                source_manga_page_path=str(spath),
+            elif layout_mode == "repanel" and len(group) >= 3:
+                template_id = _choose_best_template_for_units(
+                    group, style, last_template_id=recent[-1] if recent else None, recent_templates=recent,
+                )
+                if template_id in _recompose_preferred:
+                    clean_cands = [
+                        tid for tid in _repanel_clean_preferred
+                        if tid in PAGE_TEMPLATES and PAGE_TEMPLATES[tid].panel_count == len(group) and tid not in recent
+                    ]
+                    if clean_cands:
+                        template_id = clean_cands[0]
+            else:
+                template_id = _choose_best_template_for_units(
+                    group, style, last_template_id=recent[-1] if recent else None, recent_templates=recent,
+                )
+            recent.append(template_id)
+            slots = materialize_template(template_id, style)
+            if len(slots) != len(group):
+                raise ValueError("Template does not match the number of source panels")
+        for p_idx, unit in enumerate(group, 1):
+            if slots:
+                slot = slots[p_idx - 1]
+                rect, poly, bleed, role = slot.rect, slot.polygon, slot.bleed, slot.suggested_role
+            else:
+                x, y, w, h = unit["source_rect"]
+                iw, ih = unit["source_size"]
+                # Round edges once, in half-open pixel coordinates. Never round width separately.
+                left, right = (margin + round(v * (cw - 2 * margin) / iw) for v in (x, x + w))
+                top, bottom = (margin + round(v * (ch - 2 * margin) / ih) for v in (y, y + h))
+                rect = (left, top, max(1, right - left), max(1, bottom - top))
+                poly = [(left, top), (right, top), (right, bottom), (left, bottom)]
+                bleed, role = False, PanelRole.MEDIUM
+            rw, rh = rect[2:]
+            pid = f"p{pg_idx}_{p_idx}"
+            bindings[pid] = unit
+            action = (
+                f"{mode_desc}. Match the supplied image exactly: {unit['framing']}. "
+                "Keep the original subject count, facial features, gaze, clothing, pose, action direction, "
+                "camera perspective, background landmarks and depth order. Restore the underlying scenery "
+                "behind erased marks. Keep every subject inside the frame."
             )
-        )
+            panels.append(PanelSpec(
+                id=pid, page=pg_idx, index_in_page=p_idx, role=role,
+                polygon=poly, rect=rect, bleed=bleed,
+                gen_size=(pick_moss_panel_size if is_webcomic_anime else pick_sdxl_bucket)(rw, rh),
+                aspect_ratio=pick_aspect_ratio(rw, rh), beat_summary=unit["framing"],
+                action_and_expression=action, prompt_natural=action,
+                prompt_danbooru=f"{unit['framing']}, source pose, original perspective, detailed lineart",
+                negative_prompt=extra_redraw_neg, redraw_source_path=unit["source_panel_path"],
+                redraw_mode=rmode, redraw_denoise=base_denoise, redraw_layout_mode=layout_mode,
+                pose_fidelity="strict", source_erase_hints="old lettering, balloons, logos, watermarks",
+                source_domain=SourceDomain.THREE_D if rmode == RedrawMode.THREE_D_TO_2D else SourceDomain.MANGA,
+                seed=20000 + pg_idx * 100 + p_idx,
+            ))
+        compare_path = group[0]["source_page_path"]
+        if slots and len(group) > 1:
+            # Side-by-side comparison follows the output's reading order, including cross-page groups.
+            sheet = Image.new("RGB", (cw, ch), "white")
+            for slot, unit in zip(slots, group, strict=True):
+                x, y, w, h = slot.rect
+                with Image.open(unit["raw_panel_path"]) as src:
+                    thumb = ImageOps.contain(src, (w, h))
+                    sheet.paste(thumb, (x + (w - thumb.width) // 2, y + (h - thumb.height) // 2))
+            compare_path = str(src_pages_dir / f"compare_{pg_idx:02d}.png")
+            sheet.save(compare_path)
+        pages.append(PageSpec(
+            page=pg_idx, template_id=template_id, panels=panels,
+            summary=f"{layout_mode} · {len(group)} source frames", source_manga_page_path=compare_path,
+        ))
 
     manifest = ProjectManifest(
         project_id=project_id,
@@ -1476,17 +1679,11 @@ def build_offline_comic_manifest(
             "redraw_layout_mode": layout_mode,
             "page_range": eff_range or "",
             "fidelity": eff_fidelity,
+            "source_panels": bindings,
+            "panels_per_page": group_size,
         },
     )
-    for pg in manifest.pages:
-        for pnl in pg.panels:
-            try:
-                nat_p, dan_p, neg_p = compile_panel_prompts(pnl, manifest)
-                pnl.prompt_natural = nat_p
-                pnl.prompt_danbooru = dan_p
-                pnl.negative_prompt = f"{neg_p}, {extra_redraw_neg}" if neg_p else extra_redraw_neg
-            except Exception:
-                pass
+    compile_studio_panels(manifest, manifest.pages, planned=True)
     work_dir.mkdir(parents=True, exist_ok=True)
     (work_dir / "manifest.json").write_text(manifest.model_dump_json(indent=2), encoding="utf-8")
     return manifest
@@ -1500,216 +1697,15 @@ def append_offline_novel_pages(
     work_dir: Path,
 ) -> list[Any]:
     """Append `pages_to_add` new pages onto an existing `ProjectManifest`, strictly inheriting its bible & style."""
-    from mangaflow.core.models import (
-        BubbleKind,
-        CharacterBible,
-        CharacterLayeredSlots,
-        ColorMode,
-        LocationBible,
-        PageSpec,
-        PanelRole,
-        PanelSpec,
-        TextOverlay,
+    previous_count = len(manifest.pages)
+    build_offline_novel_manifest(
+        project_id=manifest.project_id, title=manifest.title, story_text=story_excerpt,
+        style_preset=manifest.style.preset, existing=manifest, append=True,
+        pages_count=pages_to_add, pacing_mode=manifest.metadata.get("pacing_mode", "balanced"),
+        work_dir=work_dir,
     )
-    from mangaflow.director.prompt_compiler import compile_panel_prompts
-    from mangaflow.director.templates import materialize_template
+    return manifest.pages[previous_count:]
 
-    style = manifest.style
-    is_mono = style.color_mode == ColorMode.MONOCHROME
-    clean_excerpt = story_excerpt.strip() or f"{manifest.title} 的后续剧情。"
-
-    if not manifest.characters:
-        names = _extract_character_names(clean_excerpt) or ["主角"]
-        for idx, cname in enumerate(names):
-            manifest.characters.append(
-                CharacterBible(
-                    id=f"char_{idx + 1}",
-                    name=cname,
-                    role_summary=f"Story character {cname}",
-                    gender_tag="1girl" if idx == 0 else "1boy",
-                    slots=CharacterLayeredSlots(
-                        head="expressive eyes, neat hair",
-                        upper="collared shirt",
-                        lower="trousers",
-                        signature_anchor="consistent manga face",
-                    ),
-                )
-            )
-    if not manifest.locations:
-        manifest.locations.append(
-            LocationBible(
-                id="loc_main",
-                name=f"{manifest.title} 主场景",
-                time_of_day="day",
-                lighting="cinematic directional manga lighting",
-                architecture_and_props="detailed manga setting matching the story atmosphere",
-            )
-        )
-
-    characters = manifest.characters
-    loc_dicts = [l.model_dump(mode="json") if hasattr(l, "model_dump") else dict(l) for l in manifest.locations]
-    tracker = ContinuityTracker(build_character_lexicon(characters), loc_dicts)
-    # Warm up continuity tracker from existing pages so appended pages inherit character states & locations!
-    for prev_pg in sorted(manifest.pages, key=lambda x: int(x.page)):
-        for prev_pnl in sorted(prev_pg.panels, key=lambda x: int(x.index_in_page)):
-            if prev_pnl.location_id:
-                tracker.active_location_id = prev_pnl.location_id
-            prev_txt = f"{prev_pnl.beat_summary} " + " ".join(t.text for t in (prev_pnl.texts or []))
-            tracker.resolve_panel_cast_and_state(
-                prev_txt,
-                speakers=[t.speaker for t in (prev_pnl.texts or []) if t.speaker],
-                is_scenery=(prev_pnl.role == PanelRole.SCENERY),
-            )
-
-    paragraphs = [p.strip() for p in re.split(r"\n+", clean_excerpt) if p.strip()] or [clean_excerpt]
-    pages_to_add = max(1, min(20, int(pages_to_add)))
-    start_page = max((int(pg.page) for pg in manifest.pages), default=0) + 1
-    per_page_paras = max(1, (len(paragraphs) + pages_to_add - 1) // pages_to_add)
-
-    new_pages: list[PageSpec] = []
-    para_cursor = 0
-    prev_panel_loc_id: str | None = tracker.active_location_id
-    prev_panel_cast: set[str] = set(tracker.recent_char_ids)
-    for offset in range(pages_to_add):
-        pg_num = start_page + offset
-        slice_paras = paragraphs[para_cursor : para_cursor + per_page_paras] or [paragraphs[-1]]
-        para_cursor += per_page_paras
-        page_chunk = "\n".join(slice_paras)
-        panel_count = 4 if len(page_chunk) > 160 else 3
-
-        page_loc_id = tracker.resolve_location(page_chunk)
-        segments = _split_chunk_by_sentences(page_chunk, panel_count)
-        pre_beats_app: list[tuple[str, str, str | None, list[str], dict[str, str], str]] = []
-        for p_idx in range(panel_count):
-            seg = segments[p_idx] if p_idx < len(segments) and segments[p_idx] else _clean_sentence_fragment(page_chunk[:120])
-            role_str = _guess_shot_role(p_idx, panel_count, False, seg)
-            pnl_loc_id = tracker.resolve_location(seg, fallback_loc_id=page_loc_id)
-            present_chars, panel_states, cont_hint = tracker.resolve_panel_cast_and_state(
-                seg,
-                is_scenery=(role_str == "scenery"),
-            )
-            pre_beats_app.append((seg, role_str, pnl_loc_id, present_chars, panel_states, cont_hint))
-
-        tpl_id, slots = pick_cast_aware_template(
-            [len(b[3]) for b in pre_beats_app],
-            pg_num,
-            False,
-            style,
-        )
-        n_panels = len(slots)
-        panels: list[PanelSpec] = []
-
-        for p_idx, slot in enumerate(slots):
-            seg, role_str, pnl_loc_id, present_chars, panel_states, cont_hint = (
-                pre_beats_app[p_idx] if p_idx < len(pre_beats_app) else pre_beats_app[-1]
-            )
-            try:
-                role = PanelRole(role_str)
-            except Exception:
-                role = slot.suggested_role
-
-            present_char_objs = [c for c in characters if c.id in present_chars]
-            present_names = [c.name for c in present_char_objs]
-            nat, dan = _translate_scene_to_visual_prompt(
-                seg,
-                role.value,
-                present_names,
-                is_mono,
-                continuity_hint=cont_hint,
-                char_objs=present_char_objs,
-            )
-
-            texts: list[TextOverlay] = []
-            dialogs = _extract_dialogues(seg)
-            if dialogs:
-                for d_i, dlg in enumerate(dialogs[:2], start=1):
-                    is_shout = "！" in dlg or "!" in dlg
-                    b_kind = BubbleKind.SHOUT if is_shout else BubbleKind.SPEECH
-                    pos_xy = smart_face_avoiding_pos(d_i - 1, len(dialogs[:2]), style.reading_direction.value)
-                    speaker_name = present_names[(d_i - 1) % len(present_names)] if present_names else ""
-                    texts.append(
-                        TextOverlay(
-                            kind=b_kind,
-                            speaker=speaker_name,
-                            text=sanitize_bubble_text(dlg[:42], kind=b_kind.value),
-                            pos=pos_xy,
-                            tail_target=(0.50, 0.56),
-                            reading_order=d_i,
-                        )
-                    )
-            elif p_idx == 0 or len(seg) > 15:
-                narr = sanitize_bubble_text(_clean_sentence_fragment(seg)[:34].rstrip("，,、 "), kind="narration")
-                if narr:
-                    pos_xy = smart_face_avoiding_pos(0, 1, style.reading_direction.value)
-                    texts.append(
-                        TextOverlay(
-                            kind=BubbleKind.NARRATION,
-                            text=narr,
-                            pos=pos_xy,
-                            reading_order=1,
-                        )
-                    )
-
-            same_scene_cont = bool(
-                prev_panel_loc_id
-                and pnl_loc_id == prev_panel_loc_id
-                and bool(set(present_chars) & prev_panel_cast)
-            )
-            prev_panel_loc_id = pnl_loc_id
-            prev_panel_cast = set(present_chars)
-
-            panels.append(
-                PanelSpec(
-                    id=f"p{pg_num}_{p_idx + 1}",
-                    page=pg_num,
-                    index_in_page=p_idx + 1,
-                    role=role,
-                    polygon=slot.polygon,
-                    rect=slot.rect,
-                    bleed=bool(slot.bleed),
-                    gen_size=slot.gen_size,
-                    aspect_ratio=slot.aspect_ratio,
-                    beat_summary=seg[:140],
-                    location_id=pnl_loc_id,
-                    character_ids=present_chars if role != PanelRole.SCENERY else [],
-                    character_states=panel_states,
-                    include_prev_panel_ref=same_scene_cont,
-                    action_and_expression=nat,
-                    prompt_natural=nat,
-                    prompt_danbooru=dan,
-                    texts=texts,
-                    seed=10000 + pg_num * 100 + p_idx + 1,
-                )
-            )
-
-        pg_obj = PageSpec(
-            page=pg_num,
-            template_id=tpl_id,
-            summary=_clean_sentence_fragment(page_chunk[:120]),
-            location_id=page_loc_id,
-            panels=panels,
-        )
-        manifest.pages.append(pg_obj)
-        new_pages.append(pg_obj)
-
-    for pg in new_pages:
-        for pnl in pg.panels:
-            try:
-                nat_p, dan_p, neg_p = compile_panel_prompts(pnl, manifest)
-                pnl.prompt_natural = nat_p
-                pnl.prompt_danbooru = dan_p
-                pnl.negative_prompt = neg_p
-            except Exception:
-                pass
-
-    work_dir.mkdir(parents=True, exist_ok=True)
-    (work_dir / "manifest.json").write_text(manifest.model_dump_json(indent=2), encoding="utf-8")
-    return new_pages
-
-
-# ============================================================================
-# Commercial Adaptation & Pacing Director (Step 2.5 Beat Sheet & Page Budget)
-# ============================================================================
 
 _PSYCH_CUES_RE = re.compile(
     r"想起|回忆|心想|心里|内心|思绪|沉默|叹了口气|愣了|恍惚|失魂落魄|泪水|眼泪|怀念|害怕|懊悔|明白|懂得|遗言|遗书|梦中|噩梦|往事|"

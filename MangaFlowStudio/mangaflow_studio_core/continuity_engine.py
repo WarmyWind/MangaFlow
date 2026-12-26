@@ -16,7 +16,11 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
+
+import numpy as np
+from PIL import Image
 
 
 # ============================================================================
@@ -487,7 +491,180 @@ def _detect_containers(text: str) -> list[tuple[str, str]]:
     return hits
 
 
-def audit_manifest_continuity(manifest_or_dict: Any) -> dict[str, Any]:
+_OUTFIT_TONE = re.compile(
+    r"(?P<color>\b(?:red|blue|green|yellow|black|white|purple|pink|orange|brown|gray|grey|navy)\b|"
+    r"[红蓝绿黄黑白紫粉橙棕灰]色?)\s*(?:色的|的|长袖|短袖|long.sleeved|short.sleeved)?\s*"
+    r"(?:shirt|t-shirt|coat|jacket|dress|uniform|sweater|robe|blazer|hoodie|skirt|suit|"
+    r"衬[衫衣]|上衣|外套|夹克|制服|校服|裙子|连衣裙|长裙|毛衣|长袍|西装|卫衣)", re.I,
+)
+_WORLD_CUES = {
+    "古代": re.compile(r"古代|古风|皇宫|古城|中世纪|medieval|ancient palace|imperial palace", re.I),
+    "未来": re.compile(r"赛博朋克|未来都市|星际飞船|太空站|cyberpunk|futuristic|spaceship|space station", re.I),
+    "现代": re.compile(r"现代都市|现代公寓|现代校园|现代办公室|modern (?:city|apartment|school|office)", re.I),
+}
+_COLOR_ZH = dict(zip("red blue green yellow black white purple pink orange brown gray grey navy".split(),
+                     "红蓝绿黄黑白紫粉橙棕灰灰蓝"))
+
+
+def _outfit_tones(panel: dict[str, Any], cast: list[str], text: str) -> dict[str, str]:
+    tones = panel.get("costume_colors") or panel.get("wardrobe_colors") or {}
+    if isinstance(tones, dict) and tones:
+        return {cid: str(tones[cid]).lower() for cid in cast if tones.get(cid)}
+    if len(cast) != 1:
+        return {}
+    matches = set()
+    for match in _OUTFIT_TONE.finditer(text):
+        if re.search(r"(?:no|not|without|avoid|禁止|不要|没有|无)\s*$", text[:match.start()], re.I):
+            continue
+        color = match["color"].lower().rstrip("色")
+        matches.add(_COLOR_ZH.get(color, color))
+    return {cast[0]: matches.pop()} if len(matches) == 1 else {}
+
+
+def _visual_frame(
+    panel: dict[str, Any], project_dir: Path | None, mono: bool,
+) -> dict[str, Any] | None:
+    from .project_service import resolve_project_asset
+    from .visual_qa_agent import load_qa_image, measure_panel_signal
+
+    raw = panel.get("image_path")
+    if project_dir is None:
+        if not raw or not Path(raw).is_absolute():
+            return None
+        parent = Path(raw).parent
+        project_dir = parent.parent if parent.name.lower() == "panels" else parent
+    path = resolve_project_asset(project_dir, raw, [project_dir / "panels" / f"{panel.get('id')}.png"])
+    if path is None or path.suffix.lower() not in {".png", ".jpg", ".jpeg", ".webp", ".bmp"}:
+        return None
+    im = load_qa_image(path)
+    if im is None:
+        return None
+    im.thumbnail((512, 512), Image.Resampling.LANCZOS)
+    signal = measure_panel_signal(np.asarray(im), np.asarray(im.convert("L")))
+    thumb = im.resize((96, 96), Image.Resampling.BILINEAR)
+    rgb = np.asarray(thumb, dtype=np.float32)
+    border = np.concatenate((rgb[:15].reshape(-1, 3), rgb[15:, :12].reshape(-1, 3), rgb[15:, -12:].reshape(-1, 3)))
+    # Only compare a single subject's central garment against a stable background.
+    torso = rgb[49:79, 32:64]
+    low = np.asarray(thumb.convert("L").resize((16, 16)), dtype=np.float32)
+    palette = np.bincount(((rgb // 43) @ np.array([36, 6, 1], dtype=np.float32)).astype(int).ravel(),
+                          minlength=216) / (96 * 96)
+    result = {
+        "low": low, "palette": palette, "ambient": border.mean(0), "torso": np.median(torso, axis=(0, 1)),
+        "signal": signal, "mono": mono, "source": None,
+    }
+    source = panel.get("redraw_source_path") or panel.get("source_panel_path") or panel.get("source_crop")
+    if isinstance(source, (str, Path)) and source:
+        src = resolve_project_asset(project_dir, source)
+        if src and src != path and src.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp", ".bmp"}:
+            original = load_qa_image(src)
+            if original is not None:
+                result["source"] = np.asarray(original.convert("L").resize((64, 64)), dtype=np.float32)
+    return result
+
+
+def _source_reuse(a: np.ndarray | None, b: np.ndarray | None) -> float:
+    from .visual_qa_agent import normalized_correlation
+
+    if a is None or b is None:
+        return 0.0
+    # Re-panelled vertical strips may overlap despite different filenames and aspect ratios.
+    best = normalized_correlation(a, b)
+    for n in range(12, 34):
+        if a[-n:].std() >= 20 and b[:n].std() >= 20:
+            best = max(best, normalized_correlation(a[-n:], b[:n]))
+    return best
+
+
+def _audit_visual_sequence(manifest: dict[str, Any], project_dir: Path | None, add_issue: Any) -> None:
+    from .visual_qa_agent import _is_non_diegetic_cutaway, expects_monochrome, normalized_correlation
+
+    previous = None
+    outfits: dict[tuple[str, str], tuple[str, str]] = {}
+    worlds: dict[str, tuple[str, str]] = {}
+    for page in sorted(manifest.get("pages") or [], key=lambda pg: int(pg.get("page") or 1)):
+        number = int(page.get("page") or 1)
+        for panel in sorted(page.get("panels") or [], key=lambda p: int(p.get("index_in_page") or 0)):
+            pid = str(panel.get("id") or "")
+            loc = str(panel.get("location_id") or page.get("location_id") or "")
+            cast = sorted(str(c) for c in panel.get("character_ids") or [])
+            beat = str(panel.get("beat_summary") or "")
+            context = " ".join(str(panel.get(k) or "") for k in
+                               ("prompt_natural", "scene_environment_lock", "action_and_expression"))
+            mono = expects_monochrome(manifest, panel, page)
+            frame = _visual_frame(panel, project_dir, mono)
+            if frame and mono and frame["signal"]["color_bleed"] and not frame["signal"]["low_information"]:
+                add_issue(code="CONTINUITY_MONOCHROME_COLOR_BLEED", severity="high", page=number, panel_id=pid,
+                          title=f"黑白分格串色（{pid}）", detail=f"高色度像素占比 {frame['signal']['chroma_ratio']:.1%}，与黑白预设冲突。",
+                          suggestion="对该格去色并恢复灰阶网点，彩色扉页请显式设置本页例外。", target_step="render")
+            if _is_non_diegetic_cutaway(panel) or _FLASHBACK_RE.search(beat) or page.get("page_mood") == "flashback":
+                previous = None
+                continue
+            if _WARDROBE_CHANGE_RE.search(beat):
+                outfits.clear()
+                if previous and previous[0] != number:
+                    previous = None
+            if page.get("page_mood") == "time_bridge" or re.search(r"次日|翌日|第二天|多年后|next morning|years? later", beat, re.I):
+                previous = None
+                outfits.clear()
+                worlds.clear()
+
+            tones = _outfit_tones(panel, cast, context)
+            for cid, color in tones.items():
+                last = outfits.get((loc, cid))
+                if last and color != last[1]:
+                    add_issue(code="CONTINUITY_COSTUME_COLOR_DRIFT", severity="medium", page=number, panel_id=pid,
+                              title=f"角色服色突变（{cid}）", detail=f"{last[0]} → {pid} 服色从{last[1]}变为{color}，未见换装过渡。",
+                              suggestion="沿用角色服饰色板，若有换装请在分镜中交代。", target_step="prompts")
+                outfits[loc, cid] = pid, color
+
+            cues = [k for k, rx in _WORLD_CUES.items() if rx.search(context)]
+            if loc and len(cues) == 1:
+                old = worlds.get(loc)
+                if old and old[1] != cues[0]:
+                    add_issue(code="CONTINUITY_SCENE_WORLD_DRIFT", severity="high", page=number, panel_id=pid,
+                              title=f"场景世界观突变（{pid}）", detail=f"同一地点 {loc} 从 {old[0]} 的{old[1]}设定切到{cues[0]}设定。",
+                              suggestion="统一建筑年代和道具，若为穿越或转场请添加过渡格。", target_step="prompts")
+                worlds[loc] = pid, cues[0]
+
+            if frame is None or frame["signal"]["low_information"]:
+                previous = None
+                continue
+            if previous is not None:
+                old_pg, old_id, old_loc, old_cast, old_frame = previous
+                same_scene = bool(loc and old_loc == loc)
+                if old_pg == number:
+                    corr = normalized_correlation(old_frame["low"], frame["low"])
+                    overlap = _source_reuse(old_frame["source"], frame["source"])
+                    palette = float(np.minimum(old_frame["palette"], frame["palette"]).sum())
+                    # Coarse row profiles tolerate lateral camera movement in two-shots.
+                    profile = normalized_correlation(old_frame["low"].mean(1), frame["low"].mean(1))
+                    similar = (same_scene and cast == old_cast and len(cast) >= 2 and palette > 0.72
+                               and profile > 0.80 and not mono)
+                    if corr >= 0.94 or overlap >= 0.87 or similar:
+                        evidence = (f"低频构图相关度 {corr:.2f}" if corr >= 0.94 else
+                                    f"源裁切图或接缝重合区相关度 {overlap:.2f}" if overlap >= 0.87 else
+                                    f"同组人物，色板重合 {palette:.0%}，纵向明暗分布相关度 {profile:.2f}")
+                        add_issue(code="CONTINUITY_PANEL_CLONE_RISK", severity="high" if corr >= 0.97 else "medium",
+                                  page=number, panel_id=pid, title=f"相邻格构图重复风险（{old_id} → {pid}）",
+                                  detail=evidence + "，请核对是否为连续静止镜头。",
+                                  suggestion="检查源图裁切范围，调整景别、动作或机位后重绘。")
+                if same_scene and old_pg != number and mono == old_frame["mono"]:
+                    ambient = float(np.linalg.norm(frame["ambient"] - old_frame["ambient"]))
+                    if ambient > 115:
+                        add_issue(code="CONTINUITY_SCENE_PALETTE_DRIFT", severity="medium", page=number, panel_id=pid,
+                                  title=f"跨页环境色跳变（{old_id} → {pid}）", detail=f"同一地点 {loc} 的画面边缘平均 RGB 距离达 {ambient:.0f}。",
+                                  suggestion="核对时间、光源和场景参考图，必要时统一环境色。", target_step="render")
+                    if not tones and not mono and old_cast == cast and len(cast) == 1 and ambient < 35:
+                        a, b = old_frame["torso"], frame["torso"]
+                        if min(np.ptp(a), np.ptp(b)) > 50 and np.argmax(a) != np.argmax(b) and np.linalg.norm(a - b) > 110:
+                            add_issue(code="CONTINUITY_COSTUME_COLOR_DRIFT", severity="medium", page=number, panel_id=pid,
+                                      title=f"跨页服色疑似突变（{cast[0]}）", detail=f"{old_id} → {pid} 环境色稳定，单人画面躯干候选区主色改变。",
+                                      suggestion="核对服装取样区和角色色板，锁定服色或标注换装。", target_step="render")
+            previous = number, pid, loc, cast, frame
+
+
+def audit_manifest_continuity(manifest_or_dict: Any, project_dir: Path | None = None) -> dict[str, Any]:
     """Run deep cross-panel novel-semantic & visual continuity checks across a ProjectManifest.
 
     Detects 5 high-impact continuity failures:
@@ -779,6 +956,13 @@ def audit_manifest_continuity(manifest_or_dict: Any) -> dict[str, Any]:
                     target_step="storyboard",
                 )
 
+    if isinstance(manifest_or_dict, dict):
+        visual_manifest = manifest_or_dict
+    elif hasattr(manifest_or_dict, "model_dump"):
+        visual_manifest = manifest_or_dict.model_dump(mode="json")
+    else:
+        visual_manifest = {}
+    _audit_visual_sequence(visual_manifest, project_dir, _add_issue)
     high_count = sum(1 for i in issues if i["severity"] == "high")
     med_count = sum(1 for i in issues if i["severity"] == "medium")
     score = max(0, 100 - high_count * 22 - med_count * 10)
@@ -792,7 +976,7 @@ def audit_manifest_continuity(manifest_or_dict: Any) -> dict[str, Any]:
         "summary": (
             "剧情语义与跨格连贯性校验通过（0 处异常）"
             if not issues
-            else f"检测到 {len(issues)} 处剧情/道具连贯性隐患（高优先 {high_count} 处 · 中优先 {med_count} 处）"
+            else f"检测到 {len(issues)} 处剧情、道具或画面连贯性隐患（高优先 {high_count} 处 · 中优先 {med_count} 处）"
         ),
     }
 

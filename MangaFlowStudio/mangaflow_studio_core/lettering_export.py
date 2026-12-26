@@ -17,6 +17,16 @@ from xml.sax.saxutils import escape as _xml_escape
 
 from PIL import Image, ImageDraw, ImageFont
 
+from mangaflow.postprocess.compositor import (
+    TITLE_BAND,
+    _tokenize_cjk_atomic,
+    _vertical_token_cells,
+    _wrap_text_columns_vertical,
+    draw_vertical_ascii_run,
+    reserve_title_band,
+)
+from mangaflow.postprocess.ink_normalize import trim_baked_panel_borders
+
 from .visual_fx import (
     SFX_STYLE_MAP,
     draw_sticker_on_image,
@@ -273,52 +283,28 @@ def layout_vertical_columns(text: str, max_chars_per_col: int = 8, *, kind: str 
     clean = sanitize_bubble_text(text, kind=kind)
     if not clean:
         return [[]]
-    max_c = max(3, int(max_chars_per_col))
     cols: list[list[str]] = []
-
-    for para in clean.split("\n"):
-        if not para:
-            continue
-        tokens: list[list[str]] = []
-        i = 0
-        while i < len(para):
-            if para[i : i + 2] == "……":
-                tokens.append([ELLIPSIS_TOKEN, ELLIPSIS_TOKEN])
-                i += 2
-            elif para[i] in ("…", "⋮", "⋯"):
-                tokens.append([ELLIPSIS_TOKEN])
-                i += 1
+    for line in _wrap_text_columns_vertical(clean, max(1, int(max_chars_per_col))):
+        column: list[str] = []
+        for token in _tokenize_cjk_atomic(line):
+            if token.isascii() and token[0].isalnum():
+                column.append(token)
             else:
-                tokens.append([to_vertical_cjk(para[i])])
-                i += 1
-
-        cur: list[str] = []
-        for tok in tokens:
-            first_ch = tok[0]
-            if not cur and first_ch in KINSOKU_NO_START and cols:
-                cols[-1].extend(tok)
-                continue
-            if len(cur) + len(tok) > max_c:
-                if len(tok) == 1 and first_ch in KINSOKU_NO_START:
-                    cur.extend(tok)
-                    cols.append(cur)
-                    cur = []
-                    continue
-                if cur and cur[-1] in KINSOKU_NO_END:
-                    moved = cur.pop()
-                    if cur:
-                        cols.append(cur)
-                    cur = [moved, *tok]
-                else:
-                    if cur:
-                        cols.append(cur)
-                    cur = list(tok)
-            else:
-                cur.extend(tok)
-        if cur:
-            cols.append(cur)
-
+                column.extend(to_vertical_cjk(ch) for ch in token)
+        if column:
+            cols.append(column)
     return cols or [[]]
+
+
+def _cell_span(token: str) -> float:
+    return 1.0 if token == ELLIPSIS_TOKEN else _vertical_token_cells(token)
+
+
+def _vertical_geometry(clean: str, max_col_chars: int, fs: int, kind: str) -> tuple[list[list[str]], float, float]:
+    cap = max(3, min(max_col_chars, 8 if len(clean) <= 24 else 10))
+    cols = layout_vertical_columns(clean, max_chars_per_col=cap, kind=kind)
+    rows = max((sum(_cell_span(t) for t in col) for col in cols), default=1.0)
+    return cols, (len(cols) - 1) * fs * 1.24 + fs, max(1.0, rows) * fs * 1.12
 
 
 def _char_visual_em(ch: str) -> float:
@@ -533,14 +519,7 @@ def measure_bubble_shell(
         return 44.0, 36.0, float(fs), float(fs)
 
     if orient == "vertical" and kind not in ("sfx", "title"):
-        col_cap = max(4, min(max_col_chars, 8 if len(clean) <= 24 else 10))
-        col_max = balanced_vertical_max_chars(clean, col_cap)
-        cols = layout_vertical_columns(clean, max_chars_per_col=col_max, kind=kind)
-        col_step = fs * 1.24
-        row_step = fs * 1.12
-        max_rows = max((len(c) for c in cols), default=1)
-        text_w = max(float(fs), (len(cols) - 1) * col_step + fs)
-        text_h = max(float(fs), (max_rows - 1) * row_step + fs)
+        _, text_w, text_h = _vertical_geometry(clean, max_col_chars, fs, kind)
     else:
         max_line = 10 if kind in ("speech", "thought", "shout", "whisper") else 14
         lines = layout_horizontal_lines(clean, max_chars_per_line=max_line, kind=kind)
@@ -551,8 +530,9 @@ def measure_bubble_shell(
 
     if kind in ("speech", "thought", "shout", "whisper"):
         # Ellipse-safe padding factor keeping glyphs comfortably clear of the outer stroke without bloat
-        rx = text_w * 0.5 * 1.36 + 16.0
-        ry = text_h * 0.5 * 1.30 + 18.0
+        # Fit the corners of the complete glyph rectangle inside an oval.
+        rx = text_w * 0.72 + max(5.0, fs * 0.51)
+        ry = text_h * 0.72 + max(6.0, fs * 0.55)
     elif kind in ("narration", "system_ui"):
         rx = text_w * 0.5 + 16.0
         ry = text_h * 0.5 + 14.0
@@ -862,8 +842,9 @@ def solve_panel_bubble_layout(
             max_col = max(4, min(9, int(max(4, (avail_h * 0.56) / max(14.0, fs * 1.15)))))
             rx, ry, tw, th = measure_bubble_shell(str(b.get("text") or ""), kind=kind, orient=orient, fs=fs, max_col_chars=max_col)
             # Shrink individual oversized bubble to fit inside panel (accounting for shout spikes)
-            while (rx * 2.0 * spike_mult > avail_w * 0.96 or ry * 2.0 * spike_mult > avail_h * 0.96) and fs > 16:
-                fs = max(16, fs - 2)
+            height_limit = min(avail_h, ph * TITLE_BAND) if kind == "title" else avail_h
+            while (rx * 2.0 * spike_mult > avail_w * 0.96 or ry * 2.0 * spike_mult > height_limit * 0.96) and fs > 7:
+                fs -= 1
                 max_col = max(4, min(9, int(max(4, (avail_h * 0.56) / max(14.0, fs * 1.15)))))
                 rx, ry, tw, th = measure_bubble_shell(str(b.get("text") or ""), kind=kind, orient=orient, fs=fs, max_col_chars=max_col)
             rx = min(rx, (avail_w * 0.48) / spike_mult)
@@ -872,6 +853,9 @@ def solve_panel_bubble_layout(
             ery = ry * spike_mult
             cx = float(b.get("x") if b.get("x") is not None else (px0 + pw * 0.5))
             cy = float(b.get("y") if b.get("y") is not None else (py0 + ph * 0.25))
+            if kind == "title":
+                cx = px0 + pw / 2
+                cy = py0 + ph * (1.0 - TITLE_BAND / 2 if cy > py0 + ph * 0.65 else TITLE_BAND / 2)
             cx = max(x_lo + erx, min(x_hi - erx, cx))
             cy = max(y_lo + ery, min(y_hi - ery, cy))
             if poly_pts_eff is not None:
@@ -1344,7 +1328,9 @@ def _draw_bubble_on_image(
 
     draw = ImageDraw.Draw(img)
     orient = str(bubble.get("orientation") or ("horizontal" if kind in ("sfx", "title") else "vertical")).lower()
-    fs = max(14, int(bubble.get("font_size") or (56 if kind == "title" else (48 if kind == "sfx" else 28))))
+    fs = max(7, int(bubble.get("font_size") or (56 if kind == "title" else (48 if kind == "sfx" else 28))))
+    if kind == "title":
+        orient = "horizontal"
     inverted = bool(bubble.get("inverted", False))
     fill = str(bubble.get("fill") or ("#111111" if inverted else "#ffffff"))
     stroke = str(bubble.get("stroke") or ("#ffffff" if inverted else "#111111"))
@@ -1455,20 +1441,19 @@ def _draw_bubble_on_image(
 
     # Pass 3: Render crisp text strictly inside safe interior box
     if orient == "vertical" and kind not in ("sfx", "title"):
-        eff_col_cap = max(4, min(max_col, 8 if len(text) <= 24 else 10))
-        cols = layout_vertical_columns(text, max_chars_per_col=balanced_vertical_max_chars(text, eff_col_cap), kind=kind)
-        col_step = int(round(fs * 1.24))
-        row_step = int(round(fs * 1.12))
-        max_rows = max((len(c) for c in cols), default=1)
-        total_w = (len(cols) - 1) * col_step + fs
-        total_h = (max_rows - 1) * row_step + fs
+        cols, total_w, total_h = _vertical_geometry(text, max_col, fs, kind)
+        col_step, row_step = fs * 1.24, fs * 1.12
         right_x = cx + total_w / 2.0 - fs / 2.0
-        top_y = cy - total_h / 2.0 + fs / 2.0
-
         for c_idx, col_chars in enumerate(cols):
             col_x = right_x - c_idx * col_step
-            for r_idx, ch in enumerate(col_chars):
-                ch_cy = top_y + r_idx * row_step
+            cursor = cy - total_h / 2.0
+            for ch in col_chars:
+                span = row_step * _cell_span(ch)
+                ch_cy = cursor + span * 0.5
+                cursor += span
+                if len(ch) >= 2 and ch.isascii() and ch[0].isalnum():
+                    draw_vertical_ascii_run(img, ch, font, text_color, col_x, ch_cy, fs, span)
+                    continue
                 if ch == ELLIPSIS_TOKEN:
                     _draw_vertical_ellipsis_cell(draw, col_x, ch_cy, fs, text_color)
                 elif ch in VERTICAL_CORNER_BRACKETS:
@@ -1606,6 +1591,7 @@ def render_scene_page_image(
     panel_rects: dict[str, list[float]] = {}
     panel_polys: dict[str, list[tuple[float, float]]] = {}
 
+    titles = {b.get("panel_id"): b for b in scene.get("bubbles") or [] if b.get("kind") == "title"}
     for pnl in panels:
         pid = str(pnl.get("id") or "")
         rect = [float(v) for v in (pnl.get("rect") or [0, 0, cw, ch])]
@@ -1632,6 +1618,12 @@ def render_scene_page_image(
             try:
                 with Image.open(img_path) as src_art:
                     art = src_art.convert("RGB")
+                    if not pnl.get("bleed") and border_w:
+                        art = trim_baked_panel_borders(art)
+                if pid in titles and (len(panels) == 1 or pnl.get("role") == "cover"):
+                    art = reserve_title_band(
+                        art, (rw, rh), bottom=float(titles[pid].get("y") or 0) > ry + rh * 0.65,
+                    )
                 sx = max(1, rw) / max(1, art.width)
                 sy = max(1, rh) / max(1, art.height)
                 sc = max(sx, sy)
@@ -1661,12 +1653,7 @@ def render_scene_page_image(
                 page_img.paste(Image.composite(cropped, base_crop, local_mask), (rx, ry))
                 draw = ImageDraw.Draw(page_img)
             else:
-                mask = Image.new("L", (cw, ch), 0)
-                ImageDraw.Draw(mask).polygon(poly_pts, fill=255)
-                layer = Image.new("RGB", (cw, ch), gutter_rgb)
-                layer.paste(cropped, (rx, ry))
-                page_img = Image.composite(layer, page_img, mask)
-                draw = ImageDraw.Draw(page_img)
+                page_img.paste(cropped, (rx, ry))
         else:
             if is_diag:
                 ss = 2
@@ -1679,14 +1666,14 @@ def render_scene_page_image(
                 page_img.paste(Image.composite(fill_patch, base_crop, local_mask), (rx, ry))
                 draw = ImageDraw.Draw(page_img)
             else:
-                draw.polygon(poly_pts, fill=(244, 246, 250))
+                draw.rectangle((rx, ry, rx + rw - 1, ry + rh - 1), fill=(244, 246, 250))
 
         if not pnl.get("bleed") and border_w > 0:
             if is_diag:
                 _draw_aa_polygon_border_rgba(page_img, poly_pts, border_rgb, border_w, supersample=2)
                 draw = ImageDraw.Draw(page_img)
             else:
-                draw.polygon(poly_pts, outline=border_rgb, width=border_w)
+                draw.rectangle((rx, ry, rx + rw - 1, ry + rh - 1), outline=border_rgb, width=border_w)
 
     # Render comic emotion stickers cleanly above panel art/FX/borders and BELOW speech bubbles
     for st in scene.get("stickers") or []:
@@ -1753,7 +1740,10 @@ def render_scene_bubbles_overlay_rgba(
                 _draw_aa_polygon_border_rgba(ov, poly_pts, border_rgba, border_w, supersample=2)
                 draw = ImageDraw.Draw(ov)
             else:
-                draw.polygon(poly_pts, outline=border_rgba, width=border_w)
+                xs, ys = zip(*poly_pts)
+                draw.rectangle((math.floor(min(xs)), math.floor(min(ys)),
+                                math.ceil(max(xs)) - 1, math.ceil(max(ys)) - 1),
+                               outline=border_rgba, width=border_w)
 
     for st in scene.get("stickers") or []:
         if isinstance(st, dict):
