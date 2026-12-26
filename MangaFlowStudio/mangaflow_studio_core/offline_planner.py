@@ -110,6 +110,9 @@ def _split_into_sentences(text: str) -> list[str]:
     raw = str(text or "").strip()
     if not raw:
         return []
+    # Consecutive speakers often share one paragraph. A terminal mark inside
+    # the closing quote ends this beat without splitting the dialogue itself.
+    raw = re.sub(r'([。！？!?…][”」』"])(?=[^，。；！？!?,\n”」』])', r'\1\n', raw)
     # Match complete sentences including trailing punctuation & optional closing quotes (zero variable-width lookbehind!)
     parts = re.findall(r'(?:“[^”\n]*”|「[^」\n]*」|『[^』\n]*』|"[^"\n]*"|[^。！？!?\n“「『"])+(?:[。！？!?]+[”」』"\']*)?', raw)
     out: list[str] = []
@@ -839,7 +842,7 @@ def _build_costume_anchors_clause(char_objs: list[Any], role: str) -> str:
 
 _BATTLE = re.compile(r"开战|激战|战斗|冲锋|挥剑|拔剑|斩杀|劈|出拳|反击|厮杀|爆炸|巨龙|魔王|怪物|boss|battle|attack", re.I)
 _WORLDS = {
-    "wuxia": (r"武侠|古风|仙侠|修仙|修真|仙剑|古装|轻功|内力|江湖|门派|帮派|剑客|御剑|武林|侠女|侠客|长安|红衣女侠|飞剑|剑气|剑仙|灵力|客栈|武功|师门|道袍|长袍|武当|少林|wuxia|xianxia",
+    "wuxia": (r"武侠|古风|仙侠|修仙|修真|仙剑|古装|轻功|内力|江湖|门派|帮派|剑客|御剑|武林|侠女|侠客|长安|女侠|飞剑|剑气|剑仙|灵力|客栈|武功|师门|道袍|长袍|武当|少林|wuxia|xianxia",
               "ancient Chinese wuxia, misty mountains, timber pavilions and curved tiled eaves",
               "layered hanfu robes, silk sash and tied hair, a sheathed sword"),
     "fantasy": (r"西幻|魔幻|魔法|魔杖|法师|骑士|精灵|兽人|恶魔|地牢|地下城|巨龙|魔王|魔兽|城堡|圣骑|骷髅|巫师|魔族|魔神|魔龙|dragon|dungeon|fantasy",
@@ -853,13 +856,13 @@ _WORLDS = {
                 "plain investigative clothing and examination gloves"),
     "office": (r"办公室|上班|公司|职场|写字楼|加班|会议室|经理|同事|工位|office",
                "modern city office, shared workstations and glass meeting room", "business shirt and tailored trousers"),
-    "campus": (r"校园|学校|大学|教室|同学|学生|学院|上课|课堂|教授|校门|图书馆|食堂|campus|university",
+    "campus": (r"校园|学校|大学|教室|同学|学生|学院|上课|课堂|教授|校门|图书馆|食堂|教学楼|classroom|library|campus|university",
                "university campus, classroom windows and tree lined paths", "casual student hoodie and backpack"),
-    "dorm": (r"宿舍|寝室|室友|舍友|床铺|上下铺|dorm",
+    "dorm": (r"宿舍|寝室|室友|舍友|床铺|上下铺|双层床|dorm",
              "university campus dormitory, bunk beds, shared study desks and laptops", "casual cotton student clothes"),
     "court": (r"篮球场|球场|操场|篮球|足球|球赛|体育馆|球馆|basketball",
               "campus sports court, painted boundary lines and spectator benches", "sports jersey and sneakers"),
-    "home": (r"家里|客厅|卧室|厨房|沙发|公寓", "lived-in home interior with domestic furniture", "relaxed everyday clothes"),
+    "home": (r"家里|客厅|卧室|厨房|沙发|公寓|home|bedroom|living room", "lived-in home interior with domestic furniture", "relaxed everyday clothes"),
     "game": (r"网游|副本|玩家|服务器|打怪|新手村|游戏中|游戏里|boss|online game|mmorpg",
              "fantasy MMORPG adventure, fortified town and wilderness", "adventurer armor and travel boots"),
     "neutral": (r"(?!)", "layered surroundings with natural spatial depth", "simple everyday clothing"),
@@ -895,6 +898,7 @@ class _VisualWorld:
         if self.current == "game":
             self.current = self.game
         self.memory: str | None = None
+        self.outfits: dict[str, str] = {}
 
     def advance(self, beat: str) -> tuple[str, bool]:
         if self.memory is not None and _PRESENT.search(beat):
@@ -917,28 +921,85 @@ class _VisualWorld:
                 self.current = key
                 if self.memory is None:
                     self.reality = key
+        if self.current in _AVATAR_WORLDS:
+            costume = _avatar_costume(beat, self.current)
+            if costume:
+                self.outfits[self.current] = costume
         return self.current, self.memory is not None
 
 
-def _gesture(beat: str, role: str) -> str:
-    for pat, action in (
-        (r"boss|巨龙|魔王|怪物", "party facing a towering boss in battle, tense defensive stances"),
-        (r"剑|刀|斩|劈", "sword sweeping in a decisive arc, narrowed eyes"),
-        (r"魔法|施法|法术", "casting a spell with outstretched hands, focused gaze"),
-        (_BATTLE.pattern, "lunging into combat, clenched fists, flying debris and speed lines"),
-        (r"投篮|运球|篮球", "driving the ball forward, athletic footwork"),
-        (r"键盘|鼠标|电脑|登录", "leaning toward the computer, fingers poised on the keyboard, screen turned away"),
-        (r"奔|跑|追赶", "running forward, hair trailing behind"),
-        (r"回头|回眸|转身", "turning with a startled backward glance"),
-        (r"哭|泪|悲|难过", "trembling lips and tearful downcast eyes"),
-        (r"笑|喜|乐", "relaxed shoulders and a small genuine smile"),
-        (r"怒|气愤", "furrowed brow and clenched jaw"),
-        (r"问|说|答|道[：:]|“|「", "speaking with a subtle hand gesture, attentive gaze toward a companion"),
+_AVATAR_WORLDS = {"wuxia", "fantasy", "game"}
+_INTERIOR_PROPS = {
+    "dorm": "bunk beds and desks", "office": "desks and glass partitions",
+    "home": "domestic furniture and a doorway", "campus": "classroom desks and windows",
+}
+_DIALOGUE_POSES = (
+    "leaning forward slightly, eyebrows lifted in curiosity",
+    "tilting the head to listen, arms relaxed at the sides",
+    "shifting weight to one hip, arms loosely folded",
+    "drawing a breath, one hand resting at the collar",
+    "glancing aside with a faint skeptical smile",
+    "nodding thoughtfully, hands clasped in the lap",
+    "straightening the shoulders, lips parting in surprise",
+    "looking back over one shoulder, pausing mid-step",
+)
+
+
+def _is_interior(world: str, beat: str) -> bool:
+    return world in _INTERIOR_PROPS and not re.search(r"操场|校门|操坪|校园小路|室外|露天|屋顶|天台|走出|outdoors", beat, re.I)
+
+
+def _scene_camera(world: str, beat: str, angle: str) -> str:
+    if _is_interior(world, beat) and (not angle or re.search(r"horizon|outdoor|panorama|skyline|open.air|rooftop", angle, re.I)):
+        return f"wide interior corner view showing ceiling, walls, {_INTERIOR_PROPS[world]}"
+    return angle
+
+
+def _avatar_costume(beat: str, world: str) -> str:
+    match = re.search(r"([红白黑])(?:色的?|身)?(?:长袍|衣|袍|斗篷|铠甲|战甲|甲|裙|劲装)", beat)
+    color = {"红": "red", "白": "white", "黑": "black"}[match[1]] if match else ""
+    if re.search(r"铠甲|战甲|盔甲|[黑白红]甲", beat):
+        return f"{color} battle armor and fitted gauntlets".strip()
+    if color:
+        return f"{color} hanfu robes and silk sash" if world == "wuxia" else f"{color} adventurer cloak and leather boots"
+    return ""
+
+
+def _gesture(beat: str, role: str, index: int = 0, previous: str = "") -> str:
+    """Alternate the staging of repeated explicit actions, then rotate conversation poses."""
+    for pattern, primary, alternate in (
+        (r"骑.{0,5}马|策马|上马|马背|奔马|纵马|驾马", "riding a horse, gripping the reins", "leaning low in the saddle of a galloping horse"),
+        (r"(?:扔|抛|掷|丢|砸).{0,8}(?:枕头|抱枕)|(?:枕头|抱枕).{0,8}(?:扔|抛|掷|丢|砸)", "throwing a pillow across the room", "a pillow flying from outstretched fingers"),
+        (r"枕头|抱枕", "hugging a pillow to the chest", "resting the cheek against a pillow"),
+        (r"敲.{0,4}键盘|打字|键入", "typing on a keyboard with both hands", "fingers tapping the keyboard rapidly"),
+        (r"盯.{0,5}屏|看.{0,5}屏幕|显示器", "eyes fixed on the computer screen", "leaning closer to study the screen"),
+        (r"托腮|托.{0,3}下巴", "resting chin on one palm", "cheek propped on knuckles"),
+        (r"倚.{0,3}栏|靠.{0,3}栏", "leaning against the railing", "forearms resting on the railing"),
+        (r"回头|回眸|转身", "turning with a startled backward glance", "pivoting on one foot to look back"),
+        (r"低头|垂首|垂眸", "bowing the head with downcast eyes", "lowering the gaze, chin tucked in"),
+        (r"挥剑|拔剑|舞剑|出剑|挥.{0,2}刀|劈|斩", "sword sweeping in a decisive arc", "twisting into a slashing sword stroke"),
+        (r"持刀|握刀|提刀|拔刀|持剑|握剑|提剑", "holding a drawn blade in a guarded stance", "raising a blade in a two-handed grip"),
+        (r"boss|巨龙|魔王|怪物", "party facing a towering boss in battle, tense defensive stances", "dodging a towering boss attack"),
+        (r"魔法|施法|法术", "casting a spell with outstretched hands", "gathering magic between cupped palms"),
+        (_BATTLE.pattern, "lunging into combat, clenched fists", "bracing for impact, knees bent"),
+        (r"投篮|运球|篮球", "driving the ball forward, athletic footwork", "springing toward the basket"),
+        (r"键盘|鼠标|电脑", "leaning toward the computer, hand on mouse", "sitting upright at the keyboard"),
+        (r"奔|跑|追赶", "running forward, hair trailing behind", "striding at full speed"),
+        (r"哭|泪|悲|难过", "trembling lips and tearful eyes", "wiping away a tear"),
+        (r"怒|气愤", "furrowed brow and clenched jaw", "shoulders tense, fists clenched"),
+        (r"笑|喜悦", "relaxed shoulders and a small genuine smile", "smiling with eyes half closed"),
     ):
-        if re.search(pat, beat, re.I):
-            return action
-    return {"insert": "a telling detail in sharp focus", "closeup": "searching eyes and a quiet reaction",
-            "scenery": "wind stirring small background details"}.get(role, "natural weight shift and alert posture")
+        if re.search(pattern, beat, re.I):
+            return alternate if previous == primary else primary
+    if role == "insert" and not previous.startswith("a telling detail"):
+        return "a telling detail in sharp focus"
+    pose = _DIALOGUE_POSES[index % len(_DIALOGUE_POSES)]
+    return _DIALOGUE_POSES[(index + 1) % len(_DIALOGUE_POSES)] if pose == previous else pose
+
+
+def _is_shout(dialogue: str) -> bool:
+    # Decide from the actual excerpt, excluding punctuation in omitted sentences.
+    return bool(re.search(r"[!！][!！?？]*[」』”]*$", dialogue.strip()))
 
 
 def _translate_scene_to_visual_prompt(
@@ -953,13 +1014,26 @@ def _translate_scene_to_visual_prompt(
     world: str = "",
     flashback: bool = False,
     camera: str = "",
+    pose: str = "",
+    outfit: str = "",
 ) -> tuple[str, str]:
-    from mangaflow.director.prompt_compiler import lock_visual_prompt, visual_english
+    from mangaflow.director.prompt_compiler import lock_visual_prompt, visual_english, _strip_weapons_and_clothing_from_anchor
 
     snippet_clean = re.sub(r"\s+", " ", snippet).strip()
     if not world:
         world, flashback = _VisualWorld(snippet).advance(snippet)
     _, environment, wardrobe = _WORLDS[world]
+    indoor = _is_interior(world, snippet_clean)
+    camera = _scene_camera(world, snippet_clean, camera)
+    if indoor:
+        if world == "campus":
+            environment = "university campus classroom or library, desks and tall windows"
+        environment = f"enclosed interior with ceiling and walls, {environment}"
+    if world in _AVATAR_WORLDS:
+        wardrobe = _avatar_costume(snippet_clean, world) or outfit or wardrobe
+        if "刀" in snippet_clean or "剑" in snippet_clean or "魔杖" in snippet_clean:
+            weapon = "curved saber" if "刀" in snippet_clean else "magic staff" if "魔杖" in snippet_clean else "sword"
+            wardrobe = wardrobe.removesuffix(", a sheathed sword") + ", " + weapon
     if any(w in snippet_clean for w in ("夜", "暗", "月", "黑", "灯", "night", "dark", "moon")):
         nat_mood, dan_mood = ("nighttime dramatic rim lighting, atmospheric shadows", "night, moonlight, dramatic_lighting")
     elif any(w in snippet_clean for w in ("雨", "泪", "哭", "湿", "rain", "tears")):
@@ -993,9 +1067,9 @@ def _translate_scene_to_visual_prompt(
         "scenery": "no_humans, scenery, wide_shot",
     }.get(role, "upper_body")
 
-    gesture = _gesture(snippet_clean, role)
+    gesture = pose or _gesture(snippet_clean, role)
     if role == "scenery":
-        gesture, wardrobe = "unoccupied landscape and atmospheric depth", ""
+        gesture, wardrobe = ("quiet empty room and architectural detail" if indoor else "unoccupied landscape and atmospheric depth"), ""
     if flashback:
         environment = f"flashback, diffused memory light, soft edges, {environment}"
     if world in ("wuxia", "fantasy", "game") and _ENTER.search(snippet_clean):
@@ -1014,6 +1088,8 @@ def _translate_scene_to_visual_prompt(
         gender = data.get("gender_tag", "1other")
         genders.append(gender)
         head = visual_english(slots.get("head") or "")
+        if world in _AVATAR_WORLDS:
+            head = _strip_weapons_and_clothing_from_anchor(head)
         gender_label = {"1girl": "female", "1boy": "male"}.get(gender, "person")
         traits.append(f"Subject {idx}, {gender_label}, {head}")
     if role in ("scenery", "insert"):
@@ -1023,7 +1099,7 @@ def _translate_scene_to_visual_prompt(
     anchors = ""
     if world in ("neutral", "cyber", "home", "office"):
         anchors = visual_english(_build_costume_anchors_clause(list(char_objs or []), role))
-    hints = visual_english(continuity_hint)
+    hints = "" if world in _AVATAR_WORLDS else visual_english(continuity_hint)
     for name in char_names:
         if name and name.isascii():
             anchors = anchors.replace(name, "subject")
@@ -1135,6 +1211,8 @@ def build_offline_novel_manifest(
     context = (existing.source_story + "\n" if existing else "") + visual_story
     world_state = _VisualWorld(context)
     prev_world = ""
+    prev_pose = ""
+    pose_index = 0
     for old_page in prior:
         for old in old_page.panels:
             tracker.active_location_id = old.location_id
@@ -1143,6 +1221,8 @@ def build_offline_novel_manifest(
                 is_scenery=old.role == PanelRole.SCENERY,
             )
             prev_world, _ = world_state.advance(old.beat_summary)
+            prev_pose = _gesture(old.beat_summary, old.role.value, pose_index, prev_pose)
+            pose_index += 1
 
     eff_pacing = str(pacing_mode or "balanced").strip().lower()
     if eff_pacing not in ("balanced", "lyrical", "action"):
@@ -1242,7 +1322,9 @@ def build_offline_novel_manifest(
                 else ""
             )
             world, flashback = world_state.advance(seg)
-            angle = _ANGLES[5 if role == PanelRole.IMPACT else min(p_idx, 4)]
+            angle = _scene_camera(world, seg, _ANGLES[5 if role == PanelRole.IMPACT else min(p_idx, 4)])
+            prev_pose = _gesture(seg, role.value, pose_index, prev_pose)
+            pose_index += 1
             if is_cover:
                 angle = "centered three-quarter view with clear open headroom"
             nat, dan = _translate_scene_to_visual_prompt(
@@ -1255,9 +1337,12 @@ def build_offline_novel_manifest(
                 scene_env_lock=env_lock_str,
                 world=world,
                 flashback=flashback,
-                camera=angle,
+                camera=angle, pose=prev_pose, outfit=world_state.outfits.get(world, ""),
             )
-            if is_lyrical_opener:
+            if (is_lyrical_opener or is_lyrical_finale) and _is_interior(world, seg):
+                label = "WORDLESS DISTANT ESTABLISHING OPENER" if is_lyrical_opener else "FULL-PAGE EMOTIONAL FINALE SPLASH"
+                nat = f"{label}: quiet interior with visible enclosing walls and soft window light. {nat}"
+            elif is_lyrical_opener:
                 nat = (
                     "WORDLESS DISTANT ESTABLISHING OPENER (Lyrical Ma): ultra-wide pulled-back atmospheric panorama "
                     "showing the vast setting and sky with characters as small peaceful silhouettes in the landscape; "
@@ -1305,7 +1390,8 @@ def build_offline_novel_manifest(
                 dialogs = _extract_dialogues(seg)
                 if dialogs:
                     for d_i, dlg in enumerate(dialogs[:2], start=1):
-                        is_shout = "！" in dlg or "!" in dlg
+                        excerpt = _lettering_excerpt(dlg, 36)
+                        is_shout = _is_shout(excerpt)
                         b_kind = BubbleKind.SHOUT if is_shout else BubbleKind.SPEECH
                         pos_xy = smart_face_avoiding_pos(d_i - 1, len(dialogs[:2]), style.reading_direction.value)
                         speaker_name = present_names[(d_i - 1) % len(present_names)] if present_names else ""
@@ -1313,7 +1399,7 @@ def build_offline_novel_manifest(
                             TextOverlay(
                                 kind=b_kind,
                                 speaker=speaker_name,
-                                text=sanitize_bubble_text(_lettering_excerpt(dlg, 36), kind=b_kind.value),
+                                text=sanitize_bubble_text(excerpt, kind=b_kind.value),
                                 pos=pos_xy,
                                 tail_target=(0.50, 0.56),
                                 reading_order=d_i,
@@ -1398,6 +1484,7 @@ def build_offline_comic_manifest(
     project_id: str,
     title: str,
     source_inputs: list[Path],
+    input_page_numbers: list[int] | None = None,
     style_preset: str,
     style_overrides: dict[str, Any] | None = None,
     redraw_mode: str = "auto",
@@ -1480,13 +1567,18 @@ def build_offline_comic_manifest(
         if page_start and not page_range:
             eff_range = f"{p_lo}-{p_lo + eff_max_pages - 1}"
     normalized_source_pages: list[Path] = []
+    source_numbers: list[int] = []
     with TemporaryDirectory(dir=work_dir) as staging:
         extracted = extract_comic_pages(
             source_inputs, Path(staging), page_range=eff_range, max_pages=eff_max_pages,
+            source_page_numbers=source_numbers,
             reading_direction=style.reading_direction,
         )
         if not extracted:
             raise ValueError("Unable to extract any pages from uploaded comic source.")
+        if input_page_numbers and len(input_page_numbers) == len(source_inputs) and not is_comic_archive:
+            # Replanning the project's own normalized archive retains original book numbering.
+            source_numbers = [input_page_numbers[index - 1] for index in source_numbers]
         for pg_i, raw_sp in enumerate(extracted, start=1):
             canon_sp = src_pages_dir / f"source_page_{pg_i:02d}.png"
             with Image.open(raw_sp) as src_im:
@@ -1543,6 +1635,7 @@ def build_offline_comic_manifest(
                            "vertical silhouette composition" if h > 1.2 * w else "compact central framing")
                 units.append({
                     "source_page": src_no, "source_page_path": str(spath),
+                    "source_page_number": source_numbers[src_no - 1],
                     "source_panel_path": str(clean), "raw_panel_path": str(raw),
                     "source_rect": [x, y, w, h], "source_size": [iw, ih],
                     "src_w": w, "src_h": h, "framing": f"{framing}, {tone}",
@@ -1662,6 +1755,8 @@ def build_offline_comic_manifest(
         pages.append(PageSpec(
             page=pg_idx, template_id=template_id, panels=panels,
             summary=f"{layout_mode} · {len(group)} source frames", source_manga_page_path=compare_path,
+            source_page_number=group[0]["source_page_number"],
+            source_page_numbers=list(dict.fromkeys(unit["source_page_number"] for unit in group)),
         ))
 
     manifest = ProjectManifest(
@@ -1680,6 +1775,7 @@ def build_offline_comic_manifest(
             "page_range": eff_range or "",
             "fidelity": eff_fidelity,
             "source_panels": bindings,
+            "source_page_numbers": source_numbers,
             "panels_per_page": group_size,
         },
     )

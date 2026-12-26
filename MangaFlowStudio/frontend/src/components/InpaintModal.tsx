@@ -156,6 +156,8 @@ export const InpaintModal: React.FC<InpaintModalProps> = ({
 
   // Before / After Comparison state
   const [compareResult, setCompareResult] = useState<InpaintRunResult | null>(null);
+  const [rollbackVersion, setRollbackVersion] = useState<number | null>(null);
+  const panelVersions = useRef(new Map<string, number>());
   const [splitPct, setSplitPct] = useState<number>(50);
   const draggingSplitRef = useRef(false);
   const compareStageRef = useRef<HTMLDivElement>(null);
@@ -768,7 +770,7 @@ export const InpaintModal: React.FC<InpaintModalProps> = ({
       if (e.key === 'Escape') {
         e.preventDefault();
         e.stopPropagation();
-        if (!submitting) onClose();
+        if (!submitting && !rollingBack) onClose();
         return;
       }
       if (inField) return;
@@ -834,7 +836,7 @@ export const InpaintModal: React.FC<InpaintModalProps> = ({
       window.removeEventListener('keydown', onKeyDown, true);
       window.removeEventListener('keyup', onKeyUp, true);
     };
-  }, [open, submitting, onClose, handleUndoStroke, handleRedoStroke]);
+  }, [open, submitting, rollingBack, onClose, handleUndoStroke, handleRedoStroke]);
 
   const handleChangeMaskColor = (nextId: string) => {
     setMaskColorId(nextId);
@@ -989,6 +991,19 @@ export const InpaintModal: React.FC<InpaintModalProps> = ({
     setSubmitting(true);
     try {
       const res = await studioApi.runInpaint(payload);
+      if (activeKind === 'panel') {
+        const versions = res.generation_params?.versions ?? [];
+        // An earlier version can be active after a rollback, even if newer renders exist.
+        const initialVersion = target?.kind === 'panel' && target.targetId === activeTargetId
+          ? target.initialParams?.active_version : null;
+        const previous = panelVersions.current.get(activeTargetId) ?? initialVersion ??
+          assetOptions.find((asset) => asset.kind === 'panel' && asset.targetId === activeTargetId)?.params?.active_version ??
+          versions.at(-2)?.version;
+        const current = res.generation_params?.active_version ?? versions.at(-1)?.version;
+        setRollbackVersion(previous != null && previous !== current && versions.some((v) => v.version === previous)
+          ? previous : null);
+        if (current != null) panelVersions.current.set(activeTargetId, current);
+      }
       onInpaintComplete(res);
       if (activeKind === 'standalone' && activeImageSrc) {
         setStandaloneHistory((prev) => [...prev.slice(-9), activeImageSrc]);
@@ -1023,15 +1038,18 @@ export const InpaintModal: React.FC<InpaintModalProps> = ({
       return;
     }
     if (!onRollbackPanel || activeKind !== 'panel' || !projectDetail?.id) return;
-    const versions = compareResult?.generation_params?.versions || [];
-    if (versions.length < 2) return;
-    const prevVer = versions[versions.length - 2].version;
+    if (rollbackVersion === null) return;
     setRollingBack(true);
     try {
-      await onRollbackPanel(projectDetail.id, activeTargetId, prevVer);
+      await onRollbackPanel(projectDetail.id, activeTargetId, rollbackVersion);
+      panelVersions.current.set(activeTargetId, rollbackVersion);
+      if (compareResult?.before_data_url) setActiveImageSrc(compareResult.before_data_url);
+      setErrorMsg('');
       setCompareResult(null);
       setTool('brush');
       setStageZoom(1.0);
+    } catch (error) {
+      setErrorMsg(error instanceof Error ? error.message : String(error));
     } finally {
       setRollingBack(false);
     }
@@ -1084,6 +1102,7 @@ export const InpaintModal: React.FC<InpaintModalProps> = ({
             <select
               data-testid="inpaint-target-select"
               value={selectKey}
+              disabled={submitting || rollingBack}
               onChange={(e) => handleSelectAssetOption(e.target.value)}
               className="studio-select h-7 px-2 text-xs max-w-[260px]"
             >
@@ -1108,6 +1127,7 @@ export const InpaintModal: React.FC<InpaintModalProps> = ({
             <button
               type="button"
               data-testid="inpaint-upload-btn"
+              disabled={submitting || rollingBack}
               onClick={() => uploadInputRef.current?.click()}
               className="h-7 px-2.5 rounded-md studio-soft-indigo-btn text-xs font-medium flex items-center gap-1 whitespace-nowrap shrink-0"
             >
@@ -1118,6 +1138,8 @@ export const InpaintModal: React.FC<InpaintModalProps> = ({
 
           <button
             type="button"
+            disabled={submitting || rollingBack}
+            title={compareResult ? '关闭并保留当前结果' : '关闭'}
             onClick={onClose}
             className="w-8 h-8 rounded-lg hover:bg-studio-surface flex items-center justify-center text-studio-muted hover:text-studio-text shrink-0"
           >
@@ -1151,12 +1173,17 @@ export const InpaintModal: React.FC<InpaintModalProps> = ({
                 className="px-3.5 py-2 border-b border-studio-border bg-studio-panel/90 flex items-center justify-between gap-2 shrink-0 text-xs"
               >
                 <div className="flex items-center gap-2 min-w-0">
-                  <span className="studio-badge-indigo px-2 py-0.5 rounded text-[11px] font-semibold shrink-0">
-                    前后对比模式
-                  </span>
-                  <span className="text-studio-secondary truncate">
-                    拖动中线滑块查看原图与无痕融合效果 · 遮罩外像素 100% 保持原样
-                  </span>
+                  <div role="group" aria-label="A/B 对比" className="flex items-center gap-1 shrink-0">
+                    {([['A 原图', 100], ['A/B 对比', 50], ['B 重绘', 0]] as const).map(([label, value]) => {
+                      const selected = value === 50 ? splitPct > 0 && splitPct < 100 : splitPct === value;
+                      return (
+                        <button type="button" key={label} aria-pressed={selected} onClick={() => setSplitPct(value)}
+                          className={`h-8 px-2 rounded-lg text-[12px] font-semibold ${selected
+                            ? 'studio-badge-indigo' : 'text-studio-secondary hover:bg-studio-hover'}`}>{label}</button>
+                      );
+                    })}
+                  </div>
+                  <span className="text-studio-secondary truncate">拖动中线检查边界与融合效果</span>
                 </div>
                 <span className="font-mono text-[11px] text-studio-muted shrink-0">
                   分割线 {Math.round(splitPct)}%
@@ -1393,35 +1420,41 @@ export const InpaintModal: React.FC<InpaintModalProps> = ({
                       />
                     )}
                     {/* High-Contrast Split Divider (razor-sharp even over pure white manga paper! BB-UX-R1-04) */}
-                    <div
+                    {splitPct > 0 && splitPct < 100 && <div
                       style={{ left: `${splitPct}%` }}
                       className="absolute inset-y-0 w-[2px] bg-white shadow-[0_0_0_1px_rgba(0,0,0,0.72),0_2px_10px_rgba(0,0,0,0.45)] pointer-events-none"
                     >
                       <div className="absolute top-1/2 -translate-x-1/2 -translate-y-1/2 w-7 h-7 rounded-full bg-indigo-600 border-2 border-white text-white text-[10px] font-bold flex items-center justify-center shadow-[0_0_0_1px_rgba(0,0,0,0.45),0_4px_12px_rgba(0,0,0,0.4)]">
                         ↔
                       </div>
-                    </div>
-                    <span className="absolute top-2.5 left-2.5 px-2 py-0.5 rounded bg-black/70 text-white text-[10.5px] font-medium pointer-events-none">
+                    </div>}
+                    {splitPct > 0 && <span className="absolute top-2.5 left-2.5 px-2 py-0.5 rounded bg-black/70 text-white text-[10.5px] font-medium pointer-events-none">
                       原图 Before
-                    </span>
-                    <span className="absolute top-2.5 right-2.5 px-2 py-0.5 rounded bg-indigo-600/90 text-white text-[10.5px] font-medium pointer-events-none">
+                    </span>}
+                    {splitPct < 100 && <span className="absolute top-2.5 right-2.5 px-2 py-0.5 rounded bg-indigo-600/90 text-white text-[10.5px] font-medium pointer-events-none">
                       重绘结果 After · seed={compareResult.seed}
-                    </span>
+                    </span>}
                   </div>
                 </div>
 
                 {/* Comparison Action Bar */}
                 <div className="px-4 py-2.5 border-t border-studio-border bg-studio-panel flex items-center justify-between gap-2 flex-wrap shrink-0">
-                  <div className="flex items-center gap-2 text-xs text-studio-secondary">
-                    <span className="studio-badge-emerald px-2 py-0.5 rounded font-medium">局部重绘已完成</span>
-                    <span className="font-mono text-[11px] text-studio-muted">
-                      {compareResult.width}×{compareResult.height}
-                      {compareResult.crop_box ? ' · Crop-Only 高清融合' : ''}
+                  <div data-testid="inpaint-protection-result" role="status" className="flex flex-wrap items-center gap-2 text-[13px] text-studio-text">
+                    <span className={`px-2 py-1 rounded font-semibold ${compareResult.outside_mask_max_diff === 0
+                      ? 'studio-badge-emerald' : 'studio-badge-amber'}`}>
+                      保护区像素偏差: {compareResult.outside_mask_max_diff ?? '未测'}
+                    </span>
+                    <span>· 重绘选区占比 {compareResult.masked_area_ratio == null ? '未测'
+                      : (compareResult.masked_area_ratio * 100).toLocaleString('zh-CN', { maximumFractionDigits: 2 }) + '%'}</span>
+                    <span className="text-[12px] text-studio-secondary">
+                      {compareResult.width}×{compareResult.height}{compareResult.crop_box ? ' · 局部融合' : ''}
+                      {activeKind === 'panel' && ' · 已保存为新版本，关闭将保留'}
                     </span>
                   </div>
-                  <div className="flex items-center gap-1.5">
+                  <div className="flex items-center gap-1.5 flex-wrap">
                     <button
                       type="button"
+                      disabled={rollingBack}
                       onClick={() => {
                         if (compareResult.image_data_url) {
                           setActiveImageSrc(compareResult.image_data_url);
@@ -1437,7 +1470,7 @@ export const InpaintModal: React.FC<InpaintModalProps> = ({
                       <Paintbrush className="w-3.5 h-3.5" />
                       <span>基于结果继续涂抹</span>
                     </button>
-                    {((activeKind === 'panel' && onRollbackPanel && (compareResult.generation_params?.versions?.length ?? 0) >= 2) ||
+                    {((activeKind === 'panel' && onRollbackPanel && rollbackVersion !== null) ||
                       (activeKind === 'standalone' && standaloneHistory.length > 0)) && (
                       <button
                         type="button"
@@ -1447,7 +1480,7 @@ export const InpaintModal: React.FC<InpaintModalProps> = ({
                         className="h-8 px-2.5 rounded-lg studio-danger-btn text-xs font-medium flex items-center gap-1"
                       >
                         <RotateCcw className="w-3.5 h-3.5" />
-                        <span>撤回此版</span>
+                        <span>{rollingBack ? '正在还原…' : '放弃并保留原图'}</span>
                       </button>
                     )}
                     <button
@@ -1461,10 +1494,11 @@ export const InpaintModal: React.FC<InpaintModalProps> = ({
                     <button
                       type="button"
                       data-testid="inpaint-done-btn"
+                      disabled={rollingBack}
                       onClick={onClose}
                       className="h-8 px-3.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-medium shadow-sm"
                     >
-                      完成并关闭
+                      应用此次重绘
                     </button>
                   </div>
                 </div>
@@ -2322,10 +2356,11 @@ export const InpaintModal: React.FC<InpaintModalProps> = ({
               {compareResult && compareResult.image_data_url ? (
                 <button
                   type="button"
+                  disabled={rollingBack}
                   onClick={onClose}
                   className="w-full h-9 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold flex items-center justify-center gap-1.5 shadow-sm transition"
                 >
-                  <span>确认融合结果并关闭</span>
+                  <span>应用此次重绘并关闭</span>
                 </button>
               ) : (
                 <button

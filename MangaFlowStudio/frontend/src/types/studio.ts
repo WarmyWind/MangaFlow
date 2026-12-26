@@ -158,8 +158,29 @@ export interface VramInfo {
   free_gb: number;
 }
 
+export type RedrawLayoutMode = 'preserve' | 'repanel' | 'recompose';
+
+export interface RedrawOptions {
+  redraw_layout_mode?: RedrawLayoutMode;
+  panels_per_page?: number;
+}
+
+export interface NovelSelection {
+  chapter?: number;
+  chapter_range?: string;
+}
+
+export interface RecommendedEngine {
+  architecture: 'moss_image' | 'anima';
+  model?: string;
+  clip_name?: string;
+  vae_name?: string;
+  reason: string;
+}
+
 export interface BackendCapabilities {
   comfyui: {
+    recommended_default?: RecommendedEngine;
     id: 'comfyui';
     name: string;
     online: boolean;
@@ -271,6 +292,8 @@ export interface PanelGenerationParams {
   qa_feedback: string;
   qa_domain_scores?: VisualQaDomainScores | null;
   qa_defects?: VisualQaDefect[];
+  qa_unverified_dimensions?: string[];
+  qa_passed?: boolean | null;
   enable_pop_out?: boolean;
   bg_focus_strength?: number;
   style_overrides?: {
@@ -331,6 +354,8 @@ export interface ProjectPageInfo {
   composed_url: string;
   preview_url: string;
   has_source_page?: boolean;
+  source_page_number?: number | null;
+  source_page_numbers?: number[];
   source_page_url?: string | null;
   panels: (PanelGenerationParams & {
     rect: [number, number, number, number];
@@ -523,7 +548,26 @@ export interface ScenePanel {
 
 export type BubbleTailDir = '' | 'none' | 'tl' | 't' | 'tr' | 'l' | 'r' | 'bl' | 'b' | 'br';
 
-export interface SceneBubble {
+export interface TranslationReview {
+  translation_source?: string;
+  needs_review?: boolean;
+  warnings?: string[];
+}
+
+export interface BubbleTranslation extends TranslationReview {
+  translation_quality?: Record<string, TranslationReview>;
+}
+
+export interface LanguageQuality {
+  filled_count: number;
+  verified_count: number;
+  needs_review_count: number;
+  fallback_used: boolean;
+  publish_ready: boolean;
+  warnings: string[];
+}
+
+export interface SceneBubble extends BubbleTranslation {
   id: string;
   panel_id: string;
   kind: BubbleKind;
@@ -567,6 +611,8 @@ export interface PageScene {
   canvas_width: number;
   canvas_height: number;
   has_source_page?: boolean;
+  source_page_number?: number | null;
+  source_page_numbers?: number[];
   source_page_url?: string | null;
   border_width?: number;
   gutter_scale?: number;
@@ -627,6 +673,7 @@ export interface JobState {
   model: string;
   style: string;
   status: 'running' | 'done' | 'failed' | 'cancelled' | string;
+  cancel_requested?: boolean;
   stage: string;
   stage_label: string;
   overall_pct: number;
@@ -784,6 +831,8 @@ export interface InpaintRunResult {
   width?: number;
   height?: number;
   crop_box?: [number, number, number, number] | null;
+  outside_mask_max_diff?: number;
+  masked_area_ratio?: number;
   before_data_url?: string;
   image_data_url?: string;
   image_url?: string;
@@ -858,6 +907,8 @@ export interface PipelinePageSnapshot {
   completed_panels: number;
   progress_pct: number;
   composed_url: string;
+  source_page_number?: number | null;
+  source_page_numbers?: number[];
   source_page_url?: string;
   preview_url: string;
   panels: PipelinePanelSnapshot[];
@@ -1119,6 +1170,7 @@ export interface VisualQaDefect {
 }
 
 export interface PanelVisualQaReport {
+  unverified_dimensions?: string[];
   project_id: string;
   panel_id: string;
   page: number;
@@ -1134,6 +1186,7 @@ export interface PanelVisualQaReport {
 }
 
 export interface PageVisualQaReport {
+  unverified_dimensions?: string[];
   project_id: string;
   page: number;
   panels_audited: number;
@@ -1338,6 +1391,7 @@ export interface ProjectVisualQaPageEntry {
 }
 
 export interface ProjectVisualQaReport {
+  unverified_dimensions?: string[];
   project_id: string;
   audit_scope?: string;
   pages_audited: number;
@@ -1630,7 +1684,7 @@ export interface LocalizationLanguageMeta {
   reading_direction: 'rtl' | 'ltr' | string;
 }
 
-export interface LocalizationBubbleRow {
+export interface LocalizationBubbleRow extends BubbleTranslation {
   id: string;
   panel_id: string;
   kind: string;
@@ -1653,6 +1707,7 @@ export interface LocalizationStatusResponse {
   supported_languages: LocalizationLanguageMeta[];
   total_bubbles: number;
   language_coverage: Record<string, number>;
+  language_quality?: Record<string, LanguageQuality>;
   pages: LocalizationPageRow[];
 }
 
@@ -1661,6 +1716,7 @@ export interface LocalizePagesResponse {
   project_id: string;
   target_lang: string;
   active_language: string;
+  language_quality?: Record<string, LanguageQuality>;
   available_languages: string[];
   translated_count: number;
   translator_mode: 'llm' | 'offline_manga_dict' | string;
@@ -1674,6 +1730,7 @@ export interface SetProjectLanguageResponse {
   project_id: string;
   active_language: string;
   available_languages: string[];
+  language_quality?: Record<string, LanguageQuality>;
   affected_pages: number[];
   updated_bubbles: number;
 }
@@ -1685,6 +1742,7 @@ export interface UpdateTranslationResponse {
   bubble_id: string;
   language: string;
   text: string;
+  language_quality?: Record<string, LanguageQuality>;
   active_language: string;
   bubble: SceneBubble;
   scene: PageScene;

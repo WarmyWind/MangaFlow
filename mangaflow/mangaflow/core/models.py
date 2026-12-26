@@ -170,6 +170,12 @@ class TextOverlay(BaseModel):
     inverted: bool = False                        # Black fill with white text (dramatic narration / hook)
     tail_style: Literal["auto", "curved", "electric", "none"] = "auto"
     reading_order: int = 1
+    # Preserve Studio language tracks across pipeline model validation and relettering.
+    translations: dict[str, str] = Field(default_factory=dict)
+    translation_quality: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    translation_source: str | None = None
+    needs_review: bool | None = None
+    original_orientation: str | None = None
 
 
 class PanelSpec(BaseModel):
@@ -241,6 +247,10 @@ class PageSpec(BaseModel):
     panels: list[PanelSpec] = Field(default_factory=list)
     composed_image_path: str | None = None
     source_manga_page_path: str | None = None  # For manga2manga mode
+    active_language: str | None = None
+    available_languages: list[str] = Field(default_factory=list)
+    source_page_number: int | None = None  # Original book, independent of the project page index.
+    source_page_numbers: list[int] = Field(default_factory=list)  # All contributors to a repanelled page.
     color_mode_override: ColorMode | None = None  # e.g., FULL_COLOR magazine lead cover + MONOCHROME interior!
 
 

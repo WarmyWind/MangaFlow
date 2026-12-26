@@ -845,6 +845,7 @@ def extract_panel_generation_params(
             else None
         ),
         "qa_defects": list(saved["qa_defects"]) if isinstance(saved.get("qa_defects"), list) else [],
+        "qa_unverified_dimensions": list(saved.get("qa_unverified_dimensions") or []),
         "qa_passed": (
             bool(saved["qa_passed"])
             if saved.get("qa_passed") is not None
@@ -1504,6 +1505,8 @@ def get_project_source_pages_info(projects_dir: Path, project_id: str) -> dict[s
         pages_out.append(
             {
                 "page": pg_num,
+                "source_page_number": pg.get("source_page_number"),
+                "source_page_numbers": pg.get("source_page_numbers") or [],
                 "has_source_page": bool(sp is not None and sp.is_file()),
                 "source_page_url": f"/api/workbench/projects/{project_id}/source-page/{pg_num}?t={mtime}" if sp else "",
                 "source_page_path": str(sp) if sp else "",
@@ -1567,6 +1570,8 @@ def get_project_detail(projects_dir: Path, project_id: str) -> dict[str, Any]:
                 "progress_pct": int(round(100 * done / max(1, len(panels_out)))),
                 "composed_url": composed_url,
                 "preview_url": composed_url or live_preview_url,
+                "source_page_number": pg.get("source_page_number"),
+                "source_page_numbers": pg.get("source_page_numbers") or [],
                 "has_source_page": has_sp,
                 "source_page_url": source_page_url,
                 "panels": panels_out,

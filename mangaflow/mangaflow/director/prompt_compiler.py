@@ -703,6 +703,11 @@ def lock_visual_prompt(prompt: str, negative: str, monochrome: bool) -> tuple[st
     return positive, _dedupe_tags(", ".join((TEXT_NEGATIVE, ink_negative, negative)))
 
 
+def is_avatar_scene(prompt: str) -> bool:
+    """Match the visual settings shared by Studio's natural, tag and MOSS prompts."""
+    return bool(re.search(r"\b(?:ancient Chinese wuxia|western fantasy|fantasy MMORPG|immersive MMORPG)\b", prompt, re.I))
+
+
 def _studio_visual_prompts(
     panel: PanelSpec, manifest: ProjectManifest, color_mode: ColorMode, tags: str,
 ) -> tuple[str, str, str]:
@@ -718,6 +723,8 @@ def _studio_visual_prompts(
     negative = _dedupe_tags(", ".join((
         COLOR_MODE_DANBOORU_NEGATIVE[color_mode], COMMON_ARTIFACT_NEGATIVES, style.extra_negative or "",
         "scanlation watermark, translator credit box, garbled katakana" if panel.redraw_source_path else "",
+        "modern streetwear, business shirt, blouse, hoodie, jeans, school uniform" if is_avatar_scene(action) else "",
+        "outdoors, rooftop, open sky, horizon" if "enclosed interior" in action else "",
     )))
     natural, negative = lock_visual_prompt(f"{action} {medium}. {style.line_style}.", negative, mono)
     dan, _ = lock_visual_prompt(f"{tags}, {medium}, clean lineart", negative, mono)
@@ -2019,6 +2026,8 @@ def compile_moss_json_layout(
         for idx, item in enumerate(items):
             char = manifest.get_character(panel.character_ids[idx]) if idx < len(panel.character_ids) else None
             head = visual_english(char.slots.head) if char and char.slots else ""
+            if is_avatar_scene(panel.action_and_expression):
+                head = _strip_weapons_and_clothing_from_anchor(head)
             item["caption"] = f"Subject {idx + 1}, {head}".rstrip(", ")
     return {
         "summary": {"caption": sanitize_for_visual_safety(" ".join(summary_bits))},
@@ -2062,7 +2071,11 @@ def compile_moss_whole_page_json_layout(
             ch = manifest.get_character(cid)
             if ch is not None:
                 sv = (p.character_states or {}).get(cid, "")
-                char_bits.append(f"{ch.name} ({character_descriptor_for_role(ch, p.role, eff_style, state_variant=sv)})")
+                if is_avatar_scene(p.action_and_expression):
+                    identity = _strip_weapons_and_clothing_from_anchor(ch.slots.head) if ch.slots else ""
+                    char_bits.append(visual_english(identity))
+                else:
+                    char_bits.append(f"{ch.name} ({character_descriptor_for_role(ch, p.role, eff_style, state_variant=sv)})")
         act = clean_prompt_placeholders_and_ids(p.action_and_expression or p.beat_summary, id_to_name)
         if eff_cm == ColorMode.MONOCHROME:
             act = sanitize_for_monochrome(act)
@@ -2107,7 +2120,7 @@ def compile_moss_whole_page_json_layout(
     }
 
 
-def build_moss_reference_prefix(ref_roles: list[tuple[str, str]]) -> str:
+def build_moss_reference_prefix(ref_roles: list[tuple[str, str]], *, identity_only: bool = False) -> str:
     """Build MOSS-Image Edit / CharRef natural reference preamble (`Picture 1`, `Picture 2`, ...).
 
     `ref_roles` is a list of `(role, label)` tuples ordered identically to `image_0`, `image_1`, `image_2`.
@@ -2120,6 +2133,10 @@ def build_moss_reference_prefix(ref_roles: list[tuple[str, str]]) -> str:
         if role == "source":
             clauses.append(
                 f"Follow the core layout, camera framing, and subject silhouettes of Picture {idx} ({lbl}) while cleanly re-rendering in target style without legacy text or bubbles."
+            )
+        elif role == "character" and identity_only:
+            clauses.append(
+                f"Use Picture {idx} ({lbl}) for face and hairstyle only. Use the scene costume and weapons exclusively."
             )
         elif role == "character":
             clauses.append(
@@ -2143,7 +2160,8 @@ def bind_moss_json_picture_refs(
     """
     if not moss_refs:
         return base_prompt
-    ref_prefix = build_moss_reference_prefix([(role, lbl) for _, role, lbl in moss_refs])
+    identity_only = is_avatar_scene(base_prompt)
+    ref_prefix = build_moss_reference_prefix([(role, lbl) for _, role, lbl in moss_refs], identity_only=identity_only)
     if not ref_prefix:
         return base_prompt
 
@@ -2176,8 +2194,9 @@ def bind_moss_json_picture_refs(
                         for pic_idx, base_name, raw_lbl in char_pic_pairs:
                             bn_low = base_name.lower()
                             if cap_low.startswith(bn_low) or f"{bn_low}:" in cap_low or f"{bn_low}：" in cap_low:
+                                traits = "face and hairstyle only" if identity_only else "face, hairstyle, and outfit"
                                 item["caption"] = (
-                                    f"Exact character from Picture {pic_idx} ({raw_lbl}), strictly matching Picture {pic_idx}'s face, hairstyle, and outfit — {cap}"
+                                    f"Exact character from Picture {pic_idx} ({raw_lbl}), strictly matching Picture {pic_idx}'s {traits} — {cap}"
                                 )
                                 break
                 return json.dumps(parsed, ensure_ascii=False)
@@ -2204,7 +2223,7 @@ def compile_moss_panel_prompt(
     - Otherwise emits rich natural-language prompt (keeping full Qwen3.5-9B semantic expressiveness rather
       than compressing to Danbooru tags), prepended with `Picture 1..N` CharRef/Control anchors when present.
     """
-    ref_prefix = build_moss_reference_prefix(ref_roles or [])
+    ref_prefix = build_moss_reference_prefix(ref_roles or [], identity_only=is_avatar_scene(panel.action_and_expression))
     if use_json_layout:
         layout = compile_moss_json_layout(
             panel,

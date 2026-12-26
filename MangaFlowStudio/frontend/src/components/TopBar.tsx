@@ -1,3 +1,4 @@
+import { isActiveGeneration, pageMapping } from '../utils/formatters';
 import React, { useEffect, useRef, useState } from 'react';
 import {
   Activity,
@@ -252,6 +253,7 @@ export const TopBar: React.FC<TopBarProps> = ({
   }, []);
 
   const totalPages = activeProject?.pages.length ?? 0;
+  const mapping = pageMapping(currentPage, activeProject?.pages.find((p) => p.page === currentPage));
   const filteredProjects = projects.filter((p) => {
     if (!query.trim()) return true;
     const q = query.trim().toLowerCase();
@@ -282,7 +284,7 @@ export const TopBar: React.FC<TopBarProps> = ({
         : vramPct >= 60
           ? 'bg-amber-500'
           : 'bg-emerald-500';
-  const isJobActive = activeJob && activeJob.status === 'running';
+  const isJobActive = activeJob && isActiveGeneration(activeJob);
   const isEasy = studioMode === 'easy';
 
   return (
@@ -521,8 +523,12 @@ export const TopBar: React.FC<TopBarProps> = ({
             >
               <ChevronLeft className="w-3.5 h-3.5" />
             </button>
-            <span className="px-1 text-[11px] font-mono tabular-nums font-medium text-studio-text whitespace-nowrap">
-              P{currentPage}/{totalPages}
+            <span className="px-1 text-[12px] tabular-nums font-medium text-studio-text whitespace-nowrap"
+              title={mapping?.label}>
+              {mapping ? <span className="flex flex-col items-center leading-[12px]">
+                <span className="studio-accent-text">{mapping.source}</span>
+                <span>→ 工程 P{currentPage}/{totalPages}</span>
+              </span> : `P${currentPage}/${totalPages}`}
             </span>
             <button
               type="button"

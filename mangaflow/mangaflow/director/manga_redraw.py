@@ -2253,6 +2253,7 @@ class MangaRedrawDirector:
         self,
         source_page_paths: list[str | Path],
         *,
+        source_page_numbers: list[int] | None = None,
         work_dir: str | Path,
         project_id: str,
         title: str,
@@ -2330,6 +2331,10 @@ class MangaRedrawDirector:
             or is_3d_style(target_style, redraw_mode)
         )
 
+        original_numbers = source_page_numbers or list(range(1, len(source_page_paths) + 1))
+        if len(original_numbers) != len(source_page_paths):
+            raise ValueError("Source page numbers must match extracted images")
+        manifest.metadata["source_page_numbers"] = original_numbers
         for page_idx, src_path in enumerate(source_page_paths, start=1):
             src = Path(src_path)
             if source_domain in (SourceDomain.THREE_D, SourceDomain.PHOTO):
@@ -2636,6 +2641,8 @@ class MangaRedrawDirector:
                         scene_change=(page_idx == 1 or pm["location_id"] != prev_loc),
                         panels=page_panels,
                         source_manga_page_path=pm["src_path"],
+                        source_page_number=original_numbers[page_idx - 1],
+                        source_page_numbers=[original_numbers[page_idx - 1]],
                     )
                 )
                 prev_loc = pm["location_id"]
@@ -2691,6 +2698,9 @@ class MangaRedrawDirector:
                 pg = PageSpec(
                     page=page_idx,
                     template_id=tpl_id,
+                    source_manga_page_path=str(source_page_paths[chunk[0]["src_page"] - 1]),
+                    source_page_number=original_numbers[chunk[0]["src_page"] - 1],
+                    source_page_numbers=list(dict.fromkeys(original_numbers[u["src_page"] - 1] for u in chunk)),
                     summary=" / ".join(u["beat_summary"] for u in chunk if u.get("beat_summary"))[:160],
                     location_id=page_loc,
                     scene_change=(page_idx == 1 or page_loc != prev_loc),

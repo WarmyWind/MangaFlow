@@ -260,6 +260,7 @@ class ComicToMangaArgs(BaseModel):
         "genre_shift",
     ] = Field("webcomic_to_anime_color")
     redraw_layout_mode: Literal["preserve", "repanel", "recompose"] = Field("preserve")
+    panels_per_page: int = Field(4, ge=1, le=5, description="每页拼入的画格数，适用于 repanel 和 recompose")
     style: str = Field("full_color_anime", description="Target MangaFlow style preset ID")
     enable_pop_out: bool | None = Field(None, description="Optional subject frame-break ('主体破框张力') toggle")
     bg_focus_strength: float | None = Field(None, ge=0.0, le=1.0, description="Optional color manga background blur focus strength (0..1)")
@@ -615,7 +616,13 @@ class StepStoryboardPlanArgs(BaseModel):
     include_cover: bool = Field(False)
     cover_full_color: bool = Field(False)
     redraw_mode: str = Field("auto")
+    source_inputs: list[str] | None = None
+    page_start: int | None = Field(None, ge=1)
+    page_end: int | None = Field(None, ge=1)
+    page_range: str | None = None
+    fidelity: float | None = Field(None, ge=0.0, le=1.0)
     redraw_layout_mode: Literal["preserve", "repanel", "recompose"] = Field("preserve")
+    panels_per_page: int = Field(4, ge=1, le=5, description="每页拼入的画格数，适用于 repanel 和 recompose")
     planner_mode: Literal["auto", "offline", "llm"] = Field("auto")
     pacing_mode: Literal["auto", "balanced", "lyrical", "action"] = Field("auto", description="Storyboard rhythm: lyrical inserts wordless wide opener, silent Ma breathers, and full-page finale splash")
     append: bool = Field(False, description="True to append new pages instead of replanning from page 1")
@@ -2070,6 +2077,10 @@ class WorkbenchCommandBus:
             cover_full_color=args.cover_full_color,
             redraw_mode=args.redraw_mode,
             redraw_layout_mode=args.redraw_layout_mode,
+            panels_per_page=args.panels_per_page,
+            source_inputs=args.source_inputs,
+            page_start=args.page_start, page_end=args.page_end, page_range=args.page_range,
+            fidelity=args.fidelity,
             planner_mode=args.planner_mode,
             pacing_mode=args.pacing_mode,
             append=args.append,

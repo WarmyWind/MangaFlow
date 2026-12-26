@@ -943,6 +943,16 @@ async def wb_inspect_source(request: web.Request) -> web.Response:
     try:
         p = resolve_source_path(raw_path, request.app[KEY_PROJECTS_DIR])
         if kind == "novel" or (kind == "auto" and p.is_file() and p.suffix.lower() in ALLOWED_NOVEL_EXTS):
+            if payload.get("preview_excerpt") is True:
+                from mangaflow.core.novel_loader import select_novel_excerpt
+
+                story, _ = await asyncio.to_thread(
+                    select_novel_excerpt, p,
+                    chapter=int(payload["chapter"]) if payload.get("chapter") else None,
+                    chapter_range=payload.get("chapter_range") or None,
+                    max_chars=6000,  # Match JobManager._resolve_story_text's default.
+                )
+                return _no_cache_json({"story": story})
             return _no_cache_json(inspect_novel_source(p))
         p_start = int(payload["page_start"]) if payload.get("page_start") is not None else None
         p_end = int(payload["page_end"]) if payload.get("page_end") is not None else None
@@ -1706,6 +1716,11 @@ async def wb_pipeline_storyboard_plan(request: web.Request) -> web.Response:
             cover_full_color=bool(payload.get("cover_full_color", False)),
             redraw_mode=str(payload.get("redraw_mode") or "auto"),
             redraw_layout_mode=str(payload.get("redraw_layout_mode") or "preserve"),
+            panels_per_page=int(payload.get("panels_per_page") or 4),
+            page_start=int(payload["page_start"]) if payload.get("page_start") is not None else None,
+            page_end=int(payload["page_end"]) if payload.get("page_end") is not None else None,
+            page_range=str(payload.get("page_range") or "") or None,
+            fidelity=float(payload["fidelity"]) if payload.get("fidelity") is not None else None,
             planner_mode=str(payload.get("planner_mode") or "auto"),
             pacing_mode=str(payload.get("pacing_mode") or "auto"),
             llm_config=payload.get("llm_config") if isinstance(payload.get("llm_config"), dict) else None,

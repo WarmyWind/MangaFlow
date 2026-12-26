@@ -1,3 +1,4 @@
+import { pageMapping } from '../utils/formatters';
 import React, { useState } from 'react';
 import { BookOpen, FastForward, Image as ImageIcon, MapPin, RefreshCw, Settings2, Users, X } from 'lucide-react';
 import { LiquidTabs } from './LiquidTabs';
@@ -93,6 +94,7 @@ export const LeftPagesDrawer: React.FC<LeftPagesDrawerProps> = ({
               </button>
               {project.pages.map((pg) => {
                 const active = pg.page === currentPage;
+                const mapping = pageMapping(pg.page, pg);
                 const allDone = pg.completed_panels === pg.total_panels && pg.total_panels > 0;
                 return (
                   <div
@@ -121,6 +123,11 @@ export const LeftPagesDrawer: React.FC<LeftPagesDrawerProps> = ({
                           <ImageIcon className="w-6 h-6 text-slate-400" />
                         )}
                       </div>
+                      {mapping && (
+                        <span data-testid={`page-origin-${pg.page}`} className="block text-[12px] font-semibold studio-accent-text leading-5 break-words mb-1">
+                          {mapping.label}
+                        </span>
+                      )}
                     </button>
                     <div className="flex items-center justify-between text-[11.5px] gap-1">
                       <span className="font-semibold text-studio-text">第 {pg.page} 页</span>

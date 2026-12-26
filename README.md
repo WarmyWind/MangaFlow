@@ -97,11 +97,11 @@ flowchart LR
   <tr>
     <td align="center" width="50%">
       <img src="docs/showcase/novel_weiwei_wuxia_p01.jpg" alt="微微一笑很倾城 校园切武侠跨世界分镜" /><br/>
-      <sub><b>多世界自动切换（校园寝室 ↔ 古风武侠网游）</b><br/>斜切张力分镜 · 零 AI 烤字 · 竖排英文 <code>YaoYao</code> 原子不拆行</sub>
+      <sub><b>多世界自动切换（校园寝室 ↔ 古风武侠网游）</b><br/>室内外机位自适配 · 红衣骑马剧情还原 · 竖排英文 <code>YaoYao</code> 原子不拆行</sub>
     </td>
     <td align="center" width="50%">
       <img src="docs/showcase/novel_menglong_shonen_ink.jpg" alt="猛龙过江 纯黑白热血少年漫" /><br/>
-      <sub><b>纯黑白少年热血网点漫（<code>shonen_action_ink</code>）</b><br/>100% 零串色黑白硬锁 · 斜切爆发分格 · 竖排数字 <code>4000</code> 完整不折断</sub>
+      <sub><b>纯黑白少年热血网点漫（<code>shonen_action_ink</code>）</b><br/>100% 零串色黑白硬锁 · 斜切爆发分格 · 竖排字母/数字 <code>PLMM</code>/<code>20</code> 完整不折断</sub>
     </td>
   </tr>
 </table>
@@ -154,7 +154,7 @@ flowchart LR
     </td>
     <td align="center" width="50%">
       <img src="docs/showcase/studio_wizard_presets.jpg" alt="一键商业漫画向导与 5 套定制画风预设" /><br/>
-      <sub><b>一键商业漫画向导</b> · 5 套手绘封面商业预设 + 工作区素材智能发现</sub>
+      <sub><b>一键商业漫画向导</b> · 5 套手绘封面预设 + MOSS-Image 本机智能推荐 + 提交前正文预览条</sub>
     </td>
   </tr>
   <tr>

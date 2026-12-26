@@ -1876,8 +1876,8 @@ const STARTER_AURORAS: Record<string, [string, string, string]> = {
 
         {/* Project 2100 Panoramic 2-Column Spatial Studio Launchpad (Holographic 3D Tankobon + Live Hover-Aurora Starter Deck) */}
         {!scene && (
-          <div className="absolute inset-0 z-10 flex items-center justify-center pointer-events-none p-5 overflow-y-auto">
-            <div className="relative overflow-hidden pointer-events-auto max-w-5xl w-full rounded-3xl spatial-modal-sheet border border-studio-borderStrong p-6 lg:p-7 my-auto flex flex-col lg:flex-row items-center gap-6 lg:gap-7">
+          <div className="absolute inset-0 z-10 flex items-center justify-center pointer-events-none p-3 overflow-y-auto">
+            <div className="relative overflow-hidden pointer-events-auto max-w-[1060px] w-full rounded-3xl spatial-modal-sheet border border-studio-borderStrong p-4 lg:p-5 my-auto shrink-0 flex flex-col lg:flex-row items-center gap-6 lg:gap-7">
               {/* Subtle Custom Studio Atmospheric Art Backdrop */}
               <img
                 src="/art/empty_studio_hero.webp"
@@ -1890,7 +1890,7 @@ const STARTER_AURORAS: Record<string, [string, string, string]> = {
                 className="pointer-events-none absolute inset-0 bg-gradient-to-r from-[var(--mf-panel)]/90 via-[var(--mf-panel)]/82 to-[var(--mf-panel)]/92"
               />
               {/* Left 3D Floating Holographic Manga Tankobon Showcase */}
-              <div className="relative z-10 flex flex-col items-center justify-center shrink-0 lg:w-[236px] py-1">
+              <div className="relative z-10 hidden lg:flex flex-col items-center justify-center shrink-0 lg:w-[clamp(160px,16vw,224px)] py-1">
                 <HolographicBookShowcase
                   coverUrl={recentProject?.cover_url || recentProject?.thumb_url || null}
                   title={recentProject?.title || '星港暮色 2100'}
@@ -1922,8 +1922,8 @@ const STARTER_AURORAS: Record<string, [string, string, string]> = {
               </div>
 
               {/* Right Editorial Hero + Quick Command Pill + 3D Starter Deck */}
-              <div className="relative z-10 flex-1 min-w-0 space-y-4 text-left w-full">
-              <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 text-left">
+              <div className="relative z-10 flex-1 min-w-0 space-y-3 text-left w-full">
+              <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 flex-wrap text-left">
                 <div className="flex items-center gap-3.5">
                   <div className="w-12 h-12 rounded-2xl bg-gradient-to-br from-indigo-500 via-violet-600 to-fuchsia-600 flex items-center justify-center shadow-lg shadow-indigo-500/35 ring-1 ring-white/25 shrink-0">
                     <Sparkles className="w-6 h-6 text-white" />
@@ -1937,7 +1937,7 @@ const STARTER_AURORAS: Record<string, [string, string, string]> = {
                         2100
                       </span>
                     </div>
-                    <p className="text-xs text-studio-secondary mt-0.5">
+                    <p className="text-[13px] text-studio-secondary mt-0.5">
                       输入小说或导入原漫，一键创作商业漫画与动态漫画
                     </p>
                   </div>
@@ -1948,7 +1948,7 @@ const STARTER_AURORAS: Record<string, [string, string, string]> = {
                   type="button"
                   data-testid="welcome-cmdk-pill"
                   onClick={() => window.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', ctrlKey: true }))}
-                  className="h-9 px-3.5 rounded-full bg-studio-surface/85 hover:bg-studio-hover border border-indigo-500/35 hover:border-indigo-400/70 text-xs text-studio-secondary hover:text-studio-text flex items-center gap-2 shrink-0 transition active:scale-[0.97]"
+                  className="h-9 px-3.5 rounded-full bg-studio-surface/85 hover:bg-studio-hover border border-indigo-500/35 hover:border-indigo-400/70 text-[13px] text-studio-secondary hover:text-studio-text flex items-center gap-2 shrink-0 transition active:scale-[0.97]"
                 >
                   <Sparkles className="w-3.5 h-3.5 studio-accent-text" />
                   <span>空间指令台</span>
@@ -1956,12 +1956,15 @@ const STARTER_AURORAS: Record<string, [string, string, string]> = {
                 </button>
               </div>
 
-              {/* 3 Compact Capability Telemetry Chips */}
-              <div className="flex items-center justify-center sm:justify-start gap-2 flex-wrap text-[11px]">
-                <span className="px-2.5 py-1 rounded-full studio-badge-indigo font-medium">✨ 小说一键成漫</span>
-                <span className="px-2.5 py-1 rounded-full studio-badge-amber font-medium">🎨 原作草稿全彩重绘</span>
-                <span className="px-2.5 py-1 rounded-full studio-badge-emerald font-medium">🎬 零显存动态漫画 MP4 + AI 配音</span>
-              </div>
+              <ul data-testid="launchpad-capabilities" aria-label="工作台功能"
+                className="flex items-center gap-x-4 gap-y-1 flex-wrap text-[13px] leading-5 text-studio-secondary cursor-default">
+                {['小说一键成漫', '原作草稿全彩重绘', '动态漫画 MP4 与 AI 配音'].map((feature) => (
+                  <li key={feature} className="flex items-center gap-1.5">
+                    <span aria-hidden="true" className="w-1.5 h-1.5 rounded-full bg-indigo-400" />
+                    {feature}
+                  </li>
+                ))}
+              </ul>
 
               {/* 3 Collectible 3D Tilt Starter Sample Story Cards with Live Full-Viewport Hover-Aurora */}
               <div
@@ -1995,7 +1998,7 @@ const STARTER_AURORAS: Record<string, [string, string, string]> = {
                     >
                       <div aria-hidden="true" className="tilt-foil" />
                       <div
-                        className="h-24 px-3 py-2.5 flex flex-col justify-between relative overflow-hidden"
+                        className="h-[84px] px-3 py-2.5 flex flex-col justify-between relative overflow-hidden"
                         style={{
                           background: `linear-gradient(125deg, ${st.cover_gradient[0]} 0%, ${st.cover_gradient[1]} 100%)`,
                         }}
@@ -2011,21 +2014,21 @@ const STARTER_AURORAS: Record<string, [string, string, string]> = {
                         )}
                         <div className="absolute inset-0 bg-gradient-to-t from-black/80 via-black/30 to-black/20" />
                         <div className="flex items-center justify-between relative z-10">
-                          <span className="px-2 py-0.5 rounded-full bg-black/50 text-white text-[10px] font-semibold backdrop-blur-sm border border-white/15">
+                          <span className="px-2 py-0.5 rounded-full bg-black/50 text-white text-[12px] font-semibold backdrop-blur-sm border border-white/15">
                             {st.genre}
                           </span>
                           <Sparkles className="w-3.5 h-3.5 text-white/90 group-hover:scale-115 transition" />
                         </div>
-                        <div className="relative z-10 text-xs font-bold text-white drop-shadow-sm line-clamp-1">
+                        <div className="relative z-10 text-[14px] leading-5 font-bold text-white drop-shadow-sm">
                           {st.title}
                         </div>
                       </div>
-                      <div className="p-3 space-y-1.5 flex-1 flex flex-col">
-                        <p className="text-[11px] text-studio-secondary leading-relaxed line-clamp-2">
+                      <div className="p-2.5 space-y-1 flex-1 flex flex-col">
+                        <p className="text-[13px] leading-5 text-studio-secondary">
                           {st.preview_hook}
                         </p>
-                        <div className="mt-auto pt-1.5 text-[10.5px] font-semibold studio-accent-text flex items-center gap-1">
-                          <span>点此 10 秒体验漫改</span>
+                        <div className="mt-auto pt-1.5 text-[13px] font-semibold studio-accent-text flex items-center gap-1">
+                          <span>用此故事试做</span>
                           <span className="group-hover:translate-x-0.5 transition-transform">→</span>
                         </div>
                       </div>
@@ -2038,7 +2041,7 @@ const STARTER_AURORAS: Record<string, [string, string, string]> = {
                   type="button"
                   data-testid="empty-hero-generate-btn"
                   onClick={onOpenWizard}
-                  className="h-9 px-4 rounded-xl bg-gradient-to-r from-indigo-600 to-violet-600 hover:from-indigo-500 hover:to-violet-500 text-white text-xs font-semibold flex items-center gap-1.5 spatial-cta-energy"
+                  className="min-h-[40px] px-4 rounded-xl bg-gradient-to-r from-indigo-600 to-violet-600 hover:from-indigo-500 hover:to-violet-500 text-white text-[14px] font-semibold flex items-center gap-1.5 spatial-cta-energy"
                 >
                   <Sparkles className="w-3.5 h-3.5" />
                   <span>立即开始创作</span>
@@ -2048,7 +2051,7 @@ const STARTER_AURORAS: Record<string, [string, string, string]> = {
                     type="button"
                     data-testid="empty-hero-guided-btn"
                     onClick={onOpenGuidedPipeline}
-                    className="h-9 px-3.5 rounded-lg studio-soft-indigo-btn text-xs font-semibold flex items-center gap-1.5 transition"
+                    className="min-h-[40px] px-3.5 rounded-lg studio-soft-indigo-btn text-[14px] font-semibold flex items-center gap-1.5 transition"
                   >
                     <GitBranch className="w-3.5 h-3.5" />
                     <span>进入 5 步创作引导</span>
@@ -2059,14 +2062,14 @@ const STARTER_AURORAS: Record<string, [string, string, string]> = {
                     type="button"
                     data-testid="welcome-start-tour-btn"
                     onClick={onStartSpotlightTour}
-                    className="h-9 px-3 rounded-lg bg-studio-surface hover:bg-studio-hover border border-studio-border text-xs font-medium text-studio-text flex items-center gap-1.5 transition"
+                    className="min-h-[40px] px-3 rounded-lg bg-studio-surface hover:bg-studio-hover border border-studio-border text-[14px] font-medium text-studio-text flex items-center gap-1.5 transition"
                   >
                     <Compass className="w-3.5 h-3.5 studio-emerald-text" />
                     <span>4 步功能导览</span>
                   </button>
                 )}
               </div>
-              <div className="text-[10.5px] text-studio-muted flex items-center justify-start gap-4 pt-0.5 flex-wrap">
+              <div className="text-[12px] text-studio-secondary flex items-center justify-start gap-4 pt-0.5 flex-wrap">
                 <span className="inline-flex items-center gap-1">
                   <FolderOpen className="w-3 h-3" /> 左上角可随时切换已有工程
                 </span>

@@ -26,7 +26,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import { studioApi } from '../../api/client';
-import { DomainHealthPills, qaScoreToneClass } from '../VisualQaPanel';
+import { DomainHealthPills, QaReviewItems, qaScoreToneClass } from '../VisualQaPanel';
 import { formatProviderLabel } from '../../utils/formatters';
 import {
   ensureFontSpecLoaded,
@@ -155,7 +155,7 @@ export const StepPanelsStudio: React.FC<StepPanelsStudioProps> = ({
           rollbackVersion: res.before_version ?? null,
           summary:
             res.status === 'clean'
-              ? '当前分格画质健康，无需重绘修复。'
+              ? '已测基础项无需修复，建议结合原稿抽检。'
               : res.rolled_back
                 ? '修复后得分未提升，系统已自动回滚至原图。'
                 : `AI 定向修复完成：质检评分 ${Math.round(res.score_before)} → ${Math.round(res.score_after)} 分`,
@@ -164,7 +164,7 @@ export const StepPanelsStudio: React.FC<StepPanelsStudioProps> = ({
       }
       onToast(
         res.status === 'clean'
-          ? `分格 ${pnl.id} 四维质检已达标，无需修复`
+          ? `分格 ${pnl.id} 已测基础项无需修复`
           : res.rolled_back
             ? `分格 ${pnl.id} 修复未优于原图，已自动安全回滚`
             : `分格 ${pnl.id} AI 定向修复完成（${Math.round(res.score_before)} → ${Math.round(res.score_after)} 分）`,
@@ -315,6 +315,7 @@ export const StepPanelsStudio: React.FC<StepPanelsStudioProps> = ({
             <div className="w-full sm:w-auto sm:min-w-[340px]">
               <DomainHealthPills domainScores={rep.domain_scores} compact />
             </div>
+            <QaReviewItems dimensions={rep.unverified_dimensions} passed={rep.passed} />
           </div>
         );
       })()}

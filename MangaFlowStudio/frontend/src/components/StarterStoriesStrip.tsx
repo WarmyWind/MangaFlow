@@ -79,6 +79,7 @@ export const StarterStoriesStrip: React.FC<StarterStoriesStripProps> = ({
               key={st.id}
               type="button"
               data-testid={`wizard-starter-story-${st.id}`}
+              aria-pressed={active}
               onClick={() => onSelectStory(st)}
               className={`group rounded-xl border text-left overflow-hidden transition flex flex-col ${
                 active

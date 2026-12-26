@@ -2188,9 +2188,11 @@ class MangaPipelineRunner:
         project_id = sanitize_slug(title or self.work_dir.name)
 
         self.ensure_dirs()
+        source_numbers: list[int] = []
         extracted_pages = extract_comic_pages(
             source_pages,
             self.work_dir / "source_pages",
+            source_page_numbers=source_numbers,
             page_range=page_range,
             max_pages=max_pages,
             split_spreads=split_spreads,
@@ -2209,6 +2211,7 @@ class MangaPipelineRunner:
         )
         manifest = await director.build_redraw_manifest(
             extracted_pages,
+            source_page_numbers=source_numbers,
             work_dir=self.work_dir,
             project_id=project_id,
             title=title,

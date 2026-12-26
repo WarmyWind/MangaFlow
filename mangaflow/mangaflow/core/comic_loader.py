@@ -1255,6 +1255,7 @@ def extract_comic_pages(
     split_spreads: bool = False,
     reading_direction: ReadingDirection = ReadingDirection.RTL,
     pdf_dpi: int = 180,
+    source_page_numbers: list[int] | None = None,
 ) -> list[Path]:
     """Extract selected comic pages into normalized sequential PNG files in `out_dir`."""
     paths = _normalize_inputs(inputs)
@@ -1265,13 +1266,16 @@ def extract_comic_pages(
     saved: list[Path] = []
     cap = max_pages if (max_pages is not None and max_pages > 0) else None
 
-    def emit(img: Image.Image) -> bool:
+    def emit(img: Image.Image, source_number: int) -> bool:
         """Save image (splitting spread if requested). Returns False when `max_pages` cap is reached."""
         parts = _split_spread_image(img, reading_direction) if split_spreads else [img]
         for part in parts:
             if cap is not None and len(saved) >= cap:
                 return False
             saved.append(_save_normalized_page(part, out, len(saved) + 1))
+            # Preserve the original 1-based number even for reordered selections and split spreads.
+            if source_page_numbers is not None:
+                source_page_numbers.append(source_number)
         return cap is None or len(saved) < cap
 
     if fmt == "images":
@@ -1279,7 +1283,7 @@ def extract_comic_pages(
         selected = parse_page_range(page_range, len(payload))
         for pno in selected:
             with Image.open(payload[pno - 1]) as im:
-                if not emit(im.copy()):
+                if not emit(im.copy(), pno):
                     break
 
     elif fmt in ("cbz", "epub"):
@@ -1290,7 +1294,7 @@ def extract_comic_pages(
             for pno in selected:
                 data = zf.read(members[pno - 1])
                 with Image.open(io.BytesIO(data)) as im:
-                    if not emit(im.copy()):
+                    if not emit(im.copy(), pno):
                         break
 
     elif fmt == "mobi":
@@ -1303,7 +1307,7 @@ def extract_comic_pages(
                 f.seek(rec.offset)
                 data = f.read(rec.length)
                 with Image.open(io.BytesIO(data)) as im:
-                    if not emit(im.copy()):
+                    if not emit(im.copy(), pno):
                         break
 
     elif fmt == "pdf":
@@ -1317,7 +1321,7 @@ def extract_comic_pages(
                 for pno in selected:
                     bmp = doc[pno - 1].render(scale=scale)
                     pil_img = bmp.to_pil()
-                    if not emit(pil_img):
+                    if not emit(pil_img, pno):
                         break
             finally:
                 doc.close()
@@ -1330,7 +1334,7 @@ def extract_comic_pages(
                 for pno in selected:
                     pix = doc[pno - 1].get_pixmap(matrix=mat, alpha=False)
                     pil_img = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
-                    if not emit(pil_img):
+                    if not emit(pil_img, pno):
                         break
             finally:
                 doc.close()
@@ -1339,7 +1343,7 @@ def extract_comic_pages(
             selected = parse_page_range(page_range, len(reader.entries))
             for pno in selected:
                 pil_img = reader.decode_image(reader.entries[pno - 1])
-                if not emit(pil_img):
+                if not emit(pil_img, pno):
                     break
 
     return saved

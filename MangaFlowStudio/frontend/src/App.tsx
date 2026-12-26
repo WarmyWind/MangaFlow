@@ -1,3 +1,5 @@
+import { confirmLanguageUse } from './utils/languageQuality';
+import { isActiveGeneration } from './utils/formatters';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { AlertTriangle, CheckCircle2, FolderPlus, Loader2, Sparkles, X } from 'lucide-react';
 import { getDesktopInfoSafe, hasDesktopBridge, studioApi } from './api/client';
@@ -523,8 +525,8 @@ const StudioWorkspace: React.FC = () => {
   // Memoized callback passed to LiveProgressDrawer (prevents SSE reconnect storms!)
   const handleJobUpdate = useCallback(
     (j: JobState) => {
-      setActiveJob(j);
-      if (j.status === 'done') {
+      setActiveJob((current) => current?.id === j.id ? j : current);
+      if (j.status === 'done' || j.status === 'completed') {
         void refreshProjectsList();
         setPipelineRefreshToken((n) => n + 1);
       }
@@ -589,7 +591,8 @@ const StudioWorkspace: React.FC = () => {
             project_id: projectId,
             panel_id: pnl.id,
             page: pageNum,
-            passed: s >= 80 && defs.length === 0,
+            passed: gp?.qa_passed ?? detailPnl?.qa_passed ?? false,
+            unverified_dimensions: gp?.qa_unverified_dimensions ?? detailPnl?.qa_unverified_dimensions,
             score: s,
             health_level: s >= 90 ? 'green' : s >= 75 ? 'amber' : 'red',
             domain_scores: domScores,
@@ -613,7 +616,8 @@ const StudioWorkspace: React.FC = () => {
             project_id: projectId,
             page: pageNum,
             panels_audited: cachedPanelReports.length,
-            passed: avg >= 80 && allDefs.length === 0,
+            passed: cachedPanelReports.every((r) => r.passed) && cachedPanelReports.length === canonicalScene.panels.length,
+            unverified_dimensions: [...new Set(cachedPanelReports.flatMap((r) => r.unverified_dimensions ?? []))],
             score: avg,
             average_score: avg,
             health_level: avg >= 90 ? 'green' : avg >= 75 ? 'amber' : 'red',
@@ -752,8 +756,8 @@ const StudioWorkspace: React.FC = () => {
         setWorkspaceSources(boot.workspace_sources);
         setProjects(boot.projects);
         if (boot.jobs.length > 0) {
-          const running = boot.jobs.find((j) => j.status === 'running');
-          setActiveJob(running ?? boot.jobs[0]);
+          const jobs = boot.jobs.filter((j) => j.mode !== 'animatic_mp4' && j.provider !== 'cpu_ffmpeg');
+          setActiveJob(jobs.find(isActiveGeneration) ?? jobs[0] ?? null);
         }
 
         const params = new URLSearchParams(window.location.search);
@@ -1705,7 +1709,7 @@ const StudioWorkspace: React.FC = () => {
     [openProject, pushHistoryEntry, pushToast],
   );
 
-  const handleRollbackPanel = async (panelId: string, version: number) => {
+  const handleRollbackPanel = async (panelId: string, version: number, propagateError = false) => {
     if (!activeProject) return;
     setBusyAction('rollback');
     try {
@@ -1744,6 +1748,7 @@ const StudioWorkspace: React.FC = () => {
       pushToast(`已回滚分格 ${panelId} 至历史版本 v${version}（画面与参数均已还原）`, 'success');
     } catch (e) {
       pushToast(`回滚失败: ${e instanceof Error ? e.message : String(e)}`, 'error');
+      if (propagateError) throw e;
     } finally {
       setBusyAction(null);
     }
@@ -1941,6 +1946,8 @@ const StudioWorkspace: React.FC = () => {
                   qa_feedback: pr.summary,
                   qa_domain_scores: pr.domain_scores,
                   qa_defects: pr.defects,
+                  qa_unverified_dimensions: pr.unverified_dimensions,
+                  qa_passed: pr.passed,
                 },
               };
             }),
@@ -1990,6 +1997,8 @@ const StudioWorkspace: React.FC = () => {
                           qa_feedback: rep.summary,
                           qa_domain_scores: rep.domain_scores,
                           qa_defects: rep.defects,
+                          qa_unverified_dimensions: rep.unverified_dimensions,
+                          qa_passed: rep.passed,
                         },
                       }
                     : p,
@@ -2096,7 +2105,7 @@ const StudioWorkspace: React.FC = () => {
             defects: res.defects_after || [],
             summary:
               res.status === 'clean'
-                ? '四维画质健康，无需修改'
+                ? '已测基础项无需修复，请结合原稿抽检'
                 : res.rolled_back
                   ? '修复结果未优于原图，已自动回滚原版'
                   : `AI 定向修复完成 (${Math.round(res.score_before)} → ${Math.round(res.score_after)} 分)`,
@@ -2126,7 +2135,7 @@ const StudioWorkspace: React.FC = () => {
                 ...existing,
                 score: avgScore,
                 average_score: avgScore,
-                passed: avgScore >= 80 && mergedDefects.length === 0,
+                passed: nextReports.every((r) => r.passed) && mergedDefects.length === 0,
                 health_level: avgScore >= 90 ? 'green' : avgScore >= 75 ? 'amber' : 'red',
                 domain_scores: {
                   face_head: avgDomain('face_head'),
@@ -2219,6 +2228,7 @@ const StudioWorkspace: React.FC = () => {
       waveAInFlightRef.current += 1;
       try {
         await flushPendingSceneSync(proj.id, sc.page);
+        if (!await confirmLanguageUse(proj.id, lang, '预览')) return;
         const res = await studioApi.setProjectLanguage(proj.id, lang, true);
         const [det] = await Promise.all([
           studioApi.getProjectDetail(proj.id),
@@ -3049,6 +3059,8 @@ const StudioWorkspace: React.FC = () => {
                     <SourceCompareOverlay
                       open={sourceCompareOpen}
                       pageNum={currentPage}
+                      origin={scene.source_page_numbers?.length || scene.source_page_number
+                        ? scene : activeProject?.pages.find((p) => p.page === currentPage)}
                       sourceImageUrl={
                         scene.source_page_url ||
                         activeProject?.pages.find((p) => p.page === currentPage)?.source_page_url ||
@@ -3424,13 +3436,11 @@ const StudioWorkspace: React.FC = () => {
           setWizardOpen(false);
           setWizardStarterStory(null);
         }}
-        onJobStarted={(jobId) => {
-          void studioApi.getJob(jobId).then((job) => {
-            setActiveJob(job);
-            setProgressTab('pages');
-            setProgressOpen(true);
-            void refreshProjectsList();
-          });
+        onJobStarted={(job) => {
+          setActiveJob(job);
+          setProgressTab('pages');
+          setProgressOpen(true);
+          void refreshProjectsList();
         }}
       />
 
@@ -3458,7 +3468,7 @@ const StudioWorkspace: React.FC = () => {
           onClose={() => setInpaintTarget(null)}
           onInpaintComplete={handleInpaintComplete}
           onRollbackPanel={async (_projId, panelId, ver) => {
-            await handleRollbackPanel(panelId, ver);
+            await handleRollbackPanel(panelId, ver, true);
           }}
           onRefreshBackends={handleRefreshBackends}
         />

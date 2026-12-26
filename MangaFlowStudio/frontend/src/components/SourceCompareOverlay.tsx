@@ -1,3 +1,5 @@
+import { pageMapping } from '../utils/formatters';
+import type { PageScene } from '../types/studio';
 import React, { useEffect, useRef, useState } from 'react';
 import { BookOpen, LayoutPanelLeft, SlidersHorizontal, X } from 'lucide-react';
 import { AmbientBackdrop } from './AmbientBackdrop';
@@ -7,6 +9,7 @@ import { SpatialSplitDivider } from './spatial2100';
 interface SourceCompareOverlayProps {
   open: boolean;
   pageNum: number;
+  origin?: Pick<PageScene, 'source_page_number' | 'source_page_numbers'>;
   sourceImageUrl: string;
   redrawnImageUrl: string;
   onClose: () => void;
@@ -15,10 +18,12 @@ interface SourceCompareOverlayProps {
 export const SourceCompareOverlay: React.FC<SourceCompareOverlayProps> = ({
   open,
   pageNum,
+  origin,
   sourceImageUrl,
   redrawnImageUrl,
   onClose,
 }) => {
+  const mapping = pageMapping(pageNum, origin);
   const [compareMode, setCompareMode] = useState<'split' | 'side'>('split');
   const [splitPct, setSplitPct] = useState<number>(50);
   const draggingRef = useRef(false);
@@ -77,8 +82,8 @@ export const SourceCompareOverlay: React.FC<SourceCompareOverlayProps> = ({
       <div className="relative z-10 h-11 px-4 border-b border-studio-border spatial-glass flex items-center justify-between gap-2 shrink-0">
         <div className="flex items-center gap-2 min-w-0">
           <BookOpen className="w-4 h-4 studio-amber-text shrink-0" />
-          <span className="text-xs font-semibold text-studio-text truncate">
-            原漫对照模式 · 第 {pageNum} 页（原作漫画 ↔ 商业重绘）
+          <span className="text-[13px] font-semibold text-studio-text truncate" title={mapping?.label}>
+            {mapping?.label ?? `原漫对照模式 · 第 ${pageNum} 页（原作漫画 ↔ 商业重绘）`}
           </span>
         </div>
 
@@ -170,10 +175,10 @@ export const SourceCompareOverlay: React.FC<SourceCompareOverlayProps> = ({
               />
 
               <span className="absolute top-2.5 left-2.5 px-2 py-0.5 rounded-md bg-amber-700/95 text-white text-[10.5px] font-semibold shadow-sm pointer-events-none backdrop-blur-sm">
-                原作漫画 · P{pageNum}
+                {mapping?.source ?? `原作漫画 · P${pageNum}`}
               </span>
               <span className="absolute top-2.5 right-2.5 px-2 py-0.5 rounded-md bg-indigo-600/95 text-white text-[10.5px] font-semibold shadow-sm pointer-events-none backdrop-blur-sm">
-                商业重绘 · P{pageNum}
+                {mapping ? '工程' : '商业重绘 · '} P{pageNum}
               </span>
             </div>
 
@@ -204,7 +209,7 @@ export const SourceCompareOverlay: React.FC<SourceCompareOverlayProps> = ({
                 className="w-full h-full object-contain bg-white"
               />
               <span className="absolute top-2.5 left-2.5 px-2 py-0.5 rounded-md bg-amber-600/90 text-white text-[10.5px] font-semibold">
-                原作漫画 · P{pageNum}
+                {mapping?.source ?? `原作漫画 · P${pageNum}`}
               </span>
             </div>
             <div className="relative h-full aspect-[210/297] max-w-full rounded-xl overflow-hidden border border-studio-borderStrong bg-white shadow-xl">
@@ -214,7 +219,7 @@ export const SourceCompareOverlay: React.FC<SourceCompareOverlayProps> = ({
                 className="w-full h-full object-contain bg-white"
               />
               <span className="absolute top-2.5 right-2.5 px-2 py-0.5 rounded-md bg-indigo-600/90 text-white text-[10.5px] font-semibold">
-                商业重绘 · P{pageNum}
+                {mapping ? '工程' : '商业重绘 · '} P{pageNum}
               </span>
             </div>
           </div>

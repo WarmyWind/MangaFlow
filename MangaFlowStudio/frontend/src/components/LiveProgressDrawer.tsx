@@ -1,4 +1,5 @@
-import React, { useEffect, useRef } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
+import { isActiveGeneration } from '../utils/formatters';
 import {
   Activity,
   CheckCircle2,
@@ -59,7 +60,44 @@ export const LiveProgressDrawer: React.FC<LiveProgressDrawerProps> = ({
 
   // Stable SSE subscription — strictly keyed on [jobId, isActive] with ZERO reconnect storms!
   const jobId = job?.id ?? '';
-  const isActive = Boolean(jobId) && (job?.status === 'running' || job?.status === 'queued');
+  const isActive = isActiveGeneration(job);
+  const [cancelId, setCancelId] = useState('');
+  const [cancelError, setCancelError] = useState('');
+  const cancelling = isActive && (cancelId === jobId || job?.cancel_requested || job?.status === 'cancelling');
+  const completed = job?.status === 'done' || job?.status === 'completed';
+  const stageLabel = !job ? '' : completed ? '漫画生成完成！'
+    : job.status === 'cancelled' ? '任务已停止'
+    : job.status === 'failed' ? '生成失败'
+    : cancelling ? '正在终止任务（等待当前 ComfyUI 步完成）'
+    : job.status === 'queued' || job.stage === 'queued' ? '任务已排队，等待开始'
+    : job.stage_label || (job.pages.length ? '正在绘制漫画' : '正在解析参考源并规划分镜…');
+
+  useEffect(() => {
+    setCancelError('');
+    setCancelId('');
+  }, [jobId]);
+
+  // A cancel acknowledgement can precede the worker's final event.
+  useEffect(() => {
+    if (!cancelling) return;
+    let stopped = false;
+    let timer: number;
+    const reconcile = async () => {
+      try {
+        const latest = await studioApi.getJob(jobId);
+        if (stopped || jobRef.current?.id !== jobId || !isActiveGeneration(jobRef.current)) return;
+        if (!isActiveGeneration(latest)) {
+          onJobUpdateRef.current(latest);
+          return;
+        }
+      } catch {
+        // Keep the SSE subscription and retry transient GET failures.
+      }
+      if (!stopped) timer = window.setTimeout(reconcile, 1500);
+    };
+    timer = window.setTimeout(reconcile, 750);
+    return () => { stopped = true; window.clearTimeout(timer); };
+  }, [cancelling, jobId]);
 
   useEffect(() => {
     if (!jobId || !isActive) return;
@@ -69,7 +107,7 @@ export const LiveProgressDrawer: React.FC<LiveProgressDrawerProps> = ({
 
     const applyPatch = (updater: (cur: JobState) => JobState) => {
       const cur = jobRef.current;
-      if (!cur || cur.id !== jobId) return;
+      if (closed || !cur || cur.id !== jobId || !isActiveGeneration(cur)) return;
       const next = updater(cur);
       jobRef.current = next;
       onJobUpdateRef.current(next);
@@ -80,7 +118,8 @@ export const LiveProgressDrawer: React.FC<LiveProgressDrawerProps> = ({
       if (!mountedRef.current) return;
       try {
         const latest = await studioApi.getJob(jobId);
-        if (mountedRef.current && (allowAfterStreamClose || !closed)) {
+        if (mountedRef.current && jobRef.current?.id === jobId && (allowAfterStreamClose || !closed)
+          && (isActiveGeneration(jobRef.current) || !isActiveGeneration(latest))) {
           jobRef.current = latest;
           onJobUpdateRef.current(latest);
         }
@@ -101,7 +140,7 @@ export const LiveProgressDrawer: React.FC<LiveProgressDrawerProps> = ({
     es.addEventListener('snapshot', (ev) => {
       try {
         const snap = JSON.parse(String((ev as MessageEvent).data)) as JobState;
-        if (snap?.id === jobId) {
+        if (!closed && snap?.id === jobId && jobRef.current?.id === jobId && isActiveGeneration(jobRef.current)) {
           jobRef.current = snap;
           onJobUpdateRef.current(snap);
         }
@@ -239,18 +278,25 @@ export const LiveProgressDrawer: React.FC<LiveProgressDrawerProps> = ({
 
   const stageIndex = (() => {
     if (!job) return 0;
-    if (job.status === 'done') return 4;
+    if (completed) return 4;
     if (job.stage === 'composing') return 3;
     if (job.stage === 'drawing') return 2;
-    if (job.stage === 'planning') return 1;
+    if (['planning', 'parsing'].includes(job.stage) || ['planning', 'parsing'].includes(job.status)) return 1;
     return 0;
   })();
 
   const handleCancel = async () => {
-    if (!job) return;
-    await studioApi.cancelJob(job.id);
-    const latest = await studioApi.getJob(job.id);
-    onJobUpdate(latest);
+    if (!job || !isActive || cancelling) return;
+    setCancelError('');
+    setCancelId(job.id);
+    try {
+      await studioApi.cancelJob(job.id);
+    } catch (err) {
+      if (jobRef.current?.id === job.id && isActiveGeneration(jobRef.current)) {
+        setCancelId('');
+        setCancelError(`终止请求失败，请重试。 ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
   };
 
   return (
@@ -258,29 +304,31 @@ export const LiveProgressDrawer: React.FC<LiveProgressDrawerProps> = ({
       <div onClick={onClose} className="fixed inset-0 top-[48px] bg-black/30 z-30" />
       <div
         data-testid="live-progress-drawer"
+        data-status={cancelling ? 'cancelling' : completed ? 'completed' : job?.status ?? 'idle'}
         className="fixed top-[48px] bottom-0 right-0 z-40 w-full max-w-2xl bg-studio-panel border-l border-studio-borderStrong shadow-float flex flex-col"
       >
         {/* Header */}
-        <div className="h-13 px-5 py-2.5 border-b border-studio-border flex items-center justify-between shrink-0">
-          <div className="flex items-center gap-2.5 min-w-0">
+        <div className="min-h-[56px] gap-3 px-5 py-2.5 border-b border-studio-border flex items-center justify-between shrink-0">
+          <div className="flex items-center gap-2.5 min-w-0 flex-1">
             <Activity
               className={`w-4 h-4 shrink-0 ${
                 isActive ? 'text-emerald-500 animate-pulse' : 'studio-accent-text'
               }`}
             />
-            <div className="min-w-0">
-              <h3 className="text-sm font-semibold text-studio-text truncate">
+            <div className="min-w-0 flex-1">
+              <h3 className="text-[14px] leading-5 font-semibold text-studio-text truncate" title={job?.title}>
                 {job ? `实时绘制进度 · ${job.title}` : '实时绘制进度'}
               </h3>
-              <p className="text-[11px] text-studio-muted truncate">
-                {job ? `${job.stage_label} · ${job.provider}` : '暂无运行中的批量任务'}
-              </p>
+              {job && <p className="text-[12px] leading-5 text-studio-secondary truncate" title={stageLabel}>
+                {stageLabel} · {job.provider}
+              </p>}
             </div>
           </div>
           <button
             type="button"
             onClick={onClose}
-            className="w-8 h-8 rounded-lg hover:bg-studio-surface flex items-center justify-center text-studio-muted hover:text-studio-text"
+            aria-label="关闭进度抽屉"
+            className="w-8 h-8 shrink-0 rounded-lg hover:bg-studio-surface flex items-center justify-center text-studio-muted hover:text-studio-text"
           >
             <X className="w-4 h-4" />
           </button>
@@ -291,14 +339,14 @@ export const LiveProgressDrawer: React.FC<LiveProgressDrawerProps> = ({
           <div className="px-5 py-3 border-b border-studio-border space-y-2.5 shrink-0 bg-studio-surface/55">
             <div className="flex items-center justify-between text-xs">
               <div className="flex items-center gap-2 min-w-0">
-                {job.status === 'done' ? (
+                {completed ? (
                   <CheckCircle2 className="w-4 h-4 text-emerald-500 shrink-0" />
                 ) : job.status === 'failed' || job.status === 'cancelled' ? (
                   <XCircle className="w-4 h-4 text-rose-500 shrink-0" />
                 ) : (
                   <Loader2 className="w-4 h-4 text-indigo-500 animate-spin shrink-0" />
                 )}
-                <span className="font-medium text-studio-text truncate">{job.stage_label}</span>
+                <span role="status" className="font-medium text-[13px] text-studio-text break-words">{stageLabel}</span>
               </div>
               <span className="font-mono font-semibold studio-accent-text shrink-0">{job.overall_pct}%</span>
             </div>
@@ -308,7 +356,7 @@ export const LiveProgressDrawer: React.FC<LiveProgressDrawerProps> = ({
                 className={`h-full transition-all duration-300 ${
                   job.status === 'failed'
                     ? 'bg-rose-500'
-                    : job.status === 'done'
+                    : completed
                       ? 'bg-emerald-500'
                       : 'bg-gradient-to-r from-indigo-500 to-violet-500'
                 }`}
@@ -333,6 +381,7 @@ export const LiveProgressDrawer: React.FC<LiveProgressDrawerProps> = ({
               ))}
             </div>
 
+            {isActive && cancelError && <div role="alert" className="studio-error-banner px-3 py-2 text-[13px]">{cancelError}</div>}
             {job.error && (
               <div className="rounded-lg studio-error-banner px-3 py-2 text-xs">{job.error}</div>
             )}
@@ -370,7 +419,7 @@ export const LiveProgressDrawer: React.FC<LiveProgressDrawerProps> = ({
         {/* Body */}
         <div className="flex-1 min-h-0 overflow-y-auto studio-scroll p-5">
           {activeTab === 'pages' && (
-            !job || job.pages.length === 0 ? (
+            !job ? (
               <div className="h-full min-h-[260px] flex flex-col items-center justify-center text-center p-6">
                 <div className="w-12 h-12 rounded-2xl studio-badge-indigo flex items-center justify-center mb-3">
                   <Layers className="w-6 h-6" />
@@ -379,6 +428,13 @@ export const LiveProgressDrawer: React.FC<LiveProgressDrawerProps> = ({
                 <p className="text-xs text-studio-muted mt-1.5 max-w-sm leading-relaxed">
                   点击顶部「一键生成漫画」启动小说漫改或漫画重绘后，这里将实时呈现逐页预览图与每格采样进度。
                 </p>
+              </div>
+            ) : !job.pages.length ? (
+              <div data-testid="progress-no-pages" className="h-full flex flex-col items-center justify-center gap-3 text-center p-6">
+                {isActive && <Loader2 className="w-6 h-6 animate-spin motion-reduce:animate-none studio-accent-text" />}
+                <h4 className="text-[15px] font-semibold text-studio-text break-all">{job.title}</h4>
+                <p className="text-[13px] text-studio-secondary">{stageLabel}</p>
+                {isActive && !cancelling && <p className="text-[12px] text-studio-secondary">分镜就绪后将在这里显示逐页进度。</p>}
               </div>
             ) : (
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
@@ -427,7 +483,7 @@ export const LiveProgressDrawer: React.FC<LiveProgressDrawerProps> = ({
                                   ? qaScoreToneClass(pnl.qa_score)
                                   : pnl.status === 'done'
                                     ? 'studio-badge-emerald'
-                                    : pnl.status === 'drawing'
+                                    : isActive && !cancelling && pnl.status === 'drawing'
                                       ? 'studio-badge-indigo animate-pulse'
                                       : 'studio-badge-neutral'
                               }`}
@@ -477,11 +533,13 @@ export const LiveProgressDrawer: React.FC<LiveProgressDrawerProps> = ({
               {isActive && (
                 <button
                   type="button"
+                  data-testid="progress-cancel"
+                  disabled={cancelling}
                   onClick={() => void handleCancel()}
-                  className="h-8 px-3 rounded-lg studio-danger-btn text-xs font-medium flex items-center gap-1.5"
+                  className="h-8 px-3 rounded-lg studio-danger-btn text-[13px] font-medium flex items-center gap-1.5 disabled:opacity-60 disabled:cursor-wait"
                 >
                   <StopCircle className="w-3.5 h-3.5" />
-                  <span>中止任务</span>
+                  <span>{cancelling ? '正在终止…' : '中止任务'}</span>
                 </button>
               )}
             </div>
@@ -499,11 +557,12 @@ export const LiveProgressDrawer: React.FC<LiveProgressDrawerProps> = ({
               )}
               <button
                 type="button"
+                disabled={!job.pages.length}
                 onClick={() => {
                   onOpenProjectPage(job.project_id, 1);
                   onClose();
                 }}
-                className="h-8 px-3.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-medium flex items-center gap-1.5"
+                className="disabled:opacity-50 h-8 px-3.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-medium flex items-center gap-1.5"
               >
                 <ExternalLink className="w-3.5 h-3.5" />
                 <span>在画布打开工程</span>

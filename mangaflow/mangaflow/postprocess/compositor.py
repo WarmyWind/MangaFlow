@@ -1042,6 +1042,34 @@ def _tokenize_cjk_atomic(line: str) -> list[str]:
     return tokens
 
 
+def _balance_vertical_tail(cols: list[str], capacity: int) -> None:
+    """Move whole atoms across the last break, respecting hanging punctuation and opening quotes."""
+    if len(cols) < 2:
+        return
+    tail = _tokenize_cjk_atomic(cols[-1])
+    if sum(t[0].isalnum() for t in tail) != 1 or not any(_contains_cjk(t) and t.isalnum() for t in tail):
+        return
+    prev = _tokenize_cjk_atomic(cols[-2])
+    best = None
+    for split in range(len(prev) - 1, 0, -1):
+        if prev[split][0] in _KINSOKU_NO_START or prev[split - 1] in "「『（《【〈〔":
+            continue
+        if sum(t[0].isalnum() for t in prev[:split]) < 2:
+            break
+        moved = prev[split:]
+        if not any(t[0].isalnum() for t in moved):
+            continue
+        left, right = "".join(prev[:split]), "".join(moved + tail)
+        height = _vertical_col_cells(right)
+        if height > capacity:
+            break
+        difference = abs(_vertical_col_cells(left) - height)
+        if best is None or difference < best[0]:
+            best = difference, left, right
+    if best is not None:
+        cols[-2:] = best[1:]
+
+
 def _wrap_text_columns_vertical(text: str, max_chars_per_col: int) -> list[str]:
     """Split text into balanced vertical manga columns (RTL) with Kinsoku Shori & indivisible `……`/`——`."""
     norm = normalize_cjk_punctuation(text, is_cjk=_contains_cjk(text))
@@ -1049,6 +1077,7 @@ def _wrap_text_columns_vertical(text: str, max_chars_per_col: int) -> list[str]:
     cols: list[str] = []
     capacity = max(1, int(max_chars_per_col))
     for line in raw_lines:
+        first = len(cols)
         tokens = _tokenize_cjk_atomic(line)
         cells = sum(_vertical_token_cells(t) for t in tokens)
         target = min(capacity, math.ceil(cells / max(1, math.ceil(cells / capacity))) + 1)
@@ -1071,6 +1100,8 @@ def _wrap_text_columns_vertical(text: str, max_chars_per_col: int) -> list[str]:
             used += cost
         if current:
             cols.append("".join(current))
+        if len(cols) - first >= 2:
+            _balance_vertical_tail(cols, capacity)
     return cols or [""]
 
 

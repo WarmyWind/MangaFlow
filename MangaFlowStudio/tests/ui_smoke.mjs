@@ -1,4 +1,5 @@
 import { chromium } from '../frontend/node_modules/playwright-core/index.mjs';
+import assert from 'node:assert/strict';
 import fs from 'node:fs';
 
 const BASE_URL = process.env.STUDIO_URL;
@@ -24,9 +25,7 @@ const errors = [];
 const warnings = [];
 let sseEventRequests = 0;
 
-const browser = await chromium.launch({ executablePath, headless: true });
-try {
-  const page = await browser.newPage({ viewport: { width: 1480, height: 920 } });
+function trackBrowserErrors(page) {
   page.on('pageerror', (err) => errors.push(`PAGEERROR: ${err.message}`));
   page.on('console', (msg) => {
     if (msg.type() === 'error') errors.push(`CONSOLE_ERROR: ${msg.text()}`);
@@ -34,6 +33,223 @@ try {
       warnings.push(`CANVAS_WARN: ${msg.text()}`);
     }
   });
+}
+
+async function exerciseLaunchpad(browser) {
+  const page = await browser.newPage({ viewport: { width: 1280, height: 720 }, reducedMotion: 'reduce' });
+  trackBrowserErrors(page);
+  page.setDefaultTimeout(7000);
+  const ui = (id) => page.getByTestId(id);
+  let workspaceBook;
+  await page.route('**/api/workbench/bootstrap', async (route) => {
+    const response = await route.fetch();
+    const boot = await response.json();
+    boot.projects = [];
+    boot.jobs = [];
+    boot.workspace_sources = { novels: workspaceBook ? [workspaceBook] : [], comics: [] };
+    boot.backends.comfyui.recommended_default = {
+      architecture: 'moss_image', model: 'test-moss.safetensors',
+      clip_name: 'test-clip.safetensors', vae_name: 'test-vae.safetensors', reason: '本机已识别完整 MOSS-Image 环境',
+    };
+    await route.fulfill({ response, json: boot });
+  });
+  await page.goto(BASE_URL, { waitUntil: 'networkidle' });
+  const launch = ui('empty-hero-generate-btn');
+  await launch.waitFor();
+  for (const [width, height] of [[1280, 720], [1440, 900]]) {
+    await page.setViewportSize({ width, height });
+    for (const theme of ['dark', 'light']) {
+      if (await page.locator('html').getAttribute('data-theme') !== theme) await ui('theme-toggle-btn').click();
+      await page.waitForSelector(`html[data-theme="${theme}"]`);
+      const badges = ui('launchpad-capabilities').locator('li');
+      assert.equal(await badges.count(), 3);
+      assert.ok(await badges.evaluateAll((items) => items.every((item) =>
+        getComputedStyle(item).cursor !== 'pointer' && !item.closest('button,a,[role=button]'))));
+      for (const id of ['empty-hero-generate-btn', 'empty-hero-guided-btn', 'welcome-start-tour-btn']) {
+        const metric = await ui(id).evaluate((el) => {
+          const rect = el.getBoundingClientRect();
+          // The decorative rotating ::before is wider than its button. Measure the rendered label.
+          const label = el.querySelector('span');
+          const text = label.getBoundingClientRect();
+          const style = getComputedStyle(label);
+          return { font: parseFloat(style.fontSize), x: rect.left, right: rect.right, bottom: rect.bottom,
+            clipped: text.left < rect.left || text.right > rect.right || text.top < rect.top || text.bottom > rect.bottom
+              || label.scrollWidth > label.clientWidth + 1 || label.scrollHeight > label.clientHeight + 1 };
+        });
+        assert.ok(metric.font >= 13 && !metric.clipped && metric.x >= 0 && metric.right <= width && metric.bottom <= height,
+          `${id} ${theme} ${width}: ${JSON.stringify(metric)}`);
+      }
+      assert.ok(await ui('welcome-starter-stories').locator('p').evaluateAll((cards) =>
+        cards.length >= 3 && cards.every((p) => parseFloat(getComputedStyle(p).fontSize) >= 13)));
+    }
+  }
+  await launch.click();
+  await ui('wizard-easy-advanced-toggle').click();
+  assert.equal(await ui('wizard-architecture-select').inputValue(), 'moss_image');
+  assert.equal(await ui('wizard-model-select').inputValue(), 'test-moss.safetensors');
+  assert.match(await ui('wizard-engine-recommendation').innerText(), /本机已识别完整/);
+  await ui('wizard-architecture-select').selectOption('anima');
+  const starter = ui('wizard-starter-story-starter_healing_scifi');
+  await starter.click();
+  assert.equal(await ui('wizard-architecture-select').inputValue(), 'anima');
+  const story = ui('wizard-story-textarea');
+  const summary = ui('wizard-story-preview');
+  const sample = await story.inputValue();
+  assert.match(await summary.innerText(), /示例故事/);
+  const file = {
+    name: '青苔与灯塔.txt', mimeType: 'text/plain',
+    buffer: Buffer.from('第一章 风起\n雨夜门铃响了。她摘下了眼镜，慢慢站起身来。她推开木门。\n\n第二章 登塔\n海鸟掠过灯塔。灯光掠过白色的礁石。潮水退了。'),
+  };
+  const upload = page.waitForResponse((res) => res.url().includes('/uploads?category=novel'));
+  await ui('wizard-novel-file').setInputFiles(file);
+  const { inspection } = await (await upload).json();
+  assert.equal(inspection.chapter_count, 2, 'The novel fixture must have two non-empty chapters');
+  workspaceBook = { path: inspection.path, name: file.name };
+  assert.match(await summary.innerText(), /首句 · 雨夜门铃响了/);
+  await summary.getByText(/她推开木门/).waitFor();
+  assert.match(await summary.innerText(), /本地文件 · 青苔与灯塔.txt/);
+  assert.equal(await starter.getAttribute('aria-pressed'), 'false');
+  assert.equal(await ui('wizard-title-input').inputValue(), '青苔与灯塔');
+  assert.ok(!(await story.inputValue()).includes(sample));
+  assert.doesNotMatch(await story.inputValue(), /潮水退了/);
+  await ui('wizard-chapter-end').selectOption('2');
+  await summary.getByText(/潮水退了/).waitFor();
+  assert.match(await summary.innerText(), /第 1–2 章/);
+  const range = await story.inputValue();
+  assert.ok(range.includes('雨夜门铃') && range.includes('潮水退了'));
+  assert.ok((await summary.innerText()).includes(Array.from(range).length + ' 字'));
+  await ui('wizard-chapter-start').selectOption('2');
+  await summary.getByText(/海鸟掠过灯塔|第二章 登塔/).first().waitFor();
+  assert.doesNotMatch(await story.inputValue(), /雨夜门铃/);
+  await page.reload({ waitUntil: 'networkidle' });
+  await launch.click();
+  await starter.click();
+  await page.getByRole('button', { name: file.name }).click();
+  await summary.getByText(/她推开木门/).waitFor();
+  assert.match(await summary.innerText(), /工作区书籍/);
+  assert.equal(await starter.getAttribute('aria-pressed'), 'false');
+  // A delayed chapter response must not undo an explicit edit.
+  let finishPreview;
+  const pendingPreview = new Promise((resolve) => { finishPreview = resolve; });
+  await page.route('**/api/workbench/inspect-source', async (route) => {
+    const response = await route.fetch();
+    await pendingPreview;
+    await route.fulfill({ response });
+  }, { times: 1 });
+  const previewResponse = page.waitForResponse((res) => res.url().endsWith('/inspect-source'));
+  await ui('wizard-chapter-start').selectOption('2');
+  assert.ok(await ui('wizard-launch-btn').isDisabled());
+  await story.fill('开头确认。这里是新正文。结尾确认！');
+  finishPreview();
+  await (await previewResponse).finished();
+  await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  assert.equal(await story.inputValue(), '开头确认。这里是新正文。结尾确认！');
+  assert.match(await summary.innerText(), /手动输入/);
+  assert.match(await summary.innerText(), /开头确认。/);
+  assert.match(await summary.innerText(), /结尾确认！/);
+  assert.equal(await ui('wizard-chapter-start').count(), 0);
+
+  await ui('wizard-mode-comic').click();
+  const layout = ui('wizard-redraw-layout-mode');
+  assert.deepEqual(await layout.locator('option').evaluateAll((options) => options.map((opt) => opt.value)),
+    ['preserve', 'repanel', 'recompose']);
+  assert.equal(await layout.inputValue(), 'preserve');
+  const png = Buffer.from(await page.evaluate(() => document.createElement('canvas').toDataURL().split(',')[1]), 'base64');
+  await ui('wizard-comic-file').setInputFiles([1, 2, 3, 4].map((n) => ({
+    name: `frame-${n}.png`, mimeType: 'image/png', buffer: png,
+  })));
+  const mapping = ui('wizard-page-mapping');
+  await mapping.waitFor();
+  assert.match(await mapping.innerText(), /4 张源图 → 4 页/);
+  await ui('wizard-suggest-repanel').click();
+  const panels = ui('wizard-panels-per-page');
+  assert.deepEqual(await panels.locator('button').allTextContents(), ['2', '3', '4', '5']);
+  assert.match(await mapping.innerText(), /4 张源图 → 1 页 · 4 格\/页/);
+  await layout.selectOption('recompose');
+  await panels.getByRole('button', { name: '3' }).click();
+  assert.match(await mapping.innerText(), /2 页 · 3 格\/页（末页 1 格）/);
+  await ui('wizard-redraw-mode-bw_to_full_color').click();
+  assert.equal(await layout.inputValue(), 'recompose');
+  await layout.selectOption('repanel');
+  await panels.getByRole('button', { name: '4' }).click();
+
+  // Deliberately hold the cancel acknowledgement and exercise the no-page states.
+  const job = { id: 'wave2-progress', status: 'running', stage: 'planning', overall_pct: 8, provider: 'comfyui',
+    title: '长标题与解析进度'.repeat(20), stage_label: '正在解析参考源并规划分镜…', pages: [], logs: [] };
+  let submitted;
+  let releaseCancel;
+  let cancelRequests = 0;
+  const held = new Promise((resolve) => { releaseCancel = resolve; });
+  await page.route('**/api/workbench/jobs', (route) => {
+    submitted = route.request().postDataJSON();
+    return route.fulfill({ status: 202, json: job });
+  });
+  await page.route('**/jobs/wave2-progress/events', (route) => route.fulfill({
+    contentType: 'text/event-stream', body: `retry: 60000\nevent: snapshot\ndata: ${JSON.stringify(job)}\n\n`,
+  }));
+  await page.route('**/jobs/wave2-progress', (route) => route.fulfill({ json: job }));
+  await page.route('**/jobs/wave2-progress/cancel', async (route) => {
+    cancelRequests++;
+    await held;
+    job.status = 'cancelled';
+    await route.fulfill({ json: { status: 'cancelled' } });
+  });
+  await ui('wizard-launch-btn').click();
+  await ui('progress-no-pages').waitFor();
+  assert.equal(submitted.redraw_layout_mode, 'repanel');
+  assert.equal(submitted.panels_per_page, 4);
+  assert.equal(submitted.pages, 1);
+  assert.equal(submitted.page_range, '1-4');
+  assert.equal(submitted.clip_name, 'test-clip.safetensors');
+  assert.equal(submitted.vae_name, 'test-vae.safetensors');
+  const drawer = ui('live-progress-drawer');
+  assert.match(await drawer.innerText(), /正在解析参考源/);
+  assert.doesNotMatch(await drawer.innerText(), /暂无批量绘制任务/);
+  assert.equal(await drawer.locator('h3').getAttribute('title'), job.title);
+  await ui('progress-cancel').click();
+  assert.ok(await ui('progress-cancel').isDisabled());
+  assert.match(await drawer.innerText(), /正在终止任务（等待当前 ComfyUI 步完成）/);
+  releaseCancel();
+  await drawer.getByText('任务已停止', { exact: true }).first().waitFor();
+  assert.equal(cancelRequests, 1);
+  assert.equal(await ui('progress-cancel').count(), 0);
+  // Reuse the real project and vary only the original pagination metadata.
+  await page.unroute('**/api/workbench/bootstrap');
+  const base = '**/api/workbench/projects/' + encodeURIComponent(PROJECT_ID);
+  let origin;
+  await page.route(base, async (route) => {
+    const response = await route.fetch();
+    const detail = await response.json();
+    Object.assign(detail.pages[0], origin);
+    await route.fulfill({ response, json: detail });
+  });
+  await page.route(base + '/pages/1/scene', async (route) => {
+    if (route.request().method() !== 'GET') return route.continue();
+    const response = await route.fetch();
+    const body = await response.json();
+    Object.assign(body.scene, origin, { has_source_page: true, source_page_url: '/art/empty_studio_hero.webp' });
+    await route.fulfill({ response, json: body });
+  });
+  for (const [numbers, expected] of [[[10], '原书 P10 → 工程 P1'], [[1, 2, 3, 4], '原源 #1–#4 → 工程 P1']]) {
+    origin = { source_page_number: numbers[0], source_page_numbers: numbers };
+    await page.goto(BASE_URL + '/?project=' + encodeURIComponent(PROJECT_ID), { waitUntil: 'networkidle' });
+    if (!await ui('rail-pages-drawer-btn').isVisible()) await ui('studio-mode-pro').click();
+    assert.ok((await ui('topbar-page-nav').innerText()).replace(/\s+/g, ' ').includes(expected));
+    if (!await ui('left-pages-drawer').isVisible()) await ui('rail-pages-drawer-btn').click();
+    assert.equal(await ui('page-origin-1').innerText(), expected);
+    await ui('rail-pages-drawer-btn').click();
+    await ui('canvas-source-compare-btn').click();
+    assert.ok((await ui('source-compare-overlay').innerText()).includes(expected));
+    await ui('source-compare-close-btn').click();
+  }
+  await page.close();
+}
+
+const browser = await chromium.launch({ executablePath, headless: true });
+try {
+  await exerciseLaunchpad(browser);
+  const page = await browser.newPage({ viewport: { width: 1480, height: 920 } });
+  trackBrowserErrors(page);
   page.on('request', (req) => {
     if (req.url().includes('/api/workbench/jobs/') && req.url().endsWith('/events')) {
       sseEventRequests += 1;
@@ -177,6 +393,7 @@ try {
     },
     { timeout: 10000 },
   );
+  await page.getByTestId('filmstrip-wall-modal').getByTestId('qa-review-items').waitFor({ timeout: 8000 });
   await page.keyboard.press('Escape');
   await page.waitForTimeout(150);
   if (await page.locator('[data-testid="filmstrip-wall-modal"]').isVisible()) {
@@ -273,6 +490,12 @@ try {
     },
     { timeout: 8000 },
   );
+  for (const card of ['page-qa-health-bar', 'panel-visual-qa-card']) {
+    const review = page.getByTestId(card).getByTestId('qa-review-items');
+    await review.waitFor({ timeout: 8000 });
+    assert.match(await review.innerText(), /待人工抽检项/);
+    assert.doesNotMatch(await page.getByTestId(card).innerText(), /可直接用于发布/);
+  }
   await page.click('[data-testid="open-export-modal-btn"]');
   await page.waitForSelector('[data-testid="export-publish-modal"]', { timeout: 5000 });
   await page.waitForSelector('[data-testid="export-card-animatic-mp4"]', { timeout: 5000 });
@@ -297,7 +520,12 @@ try {
   await page.waitForSelector('[data-testid="animatic-voice-casting-drawer"]', { timeout: 5000 });
   await page.click('[data-testid="export-gflow-drawer-toggle"]');
   await page.waitForSelector('[data-testid="gflow-upgrade-panel"]', { timeout: 5000 });
+  await page.waitForLoadState('networkidle');
+  const quoteResponse = page.waitForResponse((r) => r.url().endsWith('/animatic/beat-gflow-video'), { timeout: 25000 });
   await page.click('[data-testid="gflow-preview-quote-btn"]');
+  const quote = await quoteResponse;
+  assert.equal(quote.request().postDataJSON().confirm_spend, false);
+  assert.ok(quote.ok(), 'Dry-run preview failed: ' + quote.status());
   await page.waitForSelector('[data-testid="gflow-confirm-spend-box"]', { timeout: 25000 });
   await page.click('[data-testid="gflow-cancel-quote-btn"]');
   await page.waitForSelector('[data-testid="export-language-select"]');
@@ -305,6 +533,15 @@ try {
   await page.waitForSelector('[data-testid="export-card-webtoon"]');
   await page.waitForSelector('[data-testid="export-card-cbz"]');
   await page.waitForSelector('[data-testid="export-card-animatic"]');
+  await page.getByTestId('export-language-select').selectOption('en');
+  await page.getByTestId('export-language-warning').waitFor();
+  let exportPrompt = '';
+  page.once('dialog', async (dialog) => { exportPrompt = dialog.message(); await dialog.dismiss(); });
+  await page.getByTestId('export-run-pdf-btn').click();
+  await page.getByTestId('export-run-pdf-btn').waitFor();
+  await page.waitForFunction(() => !document.querySelector('[data-testid="export-run-pdf-btn"]').disabled);
+  assert.match(exportPrompt, /EN 版尚未确认可发布/);
+  await page.getByTestId('export-language-warning').getByRole('button').click();
   await page.click('[data-testid="export-run-all-btn"]');
   await page.waitForSelector('[data-testid="export-download-pdf-link"]', { timeout: 90000 });
   await page.waitForSelector('[data-testid="export-download-webtoon-link"]', { timeout: 15000 });
@@ -387,8 +624,23 @@ try {
   await page.waitForSelector('[data-testid="panel-style-lock-badges"]', { timeout: 5000 });
   await page.click('[data-testid="style-lock-auto-pick-btn"]');
   await page.waitForTimeout(250);
+  await page.route('**/style-coherence-audit', async (route) => {
+    const response = await route.fetch();
+    const audit = await response.json();
+    if (!audit.outliers.length) {
+      audit.outliers = ['P0', 'P1'].map((severity, index) => ({
+        severity, panel_id: 'p1_' + (index + 1), page: 1, drift_sigma: 2, flags: [],
+      }));
+    }
+    await route.fulfill({ response, json: audit });
+  }, { times: 1 });
   await page.click('[data-testid="style-lock-run-audit-btn"]');
   await page.waitForSelector('[data-testid="style-lock-coherence-score"]', { timeout: 10000 });
+  const outliers = await page.getByTestId('style-lock-outliers-list').innerText();
+  assert.doesNotMatch(outliers, /P[012]\s*P\d+/);
+  assert.match(outliers, /高优先|待复核/);
+  assert.match(outliers, /第 1 页/);
+  assert.match(outliers, /格 #\d/);
   await page.click('[data-testid="style-lock-harmonize-apply-btn"]');
   await page.waitForTimeout(300);
   await page.click('[data-testid="style-lock-harmonize-revert-btn"]');
@@ -479,6 +731,8 @@ try {
   await page.click('[data-testid="open-localization-modal-btn"]');
   await page.waitForSelector('[data-testid="localization-modal"]', { timeout: 5000 });
   await page.click('[data-testid="loc-target-en"]');
+  let draftPrompt = '';
+  page.once('dialog', async (dialog) => { draftPrompt = dialog.message(); await dialog.accept(); });
   await page.click('[data-testid="loc-run-translate-btn"]');
   await page.waitForFunction(
     () => {
@@ -487,6 +741,15 @@ try {
     },
     { timeout: 12000 },
   );
+  assert.match(draftPrompt, /未校对/);
+  const quality = page.getByTestId('loc-quality');
+  assert.match(await quality.innerText(), /已填充 [1-9]\d*\/\d+/);
+  assert.match(await quality.innerText(), /已校对 0\/\d+/);
+  assert.equal(await quality.locator('.studio-badge-emerald').count(), 0);
+  assert.match(await page.getByTestId('loc-risk-en').innerText(), /离线草稿/);
+  assert.match(await page.getByTestId('loc-risk-en').innerText(), /离线回退/);
+  const firstTranslation = await page.locator('[data-testid^="loc-row-"]').first().innerText();
+  assert.ok(firstTranslation.includes('离线草稿') && firstTranslation.includes('待审'));
   await page.click('[data-testid="loc-switch-active-zh"]');
   await page.waitForFunction(
     () => {
@@ -495,6 +758,17 @@ try {
     },
     { timeout: 8000 },
   );
+  let switchPrompt = '';
+  page.once('dialog', async (dialog) => { switchPrompt = dialog.message(); await dialog.dismiss(); });
+  await page.getByTestId('loc-switch-active-en').click();
+  assert.match(switchPrompt, /尚未确认可发布/);
+  assert.equal(await page.getByTestId('loc-switch-active-zh').getAttribute('aria-pressed'), 'true');
+  const row = page.locator('[data-testid^="loc-row-"]').first();
+  await row.locator('textarea').fill('The last train leaves at dawn.');
+  await row.getByRole('button', { name: '保存校对' }).click();
+  await row.getByText('人工校对', { exact: true }).waitFor({ timeout: 7000 });
+  assert.match(await quality.innerText(), /已校对 1\//);
+  assert.doesNotMatch(await row.innerText(), /待审/);
   await page.keyboard.press('Escape');
   await page.waitForTimeout(150);
   if (await page.locator('[data-testid="localization-modal"]').isVisible()) {
@@ -690,11 +964,45 @@ try {
   await page.fill('[data-testid="inpaint-steps-input"]', '19');
   await page.fill('[data-testid="inpaint-cfg-input"]', '6');
   await page.click('[data-testid="inpaint-lora-add-btn"]');
+  const firstPaint = page.waitForResponse((r) => r.url().endsWith('/inpaint/run'));
   await page.click('[data-testid="inpaint-submit-btn"]');
   await page.waitForSelector('[data-testid="inpaint-compare-view"]', { timeout: 10000 });
   // UX-V2-R1-05: Compare mode replaces paint toolbar with compare-mode info bar
   await page.waitForSelector('[data-testid="inpaint-compare-toolbar"]');
+  const protection = await page.getByTestId('inpaint-protection-result').innerText();
+  assert.match(protection, /保护区像素偏差: 0/);
+  assert.match(protection, /重绘选区占比 100%/);
+  await page.getByTestId('inpaint-compare-toolbar').getByRole('button', { name: 'A 原图' }).click();
+  await page.getByTestId('inpaint-compare-toolbar').getByRole('button', { name: 'B 重绘' }).click();
+  await page.getByTestId('inpaint-compare-toolbar').getByRole('button', { name: 'A/B 对比' }).click();
+  assert.equal(await page.getByTestId('inpaint-done-btn').innerText(), '应用此次重绘');
+  const applied = await (await firstPaint).json();
   await page.click('[data-testid="inpaint-done-btn"]');
+
+  // Check a real protected area, then discard this second pass back to the applied version.
+  await page.getByTestId('open-inpaint-btn').click();
+  const mask = page.getByTestId('inpaint-mask-canvas');
+  await mask.waitFor();
+  await page.getByTestId('inpaint-tool-rect').click();
+  const box = await mask.boundingBox();
+  await page.mouse.move(box.x + box.width * 0.35, box.y + box.height * 0.35);
+  await page.mouse.down();
+  await page.mouse.move(box.x + box.width * 0.55, box.y + box.height * 0.55, { steps: 5 });
+  await page.mouse.up();
+  await page.getByTestId('inpaint-local-instruction').fill('修正局部表情');
+  await page.getByTestId('inpaint-submit-btn').click();
+  await page.getByTestId('inpaint-protection-result').waitFor({ timeout: 10000 });
+  const partial = await page.getByTestId('inpaint-protection-result').innerText();
+  assert.match(partial, /保护区像素偏差: 0/);
+  const ratio = Number(partial.match(/重绘选区占比 ([\d.]+)%/)?.[1]);
+  assert.ok(ratio > 0 && ratio < 100, partial);
+  const rollback = page.waitForResponse((r) => r.url().endsWith('/rollback'));
+  await page.getByRole('button', { name: '放弃并保留原图' }).click({ timeout: 5000 });
+  const restored = await (await rollback).json();
+  assert.equal(restored.generation_params.active_version, applied.generation_params.active_version);
+  await page.getByTestId('inpaint-brush-toolbar').waitFor();
+  await page.keyboard.press('Escape');
+  await page.getByTestId('inpaint-modal').waitFor({ state: 'hidden' });
 
   // 7. Theme Dark -> Light (verify VRAM pill + MP4 Export card in Light Theme too!) -> Dark
   await page.click('[data-testid="theme-toggle-btn"]');
@@ -712,6 +1020,8 @@ try {
   // Milestone 6: Verify Comic-to-Manga Redraw tab 4 Commercial Modes + Fidelity slider, then return to Novel tab
   await page.click('[data-testid="wizard-mode-comic"]');
   await page.waitForSelector('[data-testid="wizard-redraw-modes-grid"]', { timeout: 4000 });
+  await page.getByTestId('wizard-redraw-layout-mode').selectOption('recompose');
+  await page.getByTestId('wizard-panels-per-page').waitFor();
   await page.waitForSelector('[data-testid="wizard-redraw-mode-webcomic_to_anime_color"]', { timeout: 3000 });
   await page.click('[data-testid="wizard-redraw-mode-bw_to_full_color"]');
   await page.waitForSelector('[data-testid="wizard-redraw-fidelity-slider"]', { timeout: 3000 });
@@ -736,7 +1046,11 @@ try {
   }
   await page.fill('[data-testid="wizard-title-input"]', 'SSE稳定测试');
   await page.fill('[data-testid="wizard-story-textarea"]', '林晓说道：「我们出发吧！」夜晚的星空格外明亮。');
+  const manualPost = page.waitForRequest((req) => req.url().endsWith('/workbench/jobs') && req.method() === 'POST');
   await page.click('[data-testid="wizard-launch-btn"]');
+  const manual = (await manualPost).postDataJSON();
+  assert.equal(manual.story, '林晓说道：「我们出发吧！」夜晚的星空格外明亮。');
+  assert.ok(!manual.source_path && !manual.chapter && !manual.chapter_range);
   await page.waitForSelector('[data-testid="live-progress-drawer"]', { timeout: 10000 });
   // UX-R2-02: Verify LiveProgressDrawer top aligns pixel-exact at 48px below TopBar!
   const drawerBox = await page.locator('[data-testid="live-progress-drawer"]').boundingBox();

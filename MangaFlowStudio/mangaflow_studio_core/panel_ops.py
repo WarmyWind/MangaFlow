@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable
 
 import aiohttp
-from PIL import Image, ImageDraw, ImageFilter
+from PIL import Image, ImageChops, ImageDraw, ImageFilter
 
 from .lettering_export import render_scene_page_image
 from .project_service import (
@@ -96,8 +96,20 @@ def composite_masked_inpaint(
     if mask.size != orig.size:
         mask = mask.resize(orig.size, Image.Resampling.NEAREST)
     if feather_radius > 0:
-        mask = mask.filter(ImageFilter.GaussianBlur(radius=feather_radius))
+        # Feather inward. Gaussian tails must never expand a user's selection.
+        mask = ImageChops.darker(mask, mask.filter(ImageFilter.GaussianBlur(radius=feather_radius)))
     return Image.composite(gen, orig, mask)
+
+
+def _inpaint_metrics(original: Image.Image, result: Image.Image, mask: Image.Image) -> dict[str, float | int]:
+    """Measure the actual RGB difference on every protected pixel, including mask holes."""
+    diff = ImageChops.difference(original, result)
+    selected = mask.point(lambda v: 255 if v else 0)
+    diff.paste((0, 0, 0), mask=selected)
+    return {
+        "outside_mask_max_diff": max(hi for _, hi in diff.getextrema()),
+        "masked_area_ratio": selected.histogram()[255] / (mask.width * mask.height),
+    }
 
 
 def crop_for_masked_inpaint(
@@ -313,6 +325,23 @@ def clean_redraw_source(source: Path) -> bytes:
     return buf.getvalue()
 
 
+def _sparse_manga_source(source: bytes | str) -> bool:
+    """Measure local contrast at a bounded resolution, excluding artificial frame edges."""
+    import numpy as np
+
+    try:
+        with Image.open(io.BytesIO(source) if isinstance(source, bytes) else source) as image:
+            gray = image.convert("L")
+            gray.thumbnail((512, 512), Image.Resampling.LANCZOS)
+    except (OSError, ValueError):
+        return False
+    values = np.asarray(gray, dtype=np.int16)
+    edges = np.zeros(values.shape, dtype=bool)
+    edges[:, 1:] |= np.abs(np.diff(values, axis=1)) > 32
+    edges[1:, :] |= np.abs(np.diff(values, axis=0)) > 32
+    return bool((values < 160).mean() < 0.035 or (edges.mean() < 0.035 and (values > 225).mean() > 0.70))
+
+
 def _build_comfyui_workflow(
     *,
     prompt: str,
@@ -346,6 +375,8 @@ def _build_comfyui_workflow(
     uploaded_moss_refs: list[tuple[Any, ...]] | None = None,
     available_nodes: set[str] | None = None,
     source_panel_path: str = "",
+    source_image_bytes: bytes | None = None,
+    moss_structure_retry: bool = False,
     moss_depth_control_lora: str = "",
     anima_lllite_model: str = "",
     is_monochrome: bool = False,
@@ -485,6 +516,7 @@ def _build_comfyui_workflow(
     w = max(256, int(round(width / align) * align))
     h = max(256, int(round(height / align) * align))
 
+    scaled_source = None
     moss_refs = list(uploaded_moss_refs or [])
     if arch == "moss_image" and moss_refs and moss_edit_backend == "native":
         can_scale = nodes_avail is None or "FluxKontextImageScale" in nodes_avail
@@ -510,7 +542,7 @@ def _build_comfyui_workflow(
                         "crop": "disabled",
                     },
                 }
-                ref_out = [sid, 0]
+                ref_out = scaled_source = [sid, 0]
             elif target_scale_px > 0:
                 sid = f"moss_ref_scale_{r_idx}"
                 wf[sid] = {
@@ -618,6 +650,11 @@ def _build_comfyui_workflow(
             }
             latent_ref = ["16", 0]
         eff_denoise = max(0.05, min(1.0, float(denoise)))
+    elif scaled_source is not None and (moss_structure_retry or _sparse_manga_source(source_image_bytes or source_panel_path)):
+        # Share the exact token grid used by TextEncodeMOSSImageEdit.
+        wf["6"] = {"class_type": "VAEEncode", "inputs": {"pixels": scaled_source, "vae": vae_ref}}
+        latent_ref = ["6", 0]
+        eff_denoise = 0.72 if moss_structure_retry else 0.78
     else:
         latent_cls = "EmptyFlux2LatentImage" if arch == "moss_image" else "EmptyLatentImage"
         wf["6"] = {"class_type": latent_cls, "inputs": {"width": w, "height": h, "batch_size": 1}}
@@ -1535,7 +1572,10 @@ async def run_comfyui_generation(
             # Single-frame & solo-character structural guard for MOSS-Image (t2i full-frame generation)
             if mode == "t2i":
                 scene_env_lock = str(params.get("scene_environment_lock") or "").strip()
-                if scene_env_lock and "CONTINUOUS SCENE & LIGHTING LOCK" not in prompt_text:
+                from mangaflow.director.prompt_compiler import is_avatar_scene
+
+                avatar = is_avatar_scene(prompt_text)
+                if scene_env_lock and not avatar and "CONTINUOUS SCENE & LIGHTING LOCK" not in prompt_text:
                     prompt_text = f"CONTINUOUS SCENE & LIGHTING LOCK: {scene_env_lock}\n\n{prompt_text}"
                 single_guard = (
                     "SINGLE UNDIVIDED FULL-BLEED FRAME: render strictly ONE continuous borderless illustration filling 100% of the canvas edge-to-edge "
@@ -1565,14 +1605,20 @@ async def run_comfyui_generation(
                         for idx_p, (_u, rl, nm, _sc) in enumerate(uploaded_moss_refs, start=1)
                         if rl == "character"
                     )
-                    single_guard += (
-                        f" CHARACTER-TO-PICTURE BINDING ({pic_bindings}): strictly preserve EACH character's exact face, age, hairstyle, hair color, "
-                        "eyewear/headwear, and STRICT COSTUME & SILHOUETTE FIDELITY (COMPLETE canonical outfit: sleeves, vest/waistcoat, apron, skirt cut/length, colors) verbatim from their assigned Picture "
-                        "— NEVER swap traits, hair colors, or garments between Pictures and NEVER invent unshown outfits! "
-                        "MULTI-CHARACTER STYLE, COSTUME & PROPORTION LOCK: render ALL characters in the EXACT SAME unified delicate hand-drawn anime watercolor "
-                        "line weight, skin shading, and warm paper texture; strictly preserve each character's own eye color without cross-character color bleed; "
-                        "strictly maintain natural slender 6.5-to-7.5-head anime body proportions (NO chibi, NO oversized head, NO squished torso)."
-                    )
+                    if avatar:
+                        single_guard += (
+                            f" CHARACTER-TO-PICTURE BINDING ({pic_bindings}): match faces and hairstyle only. "
+                            "Dress each adventurer exclusively in the specified scene costume."
+                        )
+                    else:
+                        single_guard += (
+                            f" CHARACTER-TO-PICTURE BINDING ({pic_bindings}): strictly preserve EACH character's exact face, age, hairstyle, hair color, "
+                            "eyewear/headwear, and STRICT COSTUME & SILHOUETTE FIDELITY (COMPLETE canonical outfit: sleeves, vest/waistcoat, apron, skirt cut/length, colors) verbatim from their assigned Picture "
+                            "— NEVER swap traits, hair colors, or garments between Pictures and NEVER invent unshown outfits! "
+                            "MULTI-CHARACTER STYLE, COSTUME & PROPORTION LOCK: render ALL characters in the EXACT SAME unified delicate hand-drawn anime watercolor "
+                            "line weight, skin shading, and warm paper texture; strictly preserve each character's own eye color without cross-character color bleed; "
+                            "strictly maintain natural slender 6.5-to-7.5-head anime body proportions (NO chibi, NO oversized head, NO squished torso)."
+                        )
                     gaze_dir = str(params.get("gaze_direction") or "looking at another").strip().lower()
                     if gaze_dir != "looking at viewer":
                         single_guard += (
@@ -1700,10 +1746,17 @@ async def run_comfyui_generation(
         uploaded_moss_refs=uploaded_moss_refs,
         available_nodes=moss_nodes,
         source_panel_path=source_path,
+        source_image_bytes=source_image_bytes,
+        moss_structure_retry=bool(params.get("_moss_structure_retry")),
         moss_depth_control_lora=depth_lora,
         anima_lllite_model=lllite,
         is_monochrome=bool(params.get("monochrome")),
     )
+
+    if source_path and mode == "i2i" and architecture == "moss_image":
+        params["_moss_source_edit"] = bool(moss_source_edit_lora)
+        if moss_source_edit_lora:
+            params["denoise"] = wf["7"]["inputs"]["denoise"]
 
     # Automatic VRAM hygiene for heavy MOSS-Image multi-ref workflows (prevents 24GB WDDM shared-VRAM thrash!)
     if architecture == "moss_image":
@@ -2190,6 +2243,8 @@ async def execute_panel_operation(
         before_data_url = _pil_to_data_url(orig_full_img, "PNG")
     if mask_bytes:
         mask_full_img = Image.open(io.BytesIO(mask_bytes)).convert("L")
+        if orig_full_img is not None and mask_full_img.size != orig_full_img.size:
+            mask_full_img = mask_full_img.resize(orig_full_img.size, Image.Resampling.NEAREST)
 
     inpaint_crop_only = bool(payload.get("inpaint_crop_only", False))
     crop_padding = max(0, min(512, int(payload.get("crop_padding") if payload.get("crop_padding") is not None else 64)))
@@ -2384,20 +2439,21 @@ async def execute_panel_operation(
                 )
 
     final_img = Image.open(io.BytesIO(raw_bytes)).convert("RGB")
+    if source_params.get("monochrome", eff_params.get("monochrome", False)):
+        from mangaflow.postprocess.ink_normalize import normalize_monochrome_image
+
+        final_img = normalize_monochrome_image(final_img)
+
+    protection = {}
     if mode == "inpaint" and orig_full_img is not None and mask_full_img is not None:
         if crop_box is not None:
             x0, y0, x1, y1 = crop_box
             resized_crop = final_img.resize((max(1, x1 - x0), max(1, y1 - y0)), Image.Resampling.LANCZOS)
-            pasted = orig_full_img.copy()
-            pasted.paste(resized_crop, (x0, y0))
-            final_img = composite_masked_inpaint(orig_full_img, pasted, mask_full_img, feather_radius=feather)
-        else:
-            final_img = composite_masked_inpaint(orig_full_img, final_img, mask_full_img, feather_radius=feather)
-
-    if source_params.get("monochrome"):
-        from mangaflow.postprocess.ink_normalize import normalize_monochrome_image
-
-        final_img = normalize_monochrome_image(final_img)
+            final_img = orig_full_img.copy()
+            final_img.paste(resized_crop, (x0, y0))
+        # Final pixel operation. Even a global grayscale conversion here would damage the source.
+        final_img = composite_masked_inpaint(orig_full_img, final_img, mask_full_img, feather_radius=feather)
+        protection = _inpaint_metrics(orig_full_img, final_img, mask_full_img)
     atomic_save_image(final_img, out_path, fmt="PNG")
     data_url = _pil_to_data_url(final_img, "PNG")
 
@@ -2505,6 +2561,7 @@ async def execute_panel_operation(
         "width": final_img.width,
         "height": final_img.height,
         "crop_box": list(crop_box) if crop_box else None,
+        **protection,
         "before_data_url": before_data_url,
         "image_data_url": data_url,
         "image_url": out_url,

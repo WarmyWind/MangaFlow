@@ -802,6 +802,8 @@ def get_pipeline_status(projects_dir: Path, project_id: str) -> dict[str, Any]:
                 "progress_pct": int(round(100 * pg_done / max(1, len(panels_out)))) if panels_out else 0,
                 "composed_url": comp_url,
                 "source_page_url": source_page_url,
+                "source_page_number": pg.get("source_page_number"),
+                "source_page_numbers": pg.get("source_page_numbers") or [],
                 "preview_url": f"/api/workbench/projects/{project_id}/pages/{pg_num}/preview?t={int(time.time() * 1000)}",
                 "panels": panels_out,
             }
@@ -1389,6 +1391,7 @@ def run_step_storyboard_plan(
             project_id=project_id,
             title=manifest.title,
             source_inputs=src_list,
+            input_page_numbers=saved_meta.get("source_page_numbers") if cand_sources == manifest.source_pages else None,
             style_preset=manifest.style.preset,
             style_overrides=manifest.style.model_dump(mode="json", exclude={"preset"}),
             redraw_mode=redraw_mode,

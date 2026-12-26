@@ -1,4 +1,6 @@
 import type {
+  RedrawOptions,
+  NovelSelection,
   AnimaticClipsResponse,
   AnimaticExportMp4StartResponse,
   AnimaticMp4ExportRequest,
@@ -268,7 +270,7 @@ export const studioApi = {
       body: JSON.stringify(payload),
     }),
 
-  pipelinePlanStoryboard: (projectId: string, payload: Record<string, unknown>) =>
+  pipelinePlanStoryboard: (projectId: string, payload: Record<string, unknown> & RedrawOptions) =>
     apiJson<{ project_id: string; pipeline_status: PipelineStatusPayload }>(
       `/api/workbench/projects/${encodeURIComponent(projectId)}/pipeline/storyboard/plan`,
       { method: 'POST', body: JSON.stringify(payload) },
@@ -502,7 +504,13 @@ export const studioApi = {
       body: JSON.stringify({ path, kind }),
     }),
 
-  startJob: (payload: Record<string, unknown>) =>
+  previewNovel: (path: string, selection: NovelSelection) =>
+    apiJson<{ story: string }>('/api/workbench/inspect-source', {
+      method: 'POST',
+      body: JSON.stringify({ kind: 'novel', path, preview_excerpt: true, ...selection }),
+    }),
+
+  startJob: (payload: Record<string, unknown> & RedrawOptions) =>
     apiJson<JobState>('/api/workbench/jobs', {
       method: 'POST',
       body: JSON.stringify(payload),

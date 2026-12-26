@@ -1,3 +1,4 @@
+import { QaReviewItems } from './VisualQaPanel';
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
@@ -310,6 +311,12 @@ export const FilmstripWallModal: React.FC<FilmstripWallModalProps> = ({
           </div>
         </div>
 
+        {!!projectQaReport?.unverified_dimensions?.length && (
+          <div className="px-5 py-2 border-b border-studio-border">
+            <QaReviewItems dimensions={projectQaReport.unverified_dimensions} passed={projectQaReport.passed} />
+          </div>
+        )}
+
         {/* Filter Sub-bar */}
         <div className="px-5 py-2 border-b border-studio-border bg-studio-surface/40 flex items-center justify-between gap-2 flex-wrap shrink-0">
           <LiquidTabs<'all' | 'flagged' | 'clean'>
@@ -460,7 +467,7 @@ export const FilmstripWallModal: React.FC<FilmstripWallModalProps> = ({
                         ) : pg.score !== null ? (
                           <span className="studio-emerald-text font-medium flex items-center gap-0.5">
                             <ShieldCheck className="w-3 h-3" />
-                            <span>健康</span>
+                            <span>无待修项</span>
                           </span>
                         ) : null}
                       </div>

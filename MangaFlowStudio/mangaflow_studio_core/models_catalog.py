@@ -149,6 +149,29 @@ def normalize_lora_item(raw_name: str) -> dict[str, Any]:
     }
 
 
+def _recommended_default(catalog: dict[str, Any]) -> dict[str, Any]:
+    """Recommend a runnable preset without changing any saved user selection."""
+    online = bool(catalog.get("online"))
+
+    def match(field: str, pattern: str) -> str:
+        return next((name for name in catalog.get(field) or []
+                     if re.search(pattern, re.split(r"[/\\]", name)[-1], re.I)), "")
+
+    model = match("unets", r"^moss[-_ ]?image(?:[-_. ]|$)")
+    clip = match("clips", r"qwen[-_ ]?3[._-]?5[-_ ]?9b")
+    vae = match("vaes", r"flux[-_ ]?2[-_ ]?vae")
+    if online and model and clip and vae:
+        return {
+            "architecture": "moss_image", "model": model, "clip_name": clip, "vae_name": vae,
+            "reason": "本机 ComfyUI 已识别 MOSS-Image、Qwen3.5 9B 和 Flux2 VAE，适合长文本与多角色构图。",
+        }
+    return {
+        "architecture": "anima",
+        "reason": ("未检测到完整的 MOSS-Image 模型、文本编码器和 VAE，保留原默认引擎。"
+                   if online else "ComfyUI 未连接，暂时保留原默认引擎。"),
+    }
+
+
 async def fetch_comfyui_catalog(
     session: aiohttp.ClientSession,
     comfy_url: str,
@@ -186,6 +209,7 @@ async def fetch_comfyui_catalog(
                         "free_gb": round(float(d0.get("vram_free", 0)) / (1024**3), 2),
                     }
     except Exception:
+        result["recommended_default"] = _recommended_default(result)
         return result
 
     node_queries = {
@@ -231,6 +255,7 @@ async def fetch_comfyui_catalog(
             pass
 
     result["lora_items"] = [normalize_lora_item(raw_name) for raw_name in result["loras"]]
+    result["recommended_default"] = _recommended_default(result)
     return result
 
 
@@ -359,6 +384,7 @@ def get_backend_capabilities(comfy_catalog: dict[str, Any]) -> dict[str, Any]:
             "id": "comfyui",
             "name": "本地 / RunPod ComfyUI",
             "online": bool(comfy_catalog.get("online")),
+            "recommended_default": _recommended_default(comfy_catalog),
             "base_url": comfy_catalog.get("base_url", "http://127.0.0.1:8088"),
             "architectures": COMFYUI_ARCHITECTURES,
             "models": comfy_catalog.get("unets", []) + comfy_catalog.get("checkpoints", []),

@@ -1,6 +1,6 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { confirmLanguageUse, languageReview } from '../utils/languageQuality';
 import {
-  Check,
   CheckCircle2,
   Globe2,
   Languages,
@@ -56,19 +56,24 @@ export const LocalizationModal: React.FC<LocalizationModalProps> = ({
   const [filterPage, setFilterPage] = useState<number | 'all'>(currentPage || 1);
   const [drafts, setDrafts] = useState<Record<string, string>>({});
   const [busyAction, setBusyAction] = useState<string>('');
+  const requestId = useRef(0);
 
   const projectId = project?.id || null;
 
   const loadStatus = useCallback(async () => {
     if (!projectId) return;
+    const request = ++requestId.current;
     setLoading(true);
     try {
       const res = await studioApi.getProjectLocalization(projectId);
-      setStatus(res);
+      if (request === requestId.current) setStatus(res);
+      return res;
     } catch (e) {
+      if (request !== requestId.current) return;
+      setStatus(null);
       onToast(`读取多语翻译状态失败: ${e instanceof Error ? e.message : String(e)}`, 'error');
     } finally {
-      setLoading(false);
+      if (request === requestId.current) setLoading(false);
     }
   }, [onToast, projectId]);
 
@@ -77,7 +82,9 @@ export const LocalizationModal: React.FC<LocalizationModalProps> = ({
     setTargetLang(initialTargetLang === 'zh' ? 'en' : initialTargetLang);
     setFilterPage(currentPage || 1);
     setDrafts({});
+    setStatus(null);
     void loadStatus();
+    return () => { requestId.current++; };
     // Only reset draft state when modal opens or project changes — NOT when parent project metadata refreshes!
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, projectId]);
@@ -107,9 +114,14 @@ export const LocalizationModal: React.FC<LocalizationModalProps> = ({
   const activeLang = (status?.active_language || project.active_language || 'zh') as LocalizationLangCode;
   const availableLangs = status?.available_languages || project.available_languages || ['zh'];
   const coverage = status?.language_coverage || {};
-  const totalBubbles = status?.total_bubbles || 0;
+  const review = languageReview(status, targetLang);
+  const liveReview = languageReview(status, activeLang);
+  const riskTracks = [...new Set([targetLang, activeLang])].map((code) => ({
+    code, ...languageReview(status, code),
+  })).filter((track) => track.fallback || track.warnings.length);
 
   const handleRunTranslate = async () => {
+    if (!window.confirm(`将生成并预览 ${targetLang.toUpperCase()} 译文，可能包含尚未校对的离线草稿。中文原稿会保留，是否继续？`)) return;
     setBusyAction('translate');
     try {
       const pagesArg = scope === 'page' ? [currentPage || 1] : undefined;
@@ -120,15 +132,15 @@ export const LocalizationModal: React.FC<LocalizationModalProps> = ({
         activate: true,
         recompose: true,
       });
-      setDrafts({});
-      await Promise.all([
+      const [fresh] = await Promise.all([
         loadStatus(),
         onLanguageChanged(res.active_language, res.available_languages),
       ]);
-      const modeZh = res.translator_mode === 'llm' ? 'AI 大模型精译' : '离线漫改词库智能编译';
+      const next = languageReview(fresh ?? null, targetLang);
+      const modeZh = next.fallback || res.translator_mode !== 'llm' ? '含离线草稿' : 'AI 翻译';
       onToast(
-        `已完成 ${targetLang.toUpperCase()} 多语翻译重嵌（${modeZh}，共 ${res.translated_count} 条气泡，画布已切换预览）`,
-        'success',
+        `${targetLang.toUpperCase()} 预览 · ${modeZh} · 已校对 ${next.verified}/${next.total}${next.ready ? '' : '，请复核后再发布'}`,
+        next.ready ? 'success' : 'info',
       );
     } catch (e) {
       onToast(`多语翻译失败: ${e instanceof Error ? e.message : String(e)}`, 'error');
@@ -138,13 +150,15 @@ export const LocalizationModal: React.FC<LocalizationModalProps> = ({
   };
 
   const handleSwitchActiveLanguage = async (lang: LocalizationLangCode) => {
+    if (!await confirmLanguageUse(project.id, lang, '预览', status)) return;
     setBusyAction(`switch:${lang}`);
     try {
       const res = await studioApi.setProjectLanguage(project.id, lang, true);
       await loadStatus();
       await onLanguageChanged(res.active_language, res.available_languages);
       const meta = LANG_META_FALLBACK.find((m) => m.code === lang);
-      onToast(`已无损切换全书画布语言至「${meta?.label || lang}」`, 'success');
+      if (lang !== 'zh') setTargetLang(lang);
+      onToast(`已切换至「${meta?.label || lang}」预览，中文原稿已保留`, 'info');
     } catch (e) {
       onToast(`切换语言失败: ${e instanceof Error ? e.message : String(e)}`, 'error');
     } finally {
@@ -153,6 +167,7 @@ export const LocalizationModal: React.FC<LocalizationModalProps> = ({
   };
 
   const handleSaveInlineTranslation = async (pageNum: number, bubbleId: string, lang: string, value: string) => {
+    if (busyAction || !value.trim()) return;
     const key = `${pageNum}:${bubbleId}:${lang}`;
     setBusyAction(`save:${key}`);
     try {
@@ -218,7 +233,7 @@ export const LocalizationModal: React.FC<LocalizationModalProps> = ({
         </div>
 
         {/* Top Controls: Target Language + Scope + Auto-Translate CTA + Instant Track Switcher */}
-        <div className="px-5 py-3 border-b border-studio-border bg-studio-surface/55 space-y-2.5 shrink-0">
+        <div className="px-5 py-3 border-b border-studio-border bg-studio-surface/55 space-y-2.5 shrink-0 max-h-[45vh] overflow-y-auto studio-scroll">
           <div className="flex items-center justify-between gap-3 flex-wrap">
             {/* Target Language Picker */}
             <div className="flex items-center gap-1.5 flex-wrap">
@@ -229,31 +244,27 @@ export const LocalizationModal: React.FC<LocalizationModalProps> = ({
               {LANG_META_FALLBACK.map((lang) => {
                 const isTarget = targetLang === lang.code;
                 const isLive = activeLang === lang.code;
-                const cov = coverage[lang.code] || 0;
+                const track = languageReview(status, lang.code);
                 return (
                   <button
                     key={lang.code}
                     type="button"
                     data-testid={`loc-target-${lang.code}`}
                     onClick={() => setTargetLang(lang.code)}
-                    className={`h-8 px-2.5 rounded-lg border text-xs font-medium flex items-center gap-1.5 transition ${
+                    aria-pressed={isTarget}
+                    disabled={Boolean(busyAction)}
+                    className={`min-h-[48px] px-2.5 py-1 rounded-lg border text-[12px] font-medium flex items-center gap-1.5 transition ${
                       isTarget
                         ? 'bg-indigo-600 border-indigo-500 text-white shadow-sm'
                         : 'bg-studio-panel hover:bg-studio-hover border-studio-border text-studio-text'
                     }`}
                   >
                     <span className="font-bold">{lang.short}</span>
-                    <span>{lang.native}</span>
-                    <span
-                      className={`text-[10px] font-mono px-1 rounded ${
-                        isTarget ? 'bg-white/20 text-white' : 'bg-studio-surface text-studio-muted'
-                      }`}
-                    >
-                      {cov}/{totalBubbles}
+                    <span className="text-left leading-[17px] tabular-nums">
+                      <span className="block">已填充 {track.filled}/{track.total}</span>
+                      <span className="block">已校对 {track.known ? `${track.verified}/${track.total}` : '待确认'}</span>
                     </span>
-                    {isLive && (
-                      <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" title="当前画布激活语言" />
-                    )}
+                    {isLive && <span className="text-[11px]">画布</span>}
                   </button>
                 );
               })}
@@ -288,7 +299,7 @@ export const LocalizationModal: React.FC<LocalizationModalProps> = ({
                 <button
                   type="button"
                   data-testid="loc-run-translate-btn"
-                  disabled={Boolean(busyAction)}
+                  disabled={Boolean(busyAction) || loading}
                   onClick={() => void handleRunTranslate()}
                   className="h-8 px-3.5 rounded-lg bg-gradient-to-r from-indigo-600 to-violet-600 hover:from-indigo-500 hover:to-violet-500 text-white text-xs font-semibold flex items-center gap-1.5 shadow-sm disabled:opacity-50 whitespace-nowrap transition"
                 >
@@ -307,10 +318,30 @@ export const LocalizationModal: React.FC<LocalizationModalProps> = ({
             </div>
           </div>
 
+          {status && (
+            <div data-testid="loc-quality" aria-live="polite" className="flex flex-wrap items-center gap-2 text-[13px]">
+              <strong className="text-studio-text">{targetLang.toUpperCase()} · 全书</strong>
+              <span>已填充 {review.filled}/{review.total}</span>
+              <span>已校对 {review.known ? `${review.verified}/${review.total}` : '待确认'}</span>
+              <span className={`px-2 rounded ${review.ready ? 'studio-badge-emerald' : 'studio-badge-amber'}`}>
+                {review.ready ? '校对完成' : '待校对'}
+              </span>
+            </div>
+          )}
+          {riskTracks.map((track) => (
+            <div key={track.code} data-testid={`loc-risk-${track.code}`} role="status"
+              className="rounded-lg studio-badge-amber px-3 py-2 text-[13px] leading-5">
+              <strong>{track.code.toUpperCase()} · {track.fallback ? '含离线草稿，请人工校对' : '译文待复核'}</strong>
+              <ul className="list-disc pl-5">
+                {track.warnings.map((reason) => <li key={reason}>{reason}</li>)}
+              </ul>
+            </div>
+          ))}
+
           {/* Instant Lossless Active Track Switcher + Page Filter */}
           <div className="flex items-center justify-between gap-2 flex-wrap pt-1 border-t border-studio-border/60">
             <div className="flex items-center gap-1.5 flex-wrap">
-              <span className="text-[11px] text-studio-muted">即时切换画布激活音轨：</span>
+              <span className="text-[12px] text-studio-secondary">画布预览</span>
               {LANG_META_FALLBACK.map((lang) => {
                 const isLive = activeLang === lang.code;
                 const hasTrack = availableLangs.includes(lang.code) || (coverage[lang.code] || 0) > 0;
@@ -319,16 +350,17 @@ export const LocalizationModal: React.FC<LocalizationModalProps> = ({
                     key={lang.code}
                     type="button"
                     data-testid={`loc-switch-active-${lang.code}`}
+                    aria-pressed={isLive}
                     disabled={Boolean(busyAction) || (!hasTrack && lang.code !== 'zh')}
                     onClick={() => void handleSwitchActiveLanguage(lang.code)}
-                    className={`h-6 px-2 rounded-full text-[10.5px] font-semibold flex items-center gap-1 transition disabled:opacity-40 ${
+                    className={`h-8 px-2 rounded-full text-[12px] font-semibold flex items-center gap-1 transition disabled:opacity-40 ${
                       isLive
                         ? 'studio-badge-emerald'
                         : 'bg-studio-panel hover:bg-studio-hover border border-studio-border text-studio-secondary hover:text-studio-text'
                     }`}
                   >
-                    {isLive && <Check className="w-3 h-3" />}
-                    <span>{lang.short} · {lang.label}</span>
+                    <span>{lang.code === 'zh' && !isLive ? '切回中文原稿' : `${lang.short} · ${lang.label}`}</span>
+                    {isLive && <span>{lang.code !== 'zh' && !liveReview.ready ? '草稿预览中' : '预览中'}</span>}
                   </button>
                 );
               })}
@@ -399,6 +431,11 @@ export const LocalizationModal: React.FC<LocalizationModalProps> = ({
                       const curVal = draftKey in drafts ? drafts[draftKey] : savedTarget;
                       const isDirty = draftKey in drafts && drafts[draftKey] !== savedTarget;
                       const isSaving = busyAction === `save:${draftKey}`;
+                      const quality = b.translation_quality?.[targetLang] ?? (targetLang === activeLang ? b : undefined);
+                      const source = quality?.translation_source;
+                      const sourceLabel = !savedTarget ? '未填充' : source === 'manual' ? '人工校对'
+                        : source === 'llm' ? 'AI 翻译' : source === 'offline_fallback' ? '离线草稿' : '来源待核';
+                      const needsReview = isDirty || !savedTarget || quality?.needs_review !== false;
 
                       return (
                         <div
@@ -407,13 +444,15 @@ export const LocalizationModal: React.FC<LocalizationModalProps> = ({
                           className="p-3 grid grid-cols-1 md:grid-cols-12 gap-2.5 items-start"
                         >
                           <div className="md:col-span-5 space-y-1">
-                            <div className="flex items-center gap-1.5 text-[10.5px]">
+                            <div className="flex items-center flex-wrap gap-1.5 text-[12px]">
                               <span className="px-1.5 py-0.5 rounded bg-studio-panel border border-studio-border font-mono text-studio-muted">
                                 {b.panel_id || `P${pg.page}`}
                               </span>
                               <span className="px-1.5 py-0.5 rounded studio-badge-neutral font-medium">
                                 {b.kind}
                               </span>
+                              <span className="text-studio-secondary">{sourceLabel}</span>
+                              {needsReview && <span className="studio-badge-amber px-1.5 rounded">待审</span>}
                               {b.speaker && (
                                 <span className="font-semibold text-studio-text truncate">{b.speaker}</span>
                               )}
@@ -421,6 +460,9 @@ export const LocalizationModal: React.FC<LocalizationModalProps> = ({
                             <div className="rounded-lg bg-studio-panel/75 border border-studio-border px-2.5 py-1.5 text-xs text-studio-secondary leading-relaxed">
                               {origZh || '（空台词）'}
                             </div>
+                            {quality?.warnings?.map((reason) => (
+                              <div key={reason} className="studio-amber-text text-[12px]">{reason}</div>
+                            ))}
                           </div>
 
                           <div className="md:col-span-7 flex items-start gap-2">
@@ -428,6 +470,8 @@ export const LocalizationModal: React.FC<LocalizationModalProps> = ({
                               rows={2}
                               data-testid={`loc-input-${b.id}`}
                               value={curVal}
+                              aria-label={`${b.id} · ${targetLang.toUpperCase()} 译文`}
+                              disabled={Boolean(busyAction)}
                               onChange={(e) =>
                                 setDrafts((prev) => ({ ...prev, [draftKey]: e.target.value }))
                               }
@@ -438,12 +482,12 @@ export const LocalizationModal: React.FC<LocalizationModalProps> = ({
                                 }
                               }}
                               placeholder={`输入或点击上方一键生成 ${targetLang.toUpperCase()} 译文…`}
-                              className="studio-input flex-1 p-2 text-xs leading-relaxed resize-y"
+                              className="studio-input min-w-0 flex-1 p-2 text-[13px] leading-relaxed resize-y"
                             />
                             <button
                               type="button"
                               data-testid={`loc-save-${b.id}`}
-                              disabled={isSaving || (!isDirty && Boolean(savedTarget))}
+                              disabled={Boolean(busyAction) || !curVal.trim() || !needsReview}
                               onClick={() =>
                                 void handleSaveInlineTranslation(pg.page, b.id, targetLang, curVal)
                               }
@@ -455,12 +499,12 @@ export const LocalizationModal: React.FC<LocalizationModalProps> = ({
                             >
                               {isSaving ? (
                                 <Loader2 className="w-3 h-3 animate-spin" />
-                              ) : isDirty ? (
+                              ) : needsReview ? (
                                 <Save className="w-3 h-3" />
                               ) : (
                                 <CheckCircle2 className="w-3 h-3 text-emerald-500" />
                               )}
-                              <span>{isDirty ? '保存' : '已同步'}</span>
+                              <span>{isDirty ? '保存校对' : !savedTarget ? '待填写' : needsReview ? '确认校对' : '已校对'}</span>
                             </button>
                           </div>
                         </div>

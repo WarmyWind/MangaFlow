@@ -498,7 +498,7 @@ def balanced_vertical_max_chars(clean_text: str, max_col_cap: int = 8) -> int:
     (e.g. 10 chars -> 6+4 instead of an overly tall 8+2) without ever exceeding `max_col_cap`.
     """
     cap = max(4, int(max_col_cap))
-    n = len(clean_text.replace("\n", ""))
+    n = sum(_vertical_token_cells(tok) for tok in _tokenize_cjk_atomic(clean_text.replace("\n", "")))
     if n <= cap:
         return cap
     cols_needed = max(2, math.ceil(n / cap))

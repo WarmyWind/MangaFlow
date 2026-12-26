@@ -1,3 +1,4 @@
+import type { RedrawLayoutMode } from '../../types/studio';
 import React, { useEffect, useState } from 'react';
 import {
   AlertTriangle,
@@ -96,7 +97,8 @@ export const StepStoryboardStudio: React.FC<StepStoryboardStudioProps> = ({
   const [pacingMode, setPacingMode] = useState<'auto' | 'balanced' | 'lyrical' | 'action'>('auto');
   const [includeCover, setIncludeCover] = useState<boolean>(false);
   const [redrawMode, setRedrawMode] = useState<string>('auto');
-  const [redrawLayoutMode, setRedrawLayoutMode] = useState<string>('preserve');
+  const [redrawLayoutMode, setRedrawLayoutMode] = useState<RedrawLayoutMode>('preserve');
+  const [panelsPerPage, setPanelsPerPage] = useState(4);
   const [selectedPageNum, setSelectedPageNum] = useState<number>(status.pages[0]?.page || 1);
   const [activePanelId, setActivePanelId] = useState<string>('');
   const [busyKey, setBusyKey] = useState<string>('');
@@ -132,6 +134,7 @@ export const StepStoryboardStudio: React.FC<StepStoryboardStudioProps> = ({
         include_cover: append ? false : includeCover,
         redraw_mode: redrawMode,
         redraw_layout_mode: redrawLayoutMode,
+        panels_per_page: panelsPerPage,
         append,
       });
       await onRefresh();
@@ -275,14 +278,25 @@ export const StepStoryboardStudio: React.FC<StepStoryboardStudioProps> = ({
               <select
                 data-testid="storyboard-layout-mode-select"
                 value={redrawLayoutMode}
-                onChange={(e) => setRedrawLayoutMode(e.target.value)}
+                onChange={(e) => setRedrawLayoutMode(e.target.value as RedrawLayoutMode)}
                 className="studio-select h-8 px-2 text-xs"
                 title="漫画构图版面模式"
               >
                 <option value="preserve">构图：保留原分格</option>
-                <option value="repanel">构图：智能重排分格</option>
-                <option value="recompose">构图：张力构图重构</option>
+                <option value="repanel">构图：多帧重排拼页</option>
+                <option value="recompose">构图：电影感斜切重构</option>
               </select>
+              {redrawLayoutMode !== 'preserve' && (
+                <select
+                  aria-label="每页格数"
+                  data-testid="storyboard-panels-per-page"
+                  value={panelsPerPage}
+                  onChange={(e) => setPanelsPerPage(Number(e.target.value))}
+                  className="studio-select h-8 px-2 text-xs"
+                >
+                  {[2, 3, 4, 5].map((count) => <option key={count} value={count}>{count} 格/页</option>)}
+                </select>
+              )}
             </>
           ) : (
             <>

@@ -1,3 +1,5 @@
+import { confirmLanguageUse, languageReview } from '../utils/languageQuality';
+import type { LocalizationStatusResponse } from '../types/studio';
 import React, { useEffect, useState } from 'react';
 import {
   AlertTriangle,
@@ -49,6 +51,17 @@ export const ExportPublishModal: React.FC<ExportPublishModalProps> = ({
   const [lastResult, setLastResult] = useState<ProjectExportResponse | null>(null);
   const [collectorBundle, setCollectorBundle] = useState<CollectorBundleResponse | null>(null);
   const [errorMsg, setErrorMsg] = useState<string>('');
+  const [localization, setLocalization] = useState<LocalizationStatusResponse | null>(null);
+  useEffect(() => {
+    setLocalization(null);
+    if (!open || !project?.id) return;
+    let stale = false;
+    void studioApi.getProjectLocalization(project.id).then((data) => {
+      if (!stale) setLocalization(data);
+    }).catch(() => { /* Unknown review status still requires confirmation. */ });
+    return () => { stale = true; };
+  }, [open, project?.id, project?.active_language]);
+  const review = languageReview(localization, exportLang);
 
   useEffect(() => {
     if (!open) return;
@@ -75,6 +88,7 @@ export const ExportPublishModal: React.FC<ExportPublishModalProps> = ({
     setBusyFmt(target);
     setErrorMsg('');
     try {
+      if (!await confirmLanguageUse(project.id, exportLang, '导出')) return;
       const res = await studioApi.exportProjectFormats(project.id, {
         format: target,
         formats: target === 'all' ? ['pdf', 'webtoon', 'cbz', 'animatic_html'] : [target],
@@ -112,6 +126,7 @@ export const ExportPublishModal: React.FC<ExportPublishModalProps> = ({
     setBusyFmt('collector_bundle');
     setErrorMsg('');
     try {
+      if (!await confirmLanguageUse(project.id, project.active_language || 'zh', '导出')) return;
       const res = await studioApi.exportCollectorBundle(project.id);
       setCollectorBundle(res);
       playSuccessAura();
@@ -165,7 +180,7 @@ export const ExportPublishModal: React.FC<ExportPublishModalProps> = ({
                 {LANG_META_FALLBACK.map((m) => (
                   <option key={m.code} value={m.code} className="bg-studio-panel text-studio-text">
                     {m.short} · {m.native}
-                    {availableLangs.includes(m.code) ? ' ✓' : ''}
+                    {availableLangs.includes(m.code) ? ' · 已有译轨' : ''}
                   </option>
                 ))}
               </select>
@@ -181,6 +196,20 @@ export const ExportPublishModal: React.FC<ExportPublishModalProps> = ({
             </button>
           </div>
         </div>
+
+        {exportLang !== 'zh' && !review.ready && (
+          <div data-testid="export-language-warning" role="status"
+            className="px-5 py-2 flex items-center justify-between gap-2 studio-badge-amber text-[13px]">
+            <span>
+              {exportLang.toUpperCase()} {review.fallback ? '含离线草稿' : '尚未确认可发布'}
+              {review.known && ` · 已填充 ${review.filled}/${review.total} · 已校对 ${review.verified}/${review.total}`}
+              ，请复核后再导出。
+            </span>
+            <button type="button" className="underline shrink-0 font-semibold" onClick={() => setExportLang('zh')}>
+              切回中文原稿
+            </button>
+          </div>
+        )}
 
         {/* Body */}
         <div className="flex-1 min-h-0 overflow-y-auto studio-scroll p-4 space-y-3">

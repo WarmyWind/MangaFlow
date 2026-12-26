@@ -846,6 +846,18 @@ def _image_file_to_b64_jpeg(path: Path, *, max_side: int = 1024) -> str:
         return base64.b64encode(buf.getvalue()).decode("ascii")
 
 
+_SEMANTIC_DIMENSIONS = {
+    "story_action": "剧情动作贴合度",
+    "hand_anatomy": "精细手部解剖",
+    "costume_details": "服饰道具细节",
+    "pose_repetition": "跨格姿态重复",
+}
+
+
+def _unverified_union(reports: list[dict[str, Any]]) -> list[str]:
+    return list(dict.fromkeys(d for report in reports for d in report["unverified_dimensions"])) if reports else list(_SEMANTIC_DIMENSIONS.values())
+
+
 async def _call_vlm_visual_critic(
     session: aiohttp.ClientSession,
     panel_img_path: Path,
@@ -876,8 +888,13 @@ async def _call_vlm_visual_critic(
         "clean left/right arm & elbow anatomy with ZERO tangled/fused limbs, extra elbows, or disconnected forearms -> `arm_anatomy_error`).\n"
         "  3. `costume_props`: exact outfit silhouette, STRICT same-scene wardrobe & sleeve-length lock (`short-sleeved` vs `long-sleeved` vs `sleeveless` matching BOTH ref sheet AND Previous Same-Location Panel -> `sleeve_outfit_drift`), collar bow vs jewel brooch (`costume_drift`), skirt length, signature watch/glasses/bionic eye, props.\n"
         "  4. `scene_environment` & `artifact_hygiene`: lighting/time-of-day/wall/window/furniture consistency with Previous Same-Location Panel, solid opaque foreground integrity (catch backlit white-clad characters becoming ghostly/semi-transparent with background pillars/beams bleeding through hair or dress -> `foreground_translucency_bleed`), and zero garbled AI pseudo-text.\n"
+        "Check the beat against the depicted action (story_action), individual fingers (hand_anatomy), "
+        "costume and prop details (costume_details), and pose repetition against a previous panel (pose_repetition). "
+        "List only dimensions actually checked with sufficient visible evidence in verified_dimensions. "
+        "Describe findings only, without publication recommendations. "
         "Return STRICT JSON ONLY:\n"
         '{"score": 0-100, "passed": bool, "summary": "...", '
+        '"verified_dimensions": ["..."], '
         '"domain_scores": {"face_head": 0-100, "body_cybernetics": 0-100, "costume_props": 0-100, "scene_environment": 0-100, "artifact_hygiene": 0-100}, '
         '"defects": [{'
         '"domain": "face_head|body_cybernetics|costume_props|scene_environment|artifact_hygiene", '
@@ -1135,6 +1152,13 @@ def _source_comparison(
         except (ValueError, TypeError, OverflowError):
             return {"source_status": "invalid_crop"}
 
+    return compare_source_structure(src, image, panel, kind)
+
+
+def compare_source_structure(
+    src: Image.Image, image: Image.Image, panel: dict[str, Any], kind: str = "crop",
+) -> dict[str, Any]:
+    """Use the same registration and mismatch criteria for batch selection and visual QA."""
     a, b = (np.asarray(im.convert("L").resize((64, 64), Image.Resampling.LANCZOS), dtype=np.float32)
             for im in (src, image))
     if a.std() < 3:
@@ -1984,6 +2008,7 @@ async def inspect_panel_visual_consistency(
             checks.append({"code": code, "status": "measured", "metrics": values})
 
     # Optional existing critic. Fatal signal failures never require a model call.
+    verified_dimensions: set[str] = set()
     vlm_summary = ""
     vlm_score: int | None = None
     vlm_domain_scores: dict[str, int] = {}
@@ -1998,6 +2023,13 @@ async def inspect_panel_visual_consistency(
             prev_panel_path=prev_panel_path,
         )
         inspector_mode = "hybrid_vlm_full_scope"
+        verified = vlm_res.get("verified_dimensions")
+        if isinstance(verified, list) and audit_scope == "full":
+            verified_dimensions = {key for key in _SEMANTIC_DIMENSIONS if key in verified}
+            if not prev_panel_path:
+                verified_dimensions.discard("pose_repetition")
+            if not pnl.get("beat_summary"):
+                verified_dimensions.discard("story_action")
         vlm_summary = str(vlm_res.get("summary") or "").strip()
         if vlm_res.get("score") is not None:
             vlm_score = max(0, min(100, int(round(float(vlm_res["score"])))))
@@ -2055,17 +2087,24 @@ async def inspect_panel_visual_consistency(
     final_score = min(vlm_score, det_score) if vlm_score is not None else det_score
     passed = (final_score >= 82) and not any(d["severity"] == "high" for d in defects)
 
+    unverified = [label for key, label in _SEMANTIC_DIMENSIONS.items() if key not in verified_dimensions]
     if defects:
         ordered = sorted(defects, key=lambda d: d.get("priority", "P2"))
         feedback = "检测到" + "；".join(d["description"] for d in ordered[:5])
     else:
-        feedback = vlm_summary or f"已执行 {sum(c['status'] != 'skipped' for c in checks)} 项检查，所测项目未见显著偏差。"
+        measured_count = sum(c["status"] not in ("skipped", "outside_scope") for c in checks)
+        feedback = f"已执行 {measured_count} 项检查，" + ("已测基础项通过。" if passed else "已测项未达通过分数。")
+        if vlm_summary and not re.search(r"发布|出版|上线|publish", vlm_summary, re.I):
+            feedback += vlm_summary
         if not has_regions:
             feedback += "未标注的五官与肢体细节仍需人工复核。"
         if any(c["status"] == "skipped" for c in checks):
             feedback += "源图未能配准，无法验证重绘保真度。"
         if region_only:
             feedback += "本次仅评估指定局部。"
+
+    if unverified:
+        feedback += "未测维度建议人工抽检，包括" + "、".join(unverified) + "。"
 
     if persist_qa and not region_only:
         pnl["qa_score"] = final_score
@@ -2081,6 +2120,7 @@ async def inspect_panel_visual_consistency(
                     "qa_domain_scores": domain_scores,
                     "qa_defects": defects,
                     "qa_checks": checks,
+                    "qa_unverified_dimensions": unverified,
                     "qa_metrics": {k: v for k, v in metrics.items() if k != "deterministic_checks"},
                 },
             )
@@ -2093,6 +2133,7 @@ async def inspect_panel_visual_consistency(
         "page": pg_num,
         "audit_scope": audit_scope,
         "inspector_mode": inspector_mode,
+        "unverified_dimensions": unverified,
         "passed": passed,
         "score": final_score,
         "health_level": _health_level_for_score(final_score),
@@ -2165,18 +2206,22 @@ async def inspect_page_visual_consistency(
         else:
             agg_domain_scores[dk] = 0
     passed = bool(panel_reports) and all(r["passed"] for r in panel_reports)
+    unverified = _unverified_union(panel_reports)
     if not panel_reports:
         page_summary = f"第 {int(page)} 页暂无已绘制分格，完成生图后可一键运行全页四维质检。"
     elif passed and not all_defects:
-        page_summary = f"第 {int(page)} 页全维度四维质检通过（共 {len(panel_reports)} 格，均分 {avg_score} 分，0 项视觉缺陷）。"
+        page_summary = f"第 {int(page)} 页已测基础项通过（已检 {len(panel_reports)} 格，均分 {avg_score} 分）。"
     else:
         page_summary = (
             f"第 {int(page)} 页检测到 {len(all_defects)} 项视觉偏差（共 {len(panel_reports)} 格，均分 {avg_score} 分），"
             "可在右侧面板针对异常分格一键执行 AI 定向修复。"
         )
+    if unverified and panel_reports:
+        page_summary += "未测维度建议人工抽检。"
     return {
         "project_id": project_id,
         "page": int(page),
+        "unverified_dimensions": unverified,
         "audit_scope": audit_scope,
         "panels_audited": len(panel_reports),
         "passed": passed,
@@ -2672,6 +2717,7 @@ async def inspect_project_visual_consistency(
                     "panels_count": len(panels),
                     "rendered_count": len(rendered_panels),
                     "score": pg_score,
+                    "unverified_dimensions": pg_rep["unverified_dimensions"],
                     "health_level": _health_level_for_score(pg_score),
                     "domain_scores": pg_domains,
                     "defects_count": int(pg_rep.get("total_defects") or 0),
@@ -2690,6 +2736,7 @@ async def inspect_project_visual_consistency(
                     "rendered_count": 0,
                     "score": None,
                     "health_level": "pending",
+                    "unverified_dimensions": list(_SEMANTIC_DIMENSIONS.values()),
                     "domain_scores": None,
                     "defects_count": 0,
                     "page_image_url": page_img_url,
@@ -2709,16 +2756,20 @@ async def inspect_project_visual_consistency(
     if not audited_scores:
         summary = f"全书共 {len(raw_pages)} 页，目前尚无已绘制分格，完成生图后即可运行全书四维视觉质检。"
     elif not flagged_panels:
-        summary = f"全书四维视觉质检通过（已核验 {len(audited_scores)}/{len(raw_pages)} 页，全书均分 {avg_score} 分，0 格待精修）。"
+        summary = f"全书已测基础项通过（已检查 {len(audited_scores)}/{len(raw_pages)} 页，全书均分 {avg_score} 分，0 格待精修）。"
     else:
         summary = (
             f"全书四维视觉质检完成（已核验 {len(audited_scores)}/{len(raw_pages)} 页，均分 {avg_score} 分，"
             f"发现 {len(flagged_panels)} 格存在待修偏差，可一键跳转或整页修复）。"
         )
 
+    unverified = _unverified_union(pages_out)
+    if unverified and audited_scores:
+        summary += "未测维度建议人工抽检。"
     return {
         "project_id": project_id,
         "audit_scope": audit_scope,
+        "unverified_dimensions": unverified,
         "pages_audited": len(audited_scores),
         "total_pages": len(raw_pages),
         "average_score": avg_score,

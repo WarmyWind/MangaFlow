@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import os
 import re
 import time
@@ -11,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 import aiohttp
+from PIL import Image
 
 from .continuity_engine import audit_manifest_continuity, get_continuity_llm_directive
 from .offline_planner import (
@@ -49,7 +51,7 @@ from .project_service import (
 )
 from .scene_store import rebuild_scene_from_manifest
 from .upload_service import resolve_source_path
-from .visual_qa_agent import inspect_panel_visual_consistency
+from .visual_qa_agent import compare_source_structure, inspect_panel_visual_consistency
 from .vram_manager import VramIdleScheduler
 
 
@@ -97,6 +99,57 @@ class WorkbenchJobManager:
         self._tasks: dict[str, asyncio.Task[Any]] = {}
         self._subscribers: dict[str, list[asyncio.Queue[dict[str, Any]]]] = {}
         self.vram_scheduler = VramIdleScheduler()
+
+    async def _render_comfy_panel(
+        self, job_id: str, session: aiohttp.ClientSession, base: str, params: dict[str, Any],
+        source: bytes | None, layout: str, on_progress: Any,
+    ) -> tuple[bytes, int]:
+        """Choose a version in memory before writing the panel, seed or version history."""
+        pid = params["panel_id"]
+        moss = str(params.get("architecture") or "").lower() == "moss_image"
+
+        async def generate(options: dict[str, Any]) -> tuple[bytes, int]:
+            png, seed = await run_comfyui_generation(
+                session, base, options, source_image_bytes=source, on_progress=on_progress,
+            )
+            if moss and options.get("bg_dedetail_enabled") and options.get("mode") != "inpaint":
+                try:
+                    png, meta = await run_comfyui_bg_dedetail(session, base, png, options)
+                    if meta.get("skipped"):
+                        self._log(job_id, f"{pid} 背景降细节已跳过：{meta.get('message') or meta.get('skip_reason')}")
+                    else:
+                        self._log(job_id, f"{pid} 仅背景降细节完成（前景保护 {float(meta.get('fg_ratio') or 0):.1%}，耗时 {meta.get('elapsed_s', 0)}s）")
+                except Exception as exc:
+                    self._log(job_id, f"警告：{pid} 背景降细节失败（保留 Pass 1 原图）：{exc}")
+            return png, seed
+
+        original = await generate(params)
+        if not (moss and source and params.get("_moss_source_edit") and layout != "recompose"):
+            return original
+
+        def measure(png: bytes) -> dict[str, Any]:
+            output = normalize_panel_output(png, params["monochrome"])
+            with Image.open(io.BytesIO(source)) as src, Image.open(io.BytesIO(output)) as image:
+                return compare_source_structure(src, image, {"redraw_layout_mode": layout})
+
+        try:
+            first = measure(original[0])
+            if (first.get("source_status") != "compared" or not first.get("source_mismatch")
+                    or first["source_corr"] >= 0.45 or self.jobs[job_id].get("cancel_requested")):
+                return original
+            score = first["source_corr"]
+            self._log(job_id, f"{pid} source_structure_mismatch，source_corr={score:.4f}，尝试一次 VAEEncode 重绘（denoise=0.72）")
+            retry = {**params, "seed": original[1], "denoise": 0.72, "_moss_structure_retry": True}
+            candidate = await generate(retry)
+            new_score = measure(candidate[0])["source_corr"]
+            improved = new_score > score
+            self._log(job_id, f"{pid} source_corr {score:.4f} → {new_score:.4f}，保留{'重试版' if improved else '首版'}")
+            if improved:
+                params["denoise"] = retry["denoise"]
+                return candidate
+        except Exception as exc:
+            self._log(job_id, f"{pid} 源图对比或重试失败，保留首版：{exc}")
+        return original
 
     def shutdown(self) -> None:
         self.vram_scheduler.cancel()
@@ -671,34 +724,10 @@ class WorkbenchJobManager:
                             source_image_bytes=src_bytes,
                         )
                     else:
-                        raw_png, actual_seed = await run_comfyui_generation(
-                            session,
-                            str(payload.get("comfy_url") or self.comfy_url),
-                            panel_params,
-                            source_image_bytes=src_bytes,
-                            on_progress=_on_step,
+                        raw_png, actual_seed = await self._render_comfy_panel(
+                            job_id, session, str(payload.get("comfy_url") or self.comfy_url),
+                            panel_params, src_bytes, pnl.redraw_layout_mode, _on_step,
                         )
-                        if (
-                            str(panel_params.get("architecture") or "").lower() == "moss_image"
-                            and bool(panel_params.get("bg_dedetail_enabled"))
-                            and str(panel_params.get("mode") or "t2i").lower() != "inpaint"
-                        ):
-                            try:
-                                raw_png, bg_meta = await run_comfyui_bg_dedetail(
-                                    session,
-                                    str(payload.get("comfy_url") or self.comfy_url),
-                                    raw_png,
-                                    panel_params,
-                                )
-                                if bg_meta.get("skipped"):
-                                    self._log(job_id, f"{pnl.id} 背景降细节已跳过：{bg_meta.get('message') or bg_meta.get('skip_reason')}")
-                                else:
-                                    self._log(
-                                        job_id,
-                                        f"{pnl.id} 仅背景降细节完成（前景保护 {float(bg_meta.get('fg_ratio') or 0):.1%}，耗时 {bg_meta.get('elapsed_s', 0)}s）",
-                                    )
-                            except Exception as bg_exc:
-                                self._log(job_id, f"警告：{pnl.id} 背景降细节失败（保留 Pass 1 原图）：{bg_exc}")
 
                     out_img = panels_dir / f"{pnl.id}.png"
                     atomic_write_bytes(out_img, normalize_panel_output(raw_png, panel_params["monochrome"]))
@@ -1492,34 +1521,10 @@ class WorkbenchJobManager:
                             reference_paths=[r["path"] for r in panel_refs if r.get("path")],
                         )
                     else:
-                        raw_png, actual_seed = await run_comfyui_generation(
-                            session,
-                            str(payload.get("comfy_url") or self.comfy_url),
-                            panel_params,
-                            source_image_bytes=src_bytes,
-                            on_progress=_on_step,
+                        raw_png, actual_seed = await self._render_comfy_panel(
+                            job_id, session, str(payload.get("comfy_url") or self.comfy_url),
+                            panel_params, src_bytes, pnl.redraw_layout_mode, _on_step,
                         )
-                        if (
-                            str(panel_params.get("architecture") or "").lower() == "moss_image"
-                            and bool(panel_params.get("bg_dedetail_enabled"))
-                            and str(panel_params.get("mode") or "t2i").lower() != "inpaint"
-                        ):
-                            try:
-                                raw_png, bg_meta = await run_comfyui_bg_dedetail(
-                                    session,
-                                    str(payload.get("comfy_url") or self.comfy_url),
-                                    raw_png,
-                                    panel_params,
-                                )
-                                if bg_meta.get("skipped"):
-                                    self._log(job_id, f"{pnl.id} 背景降细节已跳过：{bg_meta.get('message') or bg_meta.get('skip_reason')}")
-                                else:
-                                    self._log(
-                                        job_id,
-                                        f"{pnl.id} 仅背景降细节完成（前景保护 {float(bg_meta.get('fg_ratio') or 0):.1%}，耗时 {bg_meta.get('elapsed_s', 0)}s）",
-                                    )
-                            except Exception as bg_exc:
-                                self._log(job_id, f"警告：{pnl.id} 背景降细节失败（保留 Pass 1 原图）：{bg_exc}")
 
                     out_img = panels_dir / f"{pnl.id}.png"
                     atomic_write_bytes(out_img, normalize_panel_output(raw_png, panel_params["monochrome"]))

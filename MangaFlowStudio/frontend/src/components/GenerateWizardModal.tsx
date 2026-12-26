@@ -32,6 +32,10 @@ import { LiquidTabs } from './LiquidTabs';
 import { StarterStoriesStrip } from './StarterStoriesStrip';
 import { ANIMA_DEFAULTS, MOSS_IMAGE_DEFAULTS } from '../utils/formatters';
 import type {
+  JobState,
+  NovelSelection,
+  RedrawLayoutMode,
+  RedrawOptions,
   BackendCapabilities,
   ComicInspection,
   ComfyArchitecture,
@@ -57,7 +61,7 @@ interface GenerateWizardModalProps {
   initialStarterStory?: StarterStoryItem | null;
   workspaceSources: { novels: WorkspaceSource[]; comics: WorkspaceSource[] };
   onClose: () => void;
-  onJobStarted: (jobId: string) => void;
+  onJobStarted: (job: JobState) => void;
 }
 
 const COMMERCIAL_REDRAW_MODES: {
@@ -163,6 +167,36 @@ function styleVisualMeta(style: StylePreset): {
   }
 }
 
+function selectedChapters(start: string, end: string): NovelSelection {
+  if (!start) return {};
+  return Number(end) > Number(start) ? { chapter_range: `${start}-${end}` } : { chapter: Number(start) };
+}
+
+function StoryPreview({ story, source, pending }: { story: string; source: string; pending: boolean }) {
+  const text = story.trim();
+  // Chapter titles are part of the submitted text, but the preview should show the prose.
+  const prose = text.replace(/^(?:第[零〇一二两三四五六七八九十百千万\d]+[章回卷节]|chapter\s+\d+)[^\n。！？]*\n+/iu, '');
+  const sentences = prose.match(/[^。！？!?\n]+[。！？!?…]*[”」』"]*/gu) ?? [];
+  const first = sentences[0]?.trim();
+  const last = sentences.at(-1)?.trim();
+  return (
+    <div data-testid="wizard-story-preview" aria-live="polite"
+      className="min-w-0 flex-1 text-[13px] leading-5 text-studio-text border-l-2 border-indigo-400 pl-3">
+      <div className="flex items-center gap-2 font-semibold">
+        <span className="shrink-0 studio-accent-text">生效正文</span>
+        <span className="truncate" title={source}>{pending ? '正在读取正文…' : source}</span>
+        <span className="shrink-0 tabular-nums">{Array.from(text).length.toLocaleString('zh-CN')} 字</span>
+      </div>
+      {text ? (
+        <div className="grid grid-cols-2 gap-3 text-studio-secondary">
+          <span className="truncate" title={first}>首句 · {first || text}</span>
+          <span className="truncate" title={last}>尾句 · {last && last.length > 24 ? '…' + last.slice(-24) : last || text}</span>
+        </div>
+      ) : !pending && <span className="text-studio-secondary">请导入小说、选用示例或粘贴正文</span>}
+    </div>
+  );
+}
+
 export const GenerateWizardModal: React.FC<GenerateWizardModalProps> = ({
   open,
   initialMode = 'novel2manga',
@@ -191,6 +225,10 @@ export const GenerateWizardModal: React.FC<GenerateWizardModalProps> = ({
   // Novel state
   const [novelInfo, setNovelInfo] = useState<NovelInspection | null>(null);
   const [chapter, setChapter] = useState<string>('');
+  const [chapterEnd, setChapterEnd] = useState('');
+  const [novelOrigin, setNovelOrigin] = useState('');
+  const [readingNovel, setReadingNovel] = useState(false);
+  const novelRequest = useRef(0);
   const [storyText, setStoryText] = useState('');
   const [pages, setPages] = useState(3);
   const [pacingMode, setPacingMode] = useState<PacingMode>('auto');
@@ -205,7 +243,11 @@ export const GenerateWizardModal: React.FC<GenerateWizardModalProps> = ({
   const [comicPageEnd, setComicPageEnd] = useState<number>(10);
   const [thumbWindowStart, setThumbWindowStart] = useState<number>(1);
   const [rangePickTarget, setRangePickTarget] = useState<'start' | 'end'>('end');
-  const [layoutMode, setLayoutMode] = useState('preserve');
+  const [layoutMode, setLayoutMode] = useState<RedrawLayoutMode>('preserve');
+  const [panelsPerPage, setPanelsPerPage] = useState(4);
+  const sourceCount = comicInfo ? Math.max(0, comicPageEnd - comicPageStart + 1) : 0;
+  const targetPages = layoutMode === 'preserve' ? sourceCount : Math.ceil(sourceCount / panelsPerPage);
+  const looseImages = comicInfo?.kind === 'comic_images' || comicInfo?.format === 'images';
   const [styleRefPaths, setStyleRefPaths] = useState<string[]>([]);
 
   // Style & overrides
@@ -239,24 +281,50 @@ export const GenerateWizardModal: React.FC<GenerateWizardModalProps> = ({
   const comicFileRef = useRef<HTMLInputElement>(null);
   const styleRefInputRef = useRef<HTMLInputElement>(null);
 
-  const applyStarterStory = (st: StarterStoryItem) => {
-    setMode('novel2manga');
-    setSelectedStoryId(st.id);
-    setTitle(st.title);
-    setStoryText(st.story);
+  const recommendation = backends?.comfyui.recommended_default;
+  const engineChosen = useRef(false);
+  const configureEngine = (arch: ComfyArchitecture, preferred?: string) => {
+    setArchitecture(arch);
+    if (arch === 'moss_image' || arch === 'anima') {
+      const defaults = arch === 'moss_image' ? MOSS_IMAGE_DEFAULTS : ANIMA_DEFAULTS;
+      setModel(preferred || defaults.model);
+      setSteps(defaults.steps);
+      setCfg(defaults.cfg);
+      setSamplerName(defaults.sampler_name);
+      setScheduler(defaults.scheduler);
+    } else if (preferred) setModel(preferred);
+  };
+
+  useEffect(() => {
+    if (recommendation && provider === 'comfyui' && !engineChosen.current) {
+      configureEngine(recommendation.architecture, recommendation.model);
+    }
+  }, [recommendation?.architecture, recommendation?.model, provider]);
+
+  const setDirectStory = (text: string, storyId = '') => {
+    novelRequest.current++;
+    setReadingNovel(false);
+    setErrorMsg('');
     setNovelInfo(null);
     setChapter('');
+    setChapterEnd('');
+    setSelectedStoryId(storyId);
+    setStoryText(text);
+  };
+
+  const applyStarterStory = (st: StarterStoryItem) => {
+    setMode('novel2manga');
+    setDirectStory(st.story, st.id);
+    setTitle(st.title);
     if (st.recommended_pages) setPages(st.recommended_pages);
     const catalog = proPresets.length > 0 ? proPresets : BUILTIN_PRO_STYLE_PRESETS;
     const matchedPreset = catalog.find((p) => p.id === st.pro_preset_id);
     if (matchedPreset) {
       setSelectedProPresetId(matchedPreset.id);
       setStyleId(matchedPreset.style_preset);
-      if (matchedPreset.generation_defaults?.architecture) {
-        setArchitecture(matchedPreset.generation_defaults.architecture as ComfyArchitecture);
-      }
-      if (matchedPreset.generation_defaults?.model) {
-        setModel(matchedPreset.generation_defaults.model);
+      const defaults = matchedPreset.generation_defaults;
+      if (!recommendation && !engineChosen.current && provider === 'comfyui' && defaults?.architecture) {
+        configureEngine(defaults.architecture as ComfyArchitecture, defaults.model);
       }
       if (typeof matchedPreset.style_overrides?.enable_pop_out === 'boolean') {
         setEnablePopOut(matchedPreset.style_overrides.enable_pop_out);
@@ -282,66 +350,78 @@ export const GenerateWizardModal: React.FC<GenerateWizardModalProps> = ({
     if (next === 'comfyui') {
       const isLocal = availableModels.includes(model) || /\.(safetensors|ckpt|gguf|pt)$/i.test(model);
       if (!isLocal) {
-        setModel(
-          architecture === 'moss_image'
-            ? MOSS_IMAGE_DEFAULTS.model
-            : availableModels[0] || ANIMA_DEFAULTS.model,
-        );
+        setModel(architecture === recommendation?.architecture && recommendation.model
+          ? recommendation.model
+          : architecture === 'moss_image' ? MOSS_IMAGE_DEFAULTS.model : ANIMA_DEFAULTS.model);
       }
     } else {
       setModel(apiType === 'openai_compat' ? 'gpt-image-1' : 'gemini-3.1-flash-image');
     }
   };
 
-  const handlePickNovel = async () => {
+  // Keep the displayed excerpt and the exact chapter selection used by the job together.
+  const readNovel = async (
+    inspect: () => Promise<NovelInspection>,
+    origin: string,
+    range?: { start: string; end: string },
+  ) => {
+    const request = ++novelRequest.current;
+    setReadingNovel(true);
+    setSelectedStoryId('');
+    setStoryText('');
     setErrorMsg('');
+    if (!range) setNovelInfo(null);
+    try {
+      const info = await inspect();
+      if (request !== novelRequest.current) return;
+      const start = range?.start ?? String(info.chapters[0]?.index ?? '');
+      const end = range?.end ?? start;
+      setNovelInfo(info);
+      setNovelOrigin(origin);
+      setChapter(start);
+      setChapterEnd(end);
+      if (!range) setTitle(info.name.replace(/\.(txt|md)$/i, ''));
+      const { story } = await studioApi.previewNovel(info.path, selectedChapters(start, end));
+      if (request !== novelRequest.current) return;
+      if (!story?.trim()) throw new Error('所选范围没有正文，请重新选择章节。');
+      setStoryText(story);
+    } catch (e) {
+      if (request === novelRequest.current) setErrorMsg(e instanceof Error ? e.message : String(e));
+    } finally {
+      if (request === novelRequest.current) setReadingNovel(false);
+    }
+  };
+
+  const handlePickNovel = async () => {
     if (hasDesktopBridge()) {
       try {
         const res = await pickNovelFileNative();
-        if (res) {
-          setNovelInfo(res);
-          if (!title.trim()) setTitle(res.name.replace(/\.(txt|md)$/i, ''));
-          setChapter(res.chapters.length > 0 ? String(res.chapters[0].index) : '');
-        }
+        if (res) await readNovel(async () => res, '本地文件');
         return;
       } catch {
-        // fallback
+        // Fall back to the browser picker.
       }
     }
     novelFileRef.current?.click();
   };
 
-  const handleNovelUpload = async (files: FileList | null) => {
-    if (!files || files.length === 0) return;
-    setUploading(true);
-    setErrorMsg('');
-    try {
-      const res = await studioApi.uploadFiles(files, 'novel');
-      const insp = res.inspection as NovelInspection;
-      setNovelInfo(insp);
-      if (!title.trim()) setTitle(insp.name.replace(/\.(txt|md)$/i, ''));
-      setChapter(insp.chapters.length > 0 ? String(insp.chapters[0].index) : '');
-    } catch (e) {
-      setErrorMsg(e instanceof Error ? e.message : String(e));
-    } finally {
-      setUploading(false);
-    }
+  const handleNovelUpload = (files: FileList | null) => {
+    const file = files?.[0];
+    if (!file) return;
+    return readNovel(async () => {
+      const { inspection } = await studioApi.uploadFiles([file], 'novel');
+      if (inspection.kind !== 'novel') throw new Error('请上传 TXT 或 Markdown 小说文件。');
+      return { ...inspection, name: file.name };
+    }, '本地文件');
   };
 
-  const handleInspectWorkspaceNovel = async (src: WorkspaceSource) => {
-    setUploading(true);
-    setErrorMsg('');
-    try {
-      const insp = (await studioApi.inspectSource(src.path, 'novel')) as NovelInspection;
-      setNovelInfo(insp);
-      setTitle(src.name.replace(/\.(txt|md)$/i, ''));
-      setChapter(insp.chapters.length > 0 ? String(insp.chapters[0].index) : '');
-    } catch (e) {
-      setErrorMsg(e instanceof Error ? e.message : String(e));
-    } finally {
-      setUploading(false);
-    }
-  };
+  const handleInspectWorkspaceNovel = (src: WorkspaceSource) =>
+    readNovel(async () => await studioApi.inspectSource(src.path, 'novel') as NovelInspection, '工作区书籍');
+
+  const chapterLabel = !chapter ? '全文前段' : chapter === chapterEnd
+    ? `第 ${chapter} 章` : `第 ${chapter}–${chapterEnd} 章`;
+  const storySource = novelInfo ? `${novelOrigin} · ${novelInfo.name}（${chapterLabel}）`
+    : selectedStoryId ? '示例故事' : '手动输入';
 
   const handlePickComic = async () => {
     setErrorMsg('');
@@ -355,7 +435,6 @@ export const GenerateWizardModal: React.FC<GenerateWizardModalProps> = ({
           setComicPageStart(sDef);
           setComicPageEnd(eDef);
           setThumbWindowStart(sDef);
-          setPages(Math.max(1, eDef - sDef + 1));
           if (!title.trim()) setTitle(`${res.name.replace(/\.[^.]+$/, '')}_重绘`);
         }
         return;
@@ -366,7 +445,7 @@ export const GenerateWizardModal: React.FC<GenerateWizardModalProps> = ({
     comicFileRef.current?.click();
   };
 
-  const handleComicUpload = async (files: FileList | null) => {
+  const handleComicUpload = async (files: FileList | File[] | null) => {
     if (!files || files.length === 0) return;
     setUploading(true);
     setErrorMsg('');
@@ -379,7 +458,6 @@ export const GenerateWizardModal: React.FC<GenerateWizardModalProps> = ({
       setComicPageStart(sDef);
       setComicPageEnd(eDef);
       setThumbWindowStart(sDef);
-      setPages(Math.max(1, eDef - sDef + 1));
       if (!title.trim()) setTitle(`${insp.name.replace(/\.[^.]+$/, '')}_重绘`);
     } catch (e) {
       setErrorMsg(e instanceof Error ? e.message : String(e));
@@ -399,7 +477,6 @@ export const GenerateWizardModal: React.FC<GenerateWizardModalProps> = ({
       setComicPageStart(sDef);
       setComicPageEnd(eDef);
       setThumbWindowStart(sDef);
-      setPages(Math.max(1, eDef - sDef + 1));
       setTitle(`${src.name.replace(/\.[^.]+$/, '').replace(/\s*\(.+\)$/, '')}_重绘`);
     } catch (e) {
       setErrorMsg(e instanceof Error ? e.message : String(e));
@@ -445,7 +522,7 @@ export const GenerateWizardModal: React.FC<GenerateWizardModalProps> = ({
 
   const handleSubmit = async () => {
     setErrorMsg('');
-    if (mode === 'novel2manga' && !novelInfo?.path && !storyText.trim()) {
+    if (mode === 'novel2manga' && !storyText.trim()) {
       setErrorMsg('请先拖入或选择参考小说文件，或在文本框中输入故事内容。');
       return;
     }
@@ -456,7 +533,7 @@ export const GenerateWizardModal: React.FC<GenerateWizardModalProps> = ({
 
     setSubmitting(true);
     try {
-      const payload: Record<string, unknown> = {
+      const payload: Record<string, unknown> & RedrawOptions = {
         mode,
         title: title.trim() || (mode === 'novel2manga' ? '小说漫改新作' : '漫画重绘新作'),
         pages,
@@ -469,6 +546,9 @@ export const GenerateWizardModal: React.FC<GenerateWizardModalProps> = ({
         },
         provider,
         architecture: provider === 'comfyui' ? architecture : provider,
+        ...(provider === 'comfyui' && recommendation?.architecture === architecture && {
+          clip_name: recommendation.clip_name, vae_name: recommendation.vae_name,
+        }),
         model:
           provider === 'external_api' && /\.(safetensors|ckpt)$/i.test(model)
             ? apiType === 'nano_banana'
@@ -486,9 +566,12 @@ export const GenerateWizardModal: React.FC<GenerateWizardModalProps> = ({
       };
 
       if (mode === 'novel2manga') {
-        if (novelInfo?.path) payload.source_path = novelInfo.path;
-        if (chapter) payload.chapter = parseInt(chapter, 10);
-        if (storyText.trim()) payload.story = storyText.trim();
+        if (novelInfo) {
+          payload.source_path = novelInfo.path;
+          Object.assign(payload, selectedChapters(chapter, chapterEnd));
+        } else {
+          payload.story = storyText.trim();
+        }
         payload.pacing_mode = pacingMode;
         payload.cover = includeCover;
         payload.cover_full_color = coverFullColor;
@@ -504,7 +587,8 @@ export const GenerateWizardModal: React.FC<GenerateWizardModalProps> = ({
         payload.page_start = safeStart;
         payload.page_end = safeEnd;
         payload.page_range = `${safeStart}-${safeEnd}`;
-        payload.pages = safeEnd - safeStart + 1;
+        payload.panels_per_page = panelsPerPage;
+        payload.pages = targetPages;
         if (styleRefPaths.length > 0) payload.style_reference_paths = styleRefPaths;
       }
 
@@ -516,7 +600,7 @@ export const GenerateWizardModal: React.FC<GenerateWizardModalProps> = ({
       }
 
       const job = await studioApi.startJob(payload);
-      onJobStarted(job.id);
+      onJobStarted(job);
       onClose();
     } catch (e) {
       setErrorMsg(e instanceof Error ? e.message : String(e));
@@ -554,10 +638,6 @@ export const GenerateWizardModal: React.FC<GenerateWizardModalProps> = ({
               if (m === 'manga2manga') {
                 if (styleId === 'monochrome_seinen' && redrawMode !== 'bw_remaster_hd') {
                   setStyleId('full_color_anime');
-                }
-                if (comicInfo) {
-                  const span = Math.max(1, Math.min(20, comicPageEnd - comicPageStart + 1));
-                  setPages(span);
                 }
               } else {
                 const catalog = proPresets.length > 0 ? proPresets : BUILTIN_PRO_STYLE_PRESETS;
@@ -621,12 +701,15 @@ export const GenerateWizardModal: React.FC<GenerateWizardModalProps> = ({
                   />
                 </div>
                 <div>
-                  <label className="text-[11px] font-semibold text-studio-secondary block mb-1">页数 (1–20)</label>
+                  <label className="text-[12px] font-semibold text-studio-secondary block mb-1">
+                    {mode === 'manga2manga' ? '目标页数（自动）' : '页数 (1–20)'}
+                  </label>
                   <input
+                    readOnly={mode === 'manga2manga'}
                     type="number"
                     min={1}
-                    max={20}
-                    value={pages}
+                    max={mode === 'novel2manga' ? 20 : undefined}
+                    value={mode === 'manga2manga' ? targetPages || '' : pages}
                     onChange={(e) => setPages(Math.max(1, Math.min(20, parseInt(e.target.value, 10) || 2)))}
                     className="studio-input w-full h-9 px-3 text-xs font-mono"
                   />
@@ -636,18 +719,20 @@ export const GenerateWizardModal: React.FC<GenerateWizardModalProps> = ({
               {/* Tactile Drag-and-Drop Dropzone */}
               <input
                 ref={novelFileRef}
+                data-testid="wizard-novel-file"
                 type="file"
                 accept=".txt,.md"
                 className="hidden"
-                onChange={(e) => void handleNovelUpload(e.target.files)}
+                onChange={(e) => { void handleNovelUpload(e.target.files); e.target.value = ''; }}
               />
               <input
                 ref={comicFileRef}
+                data-testid="wizard-comic-file"
                 type="file"
                 multiple
                 accept=".pdf,.mobi,.cbz,.epub,.zip,.png,.jpg,.jpeg,.webp"
                 className="hidden"
-                onChange={(e) => void handleComicUpload(e.target.files)}
+                onChange={(e) => { void handleComicUpload(Array.from(e.target.files || [])); e.target.value = ''; }}
               />
               <input
                 ref={styleRefInputRef}
@@ -673,7 +758,7 @@ export const GenerateWizardModal: React.FC<GenerateWizardModalProps> = ({
                 }`}
               >
                 <div className="w-10 h-10 mx-auto rounded-xl studio-badge-indigo flex items-center justify-center mb-2.5">
-                  {uploading ? (
+                  {uploading || readingNovel ? (
                     <Loader2 className="w-5 h-5 animate-spin" />
                   ) : (
                     <Upload className="w-5 h-5" />
@@ -746,33 +831,53 @@ export const GenerateWizardModal: React.FC<GenerateWizardModalProps> = ({
                         </span>
                       </div>
                       {novelInfo.chapters.length > 0 && (
-                        <select
-                          value={chapter}
-                          onChange={(e) => setChapter(e.target.value)}
-                          className="studio-select w-full h-8 px-2 text-xs"
-                        >
-                          <option value="">全文自动截取前段</option>
-                          {novelInfo.chapters.map((ch) => (
-                            <option key={ch.index} value={ch.index}>
-                              第 {ch.number} 章 · {ch.title} ({ch.char_count}字)
-                            </option>
-                          ))}
-                        </select>
+                        <div className="grid grid-cols-2 gap-2">
+                          <select
+                            aria-label="起始章节"
+                            data-testid="wizard-chapter-start"
+                            value={chapter}
+                            onChange={(e) => {
+                              const start = e.target.value;
+                              void readNovel(async () => novelInfo, novelOrigin, { start, end: start });
+                            }}
+                            className="studio-select w-full h-9 px-2 text-[13px]"
+                          >
+                            <option value="">全文自动截取前段</option>
+                            {novelInfo.chapters.map((ch) => (
+                              <option key={ch.index} value={ch.index}>第 {ch.number} 章 · {ch.title}</option>
+                            ))}
+                          </select>
+                          <select
+                            aria-label="结束章节"
+                            data-testid="wizard-chapter-end"
+                            value={chapterEnd}
+                            disabled={!chapter}
+                            onChange={(e) => void readNovel(async () => novelInfo, novelOrigin, {
+                              start: chapter, end: e.target.value,
+                            })}
+                            className="studio-select w-full h-9 px-2 text-[13px]"
+                          >
+                            {!chapter && <option value="">自动截取</option>}
+                            {novelInfo.chapters.filter((ch) => ch.index >= Number(chapter)).map((ch) => (
+                              <option key={ch.index} value={ch.index}>至第 {ch.number} 章 · {ch.title}</option>
+                            ))}
+                          </select>
+                        </div>
                       )}
                     </div>
                   )}
 
                   <div>
                     <label className="text-[11px] font-medium text-studio-secondary block mb-1">
-                      或直接粘贴小说 / 剧本片段
+                      {novelInfo ? '生效正文（最多 6,000 字，编辑后改用手动输入）' : '直接输入或粘贴小说 / 剧本片段'}
                     </label>
                     <textarea
                       rows={4}
                       data-testid="wizard-story-textarea"
                       value={storyText}
-                      onChange={(e) => setStoryText(e.target.value)}
+                      onChange={(e) => setDirectStory(e.target.value)}
                       placeholder="雨夜的站台上，林晓握紧了怀中的旧怀表。「我们一定还会再见的！」她轻声说道…"
-                      className="studio-input w-full p-2.5 text-xs leading-relaxed resize-y"
+                      className="studio-input w-full p-2.5 text-[13px] leading-relaxed resize-y"
                     />
                   </div>
 
@@ -800,6 +905,51 @@ export const GenerateWizardModal: React.FC<GenerateWizardModalProps> = ({
                 </div>
               ) : (
                 <div className="space-y-3">
+                  <section className="rounded-xl bg-studio-surface/80 border border-studio-border p-3 space-y-2 text-[13px]">
+                    <label className="flex items-center justify-between gap-2 font-medium text-studio-text">
+                      分格排版
+                      <select data-testid="wizard-redraw-layout-mode" value={layoutMode}
+                        onChange={(e) => setLayoutMode(e.target.value as RedrawLayoutMode)}
+                        className="studio-select h-9 px-2 min-w-0">
+                        <option value="preserve">保留原分格</option>
+                        <option value="repanel">多帧重排拼页</option>
+                        <option value="recompose">电影感斜切重构</option>
+                      </select>
+                    </label>
+                    <p className="text-studio-secondary">
+                      {layoutMode === 'preserve' ? '一张源图对应一页，沿用原有分格。'
+                        : layoutMode === 'repanel' ? '按素材顺序拼页，每张源图占一格。' : '按素材顺序拼页，以斜切分格强化镜头动势。'}
+                    </p>
+                    {layoutMode !== 'preserve' && (
+                      <div role="group" aria-label="每页格数" data-testid="wizard-panels-per-page" className="flex items-center gap-2">
+                        每页格数
+                        {[2, 3, 4, 5].map((count) => (
+                          <button key={count} type="button" aria-pressed={panelsPerPage === count}
+                            className={`flex-1 h-9 rounded-lg border font-semibold ${panelsPerPage === count
+                              ? 'studio-badge-indigo' : 'border-studio-border hover:bg-studio-hover text-studio-text'}`}
+                            onClick={() => setPanelsPerPage(count)}>{count}</button>
+                        ))}
+                      </div>
+                    )}
+                    {sourceCount > 0 && (
+                      <div data-testid="wizard-page-mapping" role="status" className="rounded-lg studio-badge-indigo px-3 py-2 font-semibold">
+                        {sourceCount} {looseImages ? '张源图' : '页原书'} → {targetPages} 页
+                        {layoutMode === 'preserve' ? '（保留原分格）' : ` · ${panelsPerPage} 格/页`}
+                        {layoutMode !== 'preserve' && sourceCount % panelsPerPage > 0 && `（末页 ${sourceCount % panelsPerPage} 格）`}
+                      </div>
+                    )}
+                    {layoutMode === 'preserve' && looseImages && sourceCount > 1 && (
+                      <div className="text-studio-secondary">
+                        多张散图若为连续单帧，建议拼成 {Math.ceil(sourceCount / panelsPerPage)} 页
+                        <div className="flex gap-3 mt-1">
+                          <button type="button" data-testid="wizard-suggest-repanel" onClick={() => setLayoutMode('repanel')}
+                            className="studio-accent-text font-semibold hover:underline py-1">多帧重排拼页</button>
+                          <button type="button" onClick={() => setLayoutMode('recompose')}
+                            className="studio-accent-text font-semibold hover:underline py-1">电影感斜切重构</button>
+                        </div>
+                      </div>
+                    )}
+                  </section>
                   {/* Chapter / Page-Range Slicer + Live Original Manga Thumbnail Strip */}
                   {comicInfo && (
                     <div
@@ -819,7 +969,7 @@ export const GenerateWizardModal: React.FC<GenerateWizardModalProps> = ({
                       {/* Page Range Inputs + Quick Chapter Slice Chips */}
                       <div className="flex items-center justify-between gap-2 flex-wrap text-[11px]">
                         <div className="flex items-center gap-1.5">
-                          <span className="text-studio-muted font-medium">重绘页码：</span>
+                          <span className="text-studio-muted font-medium">素材范围：</span>
                           <input
                             type="number"
                             data-testid="wizard-comic-page-start"
@@ -829,12 +979,11 @@ export const GenerateWizardModal: React.FC<GenerateWizardModalProps> = ({
                             onChange={(e) => {
                               const nextS = Math.max(
                                 1,
-                                Math.min(comicInfo.page_count || 1, Number(e.target.value) || 1),
+                                Math.min(comicInfo.page_count || 1, Math.trunc(Number(e.target.value)) || 1),
                               );
                               setComicPageStart(nextS);
                               if (nextS > comicPageEnd) setComicPageEnd(nextS);
                               setThumbWindowStart(nextS);
-                              setPages(Math.max(1, Math.max(nextS, comicPageEnd) - nextS + 1));
                             }}
                             className="studio-input w-14 h-7 px-1.5 text-xs font-mono text-center"
                           />
@@ -848,10 +997,9 @@ export const GenerateWizardModal: React.FC<GenerateWizardModalProps> = ({
                             onChange={(e) => {
                               const nextE = Math.max(
                                 comicPageStart,
-                                Math.min(comicInfo.page_count || 1, Number(e.target.value) || comicPageStart),
+                                Math.min(comicInfo.page_count || 1, Math.trunc(Number(e.target.value)) || comicPageStart),
                               );
                               setComicPageEnd(nextE);
-                              setPages(Math.max(1, nextE - comicPageStart + 1));
                             }}
                             className="studio-input w-14 h-7 px-1.5 text-xs font-mono text-center"
                           />
@@ -873,7 +1021,6 @@ export const GenerateWizardModal: React.FC<GenerateWizardModalProps> = ({
                                 setComicPageStart(q.s);
                                 setComicPageEnd(q.e);
                                 setThumbWindowStart(q.s);
-                                setPages(Math.max(1, q.e - q.s + 1));
                               }}
                               className="h-6 px-2 rounded-md bg-studio-panel hover:bg-studio-hover border border-studio-border text-[10px] font-medium text-studio-secondary hover:text-studio-text"
                             >
@@ -963,15 +1110,12 @@ export const GenerateWizardModal: React.FC<GenerateWizardModalProps> = ({
                                     if (rangePickTarget === 'start') {
                                       setComicPageStart(pg);
                                       if (pg > comicPageEnd) setComicPageEnd(pg);
-                                      setPages(Math.max(1, Math.max(pg, comicPageEnd) - pg + 1));
                                       setRangePickTarget('end');
                                     } else {
                                       if (pg < comicPageStart) {
                                         setComicPageStart(pg);
-                                        setPages(Math.max(1, comicPageEnd - pg + 1));
                                       } else {
                                         setComicPageEnd(pg);
-                                        setPages(Math.max(1, pg - comicPageStart + 1));
                                       }
                                     }
                                   }}
@@ -1027,9 +1171,6 @@ export const GenerateWizardModal: React.FC<GenerateWizardModalProps> = ({
                             onClick={() => {
                               setRedrawMode(rm.id);
                               setRedrawFidelity(rm.fidelityDefault);
-                              if (rm.fidelityDefault >= 70) setLayoutMode('faithful');
-                              else if (rm.fidelityDefault >= 35) setLayoutMode('hybrid');
-                              else setLayoutMode('cinematic');
                             }}
                             className={`rounded-xl border p-2.5 text-left transition active:scale-[0.98] flex flex-col gap-1 ${
                               active
@@ -1062,7 +1203,7 @@ export const GenerateWizardModal: React.FC<GenerateWizardModalProps> = ({
                         <span className="font-mono font-bold studio-accent-text">
                           {redrawFidelity}% ·{' '}
                           {redrawFidelity >= 70
-                            ? '忠实原版分格'
+                            ? '忠实原画'
                             : redrawFidelity >= 35
                               ? '平衡精修'
                               : '导演自由重构'}
@@ -1078,9 +1219,6 @@ export const GenerateWizardModal: React.FC<GenerateWizardModalProps> = ({
                         onChange={(e) => {
                           const v = Number(e.target.value);
                           setRedrawFidelity(v);
-                          if (v >= 70) setLayoutMode('faithful');
-                          else if (v >= 35) setLayoutMode('hybrid');
-                          else setLayoutMode('cinematic');
                         }}
                         className="studio-range w-full"
                       />
@@ -1091,7 +1229,7 @@ export const GenerateWizardModal: React.FC<GenerateWizardModalProps> = ({
                     </div>
 
                     {!isEasy && (backends?.redraw_modes?.length || 0) > 0 && (
-                      <div className="pt-1.5 border-t border-studio-border grid grid-cols-2 gap-2">
+                      <div className="pt-1.5 border-t border-studio-border">
                         <div>
                           <label className="text-[10.5px] font-medium text-studio-secondary block mb-0.5">
                             高级重绘模式
@@ -1113,22 +1251,6 @@ export const GenerateWizardModal: React.FC<GenerateWizardModalProps> = ({
                                   {rm.label}
                                 </option>
                               ))}
-                          </select>
-                        </div>
-                        <div>
-                          <label className="text-[10.5px] font-medium text-studio-secondary block mb-0.5">
-                            分格排版策略
-                          </label>
-                          <select
-                            value={layoutMode}
-                            onChange={(e) => setLayoutMode(e.target.value)}
-                            className="studio-select w-full h-7 px-1.5 text-[11px]"
-                          >
-                            {(backends?.redraw_layout_modes || []).map((lm) => (
-                              <option key={lm.id} value={lm.id}>
-                                {lm.label}
-                              </option>
-                            ))}
                           </select>
                         </div>
                       </div>
@@ -1253,11 +1375,8 @@ export const GenerateWizardModal: React.FC<GenerateWizardModalProps> = ({
                   onSelectPreset={(pr) => {
                     setSelectedProPresetId(pr.id);
                     setStyleId(pr.style_preset);
-                    if (pr.generation_defaults?.architecture) {
-                      setArchitecture(pr.generation_defaults.architecture as ComfyArchitecture);
-                    }
-                    if (pr.generation_defaults?.model) {
-                      setModel(pr.generation_defaults.model);
+                    if (!recommendation && !engineChosen.current && provider === 'comfyui' && pr.generation_defaults?.architecture) {
+                      configureEngine(pr.generation_defaults.architecture as ComfyArchitecture, pr.generation_defaults.model);
                     }
                     if (typeof pr.style_overrides?.enable_pop_out === 'boolean') {
                       setEnablePopOut(pr.style_overrides.enable_pop_out);
@@ -1310,6 +1429,18 @@ export const GenerateWizardModal: React.FC<GenerateWizardModalProps> = ({
                     })}
                   </div>
                 </section>
+              )}
+
+              {provider === 'comfyui' && recommendation && (
+                <div data-testid="wizard-engine-recommendation" className="text-[13px] leading-5 space-y-1">
+                  <div className="flex items-center gap-2 text-studio-text font-semibold">
+                    <span className="studio-badge-indigo rounded-md px-2 py-0.5">推荐</span>
+                    {recommendation.architecture === 'moss_image' ? 'MOSS-Image' : 'Anima'}
+                    {architecture !== recommendation.architecture && <span>· 当前使用 {architecture}</span>}
+                  </div>
+                  <p className="text-studio-secondary">{recommendation.reason}</p>
+                  <p className="truncate text-studio-secondary" title={model}>当前模型 · {model}</p>
+                </div>
               )}
 
               {isEasy && (
@@ -1372,26 +1503,14 @@ export const GenerateWizardModal: React.FC<GenerateWizardModalProps> = ({
                           value={architecture}
                           onChange={(e) => {
                             const nextArch = e.target.value as ComfyArchitecture;
-                            setArchitecture(nextArch);
-                            if (nextArch === 'moss_image') {
-                              setModel(MOSS_IMAGE_DEFAULTS.model);
-                              setSteps(MOSS_IMAGE_DEFAULTS.steps);
-                              setCfg(MOSS_IMAGE_DEFAULTS.cfg);
-                              setSamplerName(MOSS_IMAGE_DEFAULTS.sampler_name);
-                              setScheduler(MOSS_IMAGE_DEFAULTS.scheduler);
-                            } else if (nextArch === 'anima' && model.includes('moss')) {
-                              setModel(ANIMA_DEFAULTS.model);
-                              setSteps(ANIMA_DEFAULTS.steps);
-                              setCfg(ANIMA_DEFAULTS.cfg);
-                              setSamplerName(ANIMA_DEFAULTS.sampler_name);
-                              setScheduler(ANIMA_DEFAULTS.scheduler);
-                            }
+                            engineChosen.current = true;
+                            configureEngine(nextArch, nextArch === recommendation?.architecture ? recommendation.model : undefined);
                           }}
                           className="studio-select w-full h-8 px-2 text-xs"
                         >
                           {architectures.map((arch) => (
                             <option key={arch.id} value={arch.id}>
-                              {arch.label}
+                              {arch.label}{arch.id === recommendation?.architecture ? ' · 推荐' : ''}
                             </option>
                           ))}
                         </select>
@@ -1405,7 +1524,7 @@ export const GenerateWizardModal: React.FC<GenerateWizardModalProps> = ({
                             data-testid="wizard-model-select"
                             value={model}
                             title={model}
-                            onChange={(e) => setModel(e.target.value)}
+                            onChange={(e) => { engineChosen.current = true; setModel(e.target.value); }}
                             className="studio-select w-full h-8 pl-2 pr-7 text-xs font-mono truncate"
                           >
                             {!availableModels.includes(model) && <option value={model}>{model}</option>}
@@ -1419,7 +1538,7 @@ export const GenerateWizardModal: React.FC<GenerateWizardModalProps> = ({
                           <input
                             type="text"
                             value={model}
-                            onChange={(e) => setModel(e.target.value)}
+                            onChange={(e) => { engineChosen.current = true; setModel(e.target.value); }}
                             className="studio-input w-full h-8 px-2 text-xs font-mono"
                           />
                         )}
@@ -1685,11 +1804,15 @@ export const GenerateWizardModal: React.FC<GenerateWizardModalProps> = ({
         </div>
 
         {/* Footer */}
-        <div className="h-14 px-5 border-t border-studio-border flex items-center justify-between shrink-0 bg-studio-panel">
-          <span className="text-[11px] text-studio-muted">
-            生成期间可随时在实时进度面板点击任意已绘制页面进入画布精修。
-          </span>
-          <div className="flex items-center gap-2">
+        <div className="py-3 px-5 border-t border-studio-border flex flex-col sm:flex-row sm:items-center justify-between gap-3 shrink-0 bg-studio-panel">
+          {mode === 'novel2manga' ? (
+            <StoryPreview story={storyText} source={storySource} pending={readingNovel} />
+          ) : (
+            <span className="text-[13px] text-studio-secondary">
+              {sourceCount ? `已选 ${sourceCount} 张源图 → ${targetPages} 页 · ${layoutMode === 'preserve' ? '保留原分格' : panelsPerPage + ' 格/页'}` : '选择素材后可预览拼页结果'}
+            </span>
+          )}
+          <div className="flex items-center gap-2 shrink-0 self-end sm:self-auto">
             <button
               type="button"
               onClick={onClose}
@@ -1700,9 +1823,9 @@ export const GenerateWizardModal: React.FC<GenerateWizardModalProps> = ({
             <button
               type="button"
               data-testid="wizard-launch-btn"
-              disabled={submitting}
+              disabled={submitting || uploading || (mode === 'novel2manga' && (readingNovel || (novelInfo !== null && !storyText.trim())))}
               onClick={() => void handleSubmit()}
-              className="spatial-cta-energy h-9 px-5 rounded-lg bg-gradient-to-r from-indigo-600 to-violet-600 hover:from-indigo-500 hover:to-violet-500 text-white text-xs font-semibold flex items-center gap-1.5 shadow-sm disabled:opacity-50 active:scale-[0.985] transition"
+              className="spatial-cta-energy h-9 px-5 rounded-lg bg-gradient-to-r from-indigo-600 to-violet-600 hover:from-indigo-500 hover:to-violet-500 text-white text-[14px] font-semibold flex items-center gap-1.5 shadow-sm disabled:opacity-50 active:scale-[0.985] transition"
             >
               {submitting ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Sparkles className="w-3.5 h-3.5" />}
               <span>开始一键生成漫画</span>

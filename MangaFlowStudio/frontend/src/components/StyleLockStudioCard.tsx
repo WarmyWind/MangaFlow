@@ -188,7 +188,7 @@ export const StyleLockStudioCard: React.FC<StyleLockStudioCardProps> = ({
       const p0 = res.summary?.p0_count ?? 0;
       const p1 = res.summary?.p1_count ?? 0;
       onToast?.(
-        `全本画风体检完成：一致性 ${Math.round(res.coherence_score)} 分（P0 异常 ${p0} 格 · P1 提示 ${p1} 格）`,
+        `全本画风体检完成：一致性 ${Math.round(res.coherence_score)} 分（高优先 ${p0} 格 · 待复核 ${p1} 格）`,
         p0 > 0 ? 'info' : 'success',
       );
     } catch (e) {
@@ -516,7 +516,7 @@ export const StyleLockStudioCard: React.FC<StyleLockStudioCardProps> = ({
                     </span>
                   </div>
                   <span className="text-[10px] font-mono text-studio-secondary">
-                    P0:{auditReport.summary?.p0_count ?? 0} · P1:{auditReport.summary?.p1_count ?? 0}
+                    高优先 {auditReport.summary?.p0_count ?? 0} · 待复核 {auditReport.summary?.p1_count ?? 0}
                   </span>
                 </div>
 
@@ -552,6 +552,7 @@ export const StyleLockStudioCard: React.FC<StyleLockStudioCardProps> = ({
                     <div className="max-h-[168px] overflow-y-auto studio-scroll space-y-1 pr-0.5">
                       {topOutliers.map((o) => {
                         const isP0 = String(o.severity).toUpperCase() === 'P0';
+                        const panelNumber = /^p\d+_(\d+)$/i.exec(o.panel_id)?.[1];
                         return (
                           <button
                             key={o.panel_id}
@@ -568,16 +569,17 @@ export const StyleLockStudioCard: React.FC<StyleLockStudioCardProps> = ({
                               )}
                             </div>
                             <div className="min-w-0 flex-1 space-y-0.5">
-                              <div className="flex items-center gap-1.5">
+                              <div className="flex flex-wrap items-center gap-1.5">
                                 <span
-                                  className={`px-1 py-0.2 rounded text-[9px] font-bold ${
+                                  className={`px-1 py-0.2 rounded text-[12px] whitespace-nowrap font-bold ${
                                     isP0 ? 'studio-badge-rose' : 'studio-badge-amber'
                                   }`}
                                 >
-                                  {o.severity}
+                                  {isP0 ? '高优先' : '待复核'}
                                 </span>
-                                <span className="text-[11px] font-mono font-semibold text-studio-text">
-                                  P{o.page} · {o.panel_id}
+                                <span className="text-[12px] text-studio-secondary">第 {o.page} 页</span>
+                                <span className="text-[12px] font-semibold text-studio-text" title={o.panel_id}>
+                                  {panelNumber ? `格 #${panelNumber}` : o.panel_id}
                                 </span>
                                 <span className="text-[9.5px] font-mono text-studio-muted ml-auto">
                                   {o.drift_sigma.toFixed(2)}σ

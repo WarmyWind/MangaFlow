@@ -127,6 +127,19 @@ interface PageQaHealthBarProps {
   onRepairFlaggedPanel?: () => void;
 }
 
+export function QaReviewItems({ dimensions, passed }: { dimensions?: string[]; passed?: boolean }) {
+  if (!dimensions?.length) return null;
+  return (
+    <div data-testid="qa-review-items" className="w-full flex flex-wrap items-center gap-x-2 gap-y-1 text-[12px] leading-5">
+      {passed && <strong className="text-studio-text">已测基础项通过（建议抽检未测维度）</strong>}
+      <span className="font-medium text-studio-secondary">待人工抽检项</span>
+      {dimensions.map((item) => (
+        <span key={item} className="rounded-md px-1.5 studio-badge-amber">{item}</span>
+      ))}
+    </div>
+  );
+}
+
 export const PageQaHealthBar: React.FC<PageQaHealthBarProps> = ({
   pageNum,
   totalPages,
@@ -149,7 +162,7 @@ export const PageQaHealthBar: React.FC<PageQaHealthBarProps> = ({
   return (
     <div
       data-testid="page-qa-health-bar"
-      className="px-2.5 xl:px-3 py-1 spatial-glass border-b border-studio-border flex items-center justify-between gap-2 shrink-0 overflow-hidden relative z-10"
+      className="px-2.5 xl:px-3 py-1 spatial-glass border-b border-studio-border flex flex-col gap-1 shrink-0 overflow-hidden relative z-10"
     >
       <span className="sr-only">
         {FOUR_DOMAINS.map((dom) => (
@@ -264,6 +277,7 @@ export const PageQaHealthBar: React.FC<PageQaHealthBarProps> = ({
           </div>
         }
       />
+      <QaReviewItems dimensions={pageReport?.unverified_dimensions} passed={pageReport?.passed} />
     </div>
   );
 };
@@ -278,6 +292,8 @@ interface PanelVisualQaCardProps {
   domainScores?: VisualQaDomainScores | null;
   defects?: VisualQaDefect[];
   summary?: string;
+  unverifiedDimensions?: string[];
+  passed?: boolean | null;
   report?: PanelVisualQaReport | null;
   busyPanelQa: boolean;
   busyPageQa: boolean;
@@ -297,6 +313,8 @@ export const PanelVisualQaCard: React.FC<PanelVisualQaCardProps> = ({
   domainScores,
   defects = [],
   summary,
+  unverifiedDimensions,
+  passed,
   report,
   busyPanelQa,
   busyPageQa,
@@ -318,6 +336,8 @@ export const PanelVisualQaCard: React.FC<PanelVisualQaCardProps> = ({
   const effectiveDomains = report?.domain_scores || domainScores || null;
   const effectiveDefects = report?.defects || defects || [];
   const effectiveSummary = report?.summary || summary || '';
+  const unverified = report?.unverified_dimensions ?? unverifiedDimensions;
+  const measuredPassed = report?.passed ?? passed ?? false;
   const anyBusy = busyPanelQa || busyPageQa || busyRepair;
 
   return (
@@ -365,12 +385,13 @@ export const PanelVisualQaCard: React.FC<PanelVisualQaCardProps> = ({
       </div>
 
       {/* Summary / Defects List */}
-      {effectiveSummary && (
+      {effectiveSummary && (!unverified?.length || !measuredPassed) && (
         <div className="text-[11px] text-studio-secondary leading-relaxed bg-studio-panel/75 rounded-lg px-2.5 py-1.5 border border-studio-border">
           {effectiveSummary}
         </div>
       )}
 
+      <QaReviewItems dimensions={unverified} passed={measuredPassed} />
       {effectiveDefects.length > 0 ? (
         <div data-testid="panel-qa-defects-list" className="space-y-1.5 max-h-36 overflow-y-auto studio-scroll">
           {effectiveDefects.map((def, idx) => (
@@ -400,13 +421,14 @@ export const PanelVisualQaCard: React.FC<PanelVisualQaCardProps> = ({
           ))}
         </div>
       ) : effectiveScore !== null ? (
-        <div className="flex items-center gap-1.5 text-[11px] studio-emerald-text px-1">
-          <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
-          <span>当前分格四维画质健康，可直接用于发布排版！</span>
+        unverified?.length && measuredPassed ? null :
+        <div className="flex items-center gap-1.5 text-[12px] text-studio-secondary px-1">
+          {measuredPassed && <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />}
+          <span>{measuredPassed ? '已测基础项通过' : '请结合原稿复核画面与故事细节'}</span>
         </div>
       ) : (
         <div className="text-[10.5px] text-studio-muted px-0.5">
-          点击下方一键检测面部瞳色、手部关节、服饰道具与同场景光影连续性。
+          检查可测画质项，剧情动作、手部和服饰细节请结合原稿复核。
         </div>
       )}
 

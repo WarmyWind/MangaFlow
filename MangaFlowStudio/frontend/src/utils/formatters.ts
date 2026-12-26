@@ -1,4 +1,21 @@
-import type { ProviderId, StylePreset } from '../types/studio';
+import type { JobState, PageScene, ProviderId, StylePreset } from '../types/studio';
+
+export function isActiveGeneration(job: JobState | null): boolean {
+  return !!job && ['initializing', 'queued', 'parsing', 'planning', 'running', 'cancelling'].includes(job.status);
+}
+
+type PageOrigin = Pick<PageScene, 'source_page_number' | 'source_page_numbers'>;
+
+export function pageMapping(page: number, origin?: PageOrigin) {
+  const numbers = origin?.source_page_numbers?.length
+    ? origin.source_page_numbers
+    : origin?.source_page_number ? [origin.source_page_number] : [];
+  if (!numbers.length || (numbers.length === 1 && numbers[0] === page)) return null;
+  const consecutive = numbers.every((n, i) => n === numbers[0] + i);
+  const source = numbers.length === 1 ? `原书 P${numbers[0]}`
+    : '原源 ' + (consecutive ? `#${numbers[0]}–#${numbers[numbers.length - 1]}` : numbers.map((n) => '#' + n).join('、'));
+  return { source, label: `${source} → 工程 P${page}` };
+}
 
 export const MOSS_IMAGE_DEFAULTS = {
   model: 'moss_image_sft_int8_convrot.safetensors',

@@ -307,6 +307,9 @@ def _build_scene_from_manifest(project_dir: Path, page_num: int) -> dict[str, An
                 b_entry["sfx_scale_y"] = float(t["sfx_scale_y"])
             if isinstance(t.get("translations"), dict):
                 b_entry["translations"] = {str(k): str(v) for k, v in t["translations"].items() if str(v or "").strip()}
+            for field in ("translation_quality", "translation_source", "needs_review"):
+                if t.get(field) is not None:
+                    b_entry[field] = t[field]
             if t.get("original_orientation"):
                 b_entry["original_orientation"] = str(t["original_orientation"])
             bubbles_out.append(b_entry)
@@ -334,6 +337,8 @@ def _build_scene_from_manifest(project_dir: Path, page_num: int) -> dict[str, An
         "updated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
         "project_id": project_dir.name,
         "page": int(page_num),
+        "source_page_number": page_data.get("source_page_number"),
+        "source_page_numbers": page_data.get("source_page_numbers") or [],
         "template_id": str(page_data.get("template_id") or ""),
         "page_mood": str(page_data.get("page_mood") or "present"),
         "active_language": active_lang,
@@ -408,6 +413,8 @@ def load_page_scene(projects_dir: Path, project_id: str, page_num: int, *, refre
                 raw_bw = (pg_data.get("border_width") if pg_data and pg_data.get("border_width") is not None else style.get("border_width"))
                 scene["border_width"] = max(0, min(16, int(raw_bw if raw_bw is not None else 4)))
             if pg_data:
+                scene["source_page_number"] = pg_data.get("source_page_number")
+                scene["source_page_numbers"] = pg_data.get("source_page_numbers") or []
                 if not scene.get("template_id") and pg_data.get("template_id"):
                     scene["template_id"] = str(pg_data["template_id"])
                 if not scene.get("page_mood"):
@@ -532,6 +539,9 @@ def _sync_scene_bubbles_to_manifest(project_dir: Path, page_num: int, scene: dic
             entry["sfx_scale_y"] = float(b["sfx_scale_y"])
         if isinstance(b.get("translations"), dict):
             entry["translations"] = {str(k): str(v) for k, v in b["translations"].items() if str(v or "").strip()}
+        for field in ("translation_quality", "translation_source", "needs_review"):
+            if field in b:
+                entry[field] = b[field]
         if b.get("original_orientation"):
             entry["original_orientation"] = str(b["original_orientation"])
         by_panel.setdefault(pid, []).append((b, entry))
@@ -658,8 +668,9 @@ def rebuild_scene_from_manifest(projects_dir: Path, project_id: str, page_num: i
                         manifest_has_font.add((pid, str(tx.get("text") or "")))
 
     scene = _build_scene_from_manifest(pdir, page_num)
-    scene["active_language"] = prev_active_lang
-    scene["available_languages"] = prev_avail_langs
+    if isinstance(prev, dict):
+        scene["active_language"] = prev_active_lang
+        scene["available_languages"] = prev_avail_langs
     if not scene.get("stickers") and prev_stickers:
         scene["stickers"] = prev_stickers
     for sp in scene.get("panels") or []:
@@ -848,9 +859,16 @@ def update_bubble(
 
     if "text" in patch and patch["text"] is not None:
         act_lang = str(scene.get("active_language") or "zh")
-        tr = target.get("translations")
-        if isinstance(tr, dict):
-            tr[act_lang] = str(patch["text"])
+        if target.get("translations"):
+            # Canvas edits and the translation table must agree on manual provenance.
+            from .localization import _assess_project_track, _record_translation
+
+            value = sanitize_bubble_text(str(patch["text"]), kind=target.get("kind") or "speech")
+            if value != target["translations"].get(act_lang):
+                _record_translation(target, act_lang, value, "manual")
+                manifest = _read_json(_resolve_project_dir(projects_dir, project_id) / "manifest.json") or {}
+                pages = [int(pg.get("page") or 1) for pg in manifest.get("pages") or []]
+                _assess_project_track(projects_dir, project_id, pages, {page_num: scene}, act_lang)
 
     scene = save_page_scene(projects_dir, project_id, page_num, scene)
     return target, scene
@@ -1096,6 +1114,8 @@ def build_canvas_scene_payload(projects_dir: Path, project_id: str, page_num: in
         "revision": int(scene.get("revision") or 1),
         "has_source_page": bool(scene.get("has_source_page")),
         "source_page_url": str(scene.get("source_page_url") or ""),
+        "source_page_number": scene.get("source_page_number"),
+        "source_page_numbers": scene.get("source_page_numbers") or [],
         "canvas_info": {
             "width": int(scene["canvas_width"]),
             "height": int(scene["canvas_height"]),

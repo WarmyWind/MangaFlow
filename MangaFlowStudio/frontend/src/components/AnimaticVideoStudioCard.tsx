@@ -1,3 +1,4 @@
+import { confirmLanguageUse } from '../utils/languageQuality';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Check,
@@ -463,8 +464,9 @@ export const AnimaticVideoStudioCard: React.FC<AnimaticVideoStudioCardProps> = (
   const handleExportMp4 = async () => {
     setRenderBusy(true);
     setRenderError('');
-    setActiveJob(null);
     try {
+      if (!await confirmLanguageUse(project.id, exportLang, '导出')) return;
+      setActiveJob(null);
       const res = await studioApi.exportAnimaticMp4(project.id, {
         render_mode: renderMode,
         auto_pick_hero_panels: autoPickHeroPanels,
@@ -770,7 +772,7 @@ export const AnimaticVideoStudioCard: React.FC<AnimaticVideoStudioCardProps> = (
           >
             {LANG_META_FALLBACK.map((m) => (
               <option key={m.code} value={m.code}>
-                {m.native} ({m.code}){availableLangs.includes(m.code) ? ' ✓' : ''}
+                {m.native} ({m.code}){availableLangs.includes(m.code) ? ' · 已有译轨' : ''}
               </option>
             ))}
           </select>
