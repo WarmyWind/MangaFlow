@@ -13,7 +13,8 @@ __pycache__/
 venv/
 env/
 .pytest_cache/
-.pytest_tmp*/
+.pytest_tmp*
+.uv-cache*
 .mypy_cache/
 .ruff_cache/
 .coverage
@@ -56,7 +57,8 @@ MangaFlowStudio/dist_release/
 /AGENTS.md
 /HANDOFF*.md
 /MangaFlow-Review/
-debug.log
+debug*.log
+*.bak
 
 # --- Secrets, Credentials & Local Overrides ---
 .env

@@ -188,8 +188,9 @@ flowchart LR
 | **🤖 Agent 原生 99 工具总线** | `mangaflow_studio_core/commands.py` 单点注册 **99 个强类型 Pydantic 工具**，原生暴露为 **MCP Stdio Server**、**OpenAI/Gemini Function Calling Schema**、**CLI (`mangaflow-studio-ctl`)** 与 **HTTP/WebSocket API**。当桌面工作台打开时，Agent 的每一次调用自动通过 WebSocket 实时推流至画布（`scene_patch`），关闭工作台则无缝切换纯无头执行。 |
 | **📖 双核心全自动创作管线** | **`novel2manga`**：支持长篇 TXT/MD 自动识别编码与智能分章、商业节奏页数预算、分层角色/场景圣经、`--reuse-bible` 百话连载跨话继承老角色 ID 与参考图。<br/>**`manga2manga`**：纯 Python 解析 PDF/MOBI/CBZ/EPUB/图像目录，内置 8 种重绘模式（`remaster`/`colorize`/`monochrome_ink`/`3d_to_2d`/`2d_to_3d`/`artist_style`/`genre_shift`/`auto`）与 3 种布局策略（`preserve`/`repanel`/`recompose`），工作台内支持 4 大商业重绘快捷模式与实时滑块「对照原漫」。 |
 | **🎛️ 多引擎后端 + 零成本协同** | 原生适配 **本地 ComfyUI `MOSS-Image`**（超长自然语言、原生 JSON/BBox 多主体布局、CharRef v2 + KV-Cache、深度结构锁定与自动去旧气泡）、**本地 ComfyUI `Anima`**（LLLite 线稿锁构图、区域隔离条件、自动在线快训角色微 LoRA）、**SDXL / Flux**、**Google Nano Banana（含 Vertex AI 零 API Key OAuth）**、**OpenAI 兼容 API**，以及**零 API Key 离线渲染队列**（`--plan-only` → `render_queue.json` → 宿主 Agent 生图 → `sync-renders`）。 |
-| **🔒 Style Lock v2 & 4 维视觉质检** | 彻底攻克长篇漫画的画风分裂、黑白串色、AI 烤字/伪气泡、空格退化、原图构图跑偏、性别柔化漂移与白衣逆光半透明穿透：提供 **512px 主画风视觉锚点（自动排除问题格）**、**384px 同场景链式锚定**、**Cast-Subset 角色子集防串人安全门**、**BiRefNet 前景实体核锁**、**0 显存全本画风体检（空白格/串色/烤字/水印/源图结构相关度）**、**可撤销护线 CIELAB 色调统一**与 **4 维闭环视觉质检自愈（失败自动版本回滚）**。 |
-| **🖋️ 出版级写植 & 4 语无损出海** | 内置 **3 套商用免版权 SIL OFL 中文字体**（`寒蝉半圆体` / `霞鹜文楷` / `得意黑`），支持真中文竖排 RTL 与横排、**竖排英文单词/数字原子保护（如 `YaoYao`/`4000`/`HP99` 永不拆断）**、避头点禁则、无缝双遍矢量气泡尾尖、BiRefNet 前景扣像避脸排字、6 种艺术拟声词与 4 种程序化分格特效（速度线/集中线/网点/闪爆），以及 **中 / 英 / 日 / 韩 4 语无损音轨一键翻译与气泡自动重流**。 |
+| **🔒 Style Lock v2 & 自动质量门禁自愈** | 彻底攻克长篇漫画的画风分裂、格内分屏割裂、黑白串色、AI 烤字/伪气泡、原图构图跑偏、独角特写克隆与逆光半透明穿透：自动锁定 **512px 主画风视觉锚点（自动排除问题格/分屏格）** + **384px 同场景链式锚定** + **Cast-Subset 角色子集防串人安全门**；内置 **0 显存全本画风体检 + 双通道 `internal_panel_split` 格内分屏检测**、**可撤销 0 显存商业精修引擎（`commercial_polish.py`：胶片高光滚降 + 护线 CIELAB 调色 + 边缘门控 G 笔锐化，支持工作台一键精修/还原）**，以及默认开启的 **有界零回退自动质量门禁（自动锚定 → 0 显存润色 → 定向局部/整格自愈 + 战报持久化与 SSE 实时推送）**。 |
+| **🎨 商业重绘源图净化管线** | 针对 PDF/MOBI/CBZ 切图内置无损预处理管线（`clean_redraw_source`）：**Step 0 自动裁切外缘白边扫描条**、**无框痕去原画格黑边**、**底色匹配的边角汉化印章无痕清除**、**中性灰黑白气泡擦除（消除棕色/灰雾晕染）**与**白底草稿手绘拟声词（粗笔/空心片假名）零残留清理**，并支持原生 `Moss-Image-Edit` 精绘与本地离线 `WD14Tagger` 可选语义标注。 |
+| **🖋️ 出版级写植 & 4 语无损出海** | 内置 **3 套商用免版权 SIL OFL 中文字体**（`寒蝉半圆体` / `霞鹜文楷` / `得意黑`），支持真中文竖排 RTL 与横排、**后端 Pillow 与前端 Fabric.js v6 画布 1:1 WYSIWYG 原子竖排码保护（如 `PR3-7150`/`RX-78-2`/`v2.0`/`YaoYao`/`4000` 永不拆断）**、**多边形斜切画格安全避眼构图（`frame_art_for_polygon_panel`）**、**怒吼气泡外刺膨胀避脸算法**、避头点禁则、无缝双遍矢量气泡尾尖、6 种艺术拟声词与 4 种程序化分格特效，以及 **中 / 英 / 日 / 韩 4 语无损音轨一键翻译与气泡自动重流**。 |
 | **🎬 零显存真 2.5D 动态漫画** | 遵循 Jump+ 级稀疏动效节奏（精选 15%–22% 高潮主格原地动起来，其余保持静态漫画质感）：**0 GPU 显存** BiRefNet CPU 分层 + 金字塔背景补全 + 4 层景深三明治（背景→后置特效→实体前景→柔光与清晰气泡），支持「破格而出（`frame_break_pop`）」「景深推镜」等 6 种防抖动效；集成 **多角色 Edge 神经配音（中/英/日/韩）**、**6 套内置免版权商用 BGM** 与 **8 种程序化漫画音效**，纯 CPU 导出 `16:9` / `9:16` MP4 + `.srt` + 单文件离线 HTML5 互动漫书。 |
 | **🖥️ 2100 空间工作台 & 显存守卫** | React 19 + Fabric.js v6 + Tauri 2 原生 Windows 11 壳体（深色曜石/浅色瓷釉双主题、`Ctrl+K` 空间指令舱、`Tab` 禅意专注、实体书脊阅读器），内置实时 `nvidia-smi` 显存遥测、空闲自动卸载 ComfyUI 显存与关闭窗口强清显存；支持一键构建**免 Python / 免 Node.js 的独立 Windows `.exe` / `.msi` / 便携版**。 |
 
@@ -379,7 +380,7 @@ uv run --project MangaFlowStudio python MangaFlowStudio/desktop/desktop_app.py
    - 点击任意分格即可在右侧检查器调整镜头情绪芯片（20 枚导演芯片）、单句自然语言精修、涂抹局部重绘（Inpaint）、版本历史对比与一键回滚；
    - 重绘项目点击工具栏 **「对照原漫」** 即可开启光子滑块分屏或并排对比原图；
    - 自由拖拽气泡、切换 3 套内置商用中文字体、切换竖排/横排、添加艺术拟声词/情绪贴纸/速度线特效。
-3. **Style Lock v2 & 四维质检**：在右侧「画风一致性总控」中锁定主画风锚点、运行 **0 显存全本画风体检** 并一键跳转离群格，支持一键护线色调统一与撤销还原。
+3. **Style Lock v2、商业精修与质量门禁战报**：在右侧「画风一致性总控」中锁定主画风锚点、运行 **0 显存全本画风体检** 并一键跳转离群格，支持一键 **商业精修 / 撤销精修**（可逆备份）与持久化 **自动质检自愈战报**（VQA / 画风锁前后对比、锚点与自动修复格清单）。
 4. **动态分格与商业发布中心**：点击顶部 **「发布导出」**，试听 6 首内置商用 BGM 与 8 种漫画音效、微调角色声优，一键导出 **16:9 / 9:16 动态漫画 MP4 + SRT**、**印刷级 PDF**、**手机长条漫 PNG**、**CBZ**、**离线 HTML5 动态漫书**、**1200×1600 宣发海报** 或 **全格式典藏包 `.zip`**。
 
 | 常用快捷键 | 功能 |
@@ -412,13 +413,14 @@ MangaFlow/
 │
 ├── MangaFlowStudio/                # v2.0.0 ("2100 Edition") 商业级空间工作台 & 99 工具总线
 │   ├── mangaflow_studio_core/      # Headless-First Daemon、99 工具总线、MCP Server、CLI、Style Lock v2、
-│   │                               # 4 维视觉 QA、真 2.5D 动态漫画引擎、BGM/SFX 引擎、显存守卫
-│   ├── frontend/                   # React 19 + TypeScript + Tailwind + Fabric.js v6 + spatial2100 光学组件
+│   │                               # commercial_polish 0 显存精修、4 维视觉 QA（含 internal_panel_split）、
+│   │                               # 自动质量门禁自愈、重绘源图净化、真 2.5D 动态漫画引擎、BGM/SFX、显存守卫
+│   ├── frontend/                   # React 19 + TypeScript + Tailwind + Fabric.js v6（1:1 原子竖排 WYSIWYG）+ spatial2100
 │   ├── assets/                     # 3 套商用 SIL OFL 中文字体 + 6 首内置商用 BGM + 8 种漫画音效
 │   ├── src-tauri/                  # Tauri 2 原生 Windows 11 桌面壳体（DWM 标题栏、系统托盘、单实例守护）
 │   ├── desktop/                    # PyInstaller 独立后端打包配置、2100 启动屏与零 Python 冒烟测试
 │   ├── scripts/                    # 一键构建 NSIS .exe / WiX .msi / 便携版与三闸门发布审计脚本
-│   └── tests/                      # 后端 E2E 与 UI 冒烟测试
+│   └── tests/                      # 后端 E2E、R2–R6 商业质检/自愈/排版回归套件（266+ 用例）与 Playwright UI 冒烟测试
 │
 └── docs/                           # 详尽文档与实拍画廊
     ├── AGENT_GUIDE.md              # 首选：AI Agent 直接调用完全指南（MCP + CLI + 99 工具表 + 提示词库）
@@ -441,11 +443,11 @@ MangaFlow/
 ## 🧪 运行自动化测试
 
 ```bash
-# 1) 核心引擎 + 漫画重绘 + Anima/MOSS 单元测试
-uv run --project mangaflow --with pytest pytest -v mangaflow/tests
+# 1) 核心引擎 + 漫画重绘 + MOSS/Anima 单元测试（推荐将缓存写入临时目录保持仓库整洁）
+uv run --project mangaflow --with pytest pytest -q mangaflow/tests -o cache_dir=/tmp/mf_pytest_cache
 
-# 2) MangaFlowStudio 工作台后端与 99 工具四协议回归测试
-uv run --project MangaFlowStudio --with pytest pytest -v MangaFlowStudio/tests/test_studio_e2e.py
+# 2) MangaFlowStudio 全量后端、R2–R6 商业质检/自愈/排版回归与 Playwright UI 冒烟测试
+uv run --project MangaFlowStudio --with pytest pytest -q MangaFlowStudio/tests -o cache_dir=/tmp/mfs_pytest_cache
 ```
 
 ---
