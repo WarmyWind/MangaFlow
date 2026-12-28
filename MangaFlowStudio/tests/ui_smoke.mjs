@@ -667,6 +667,20 @@ try {
   assert.equal(polishRevertJson.reverted, true);
   await page.waitForTimeout(200);
 
+  // R6 WYSIWYG Frontend Vertical Atomic Code Parity (PR3-7150 / RX-78-2 / v2.0 never break across columns!)
+  const verticalParity = await page.evaluate(() => {
+    const fn = window.__mfLayoutVerticalColumns;
+    if (typeof fn !== 'function') return null;
+    return {
+      pr3: fn('PR3-71 50家庭型机器人', 8),
+      rx: fn('型号RX-78-2版本v2.0启动', 8),
+    };
+  });
+  assert.ok(verticalParity, 'Expected __mfLayoutVerticalColumns helper exposed on live canvas');
+  assert.ok(verticalParity.pr3.flat().includes('PR3-7150'), `PR3-7150 split in canvas: ${JSON.stringify(verticalParity.pr3)}`);
+  assert.ok(verticalParity.rx.flat().includes('RX-78-2'), `RX-78-2 split in canvas: ${JSON.stringify(verticalParity.rx)}`);
+  assert.ok(verticalParity.rx.flat().includes('v2.0'), `v2.0 split in canvas: ${JSON.stringify(verticalParity.rx)}`);
+
   await page.locator('[data-testid^="director-chip-"]').first().click();
   await page.click('[data-testid="director-axis-lighting"]');
   await page.locator('[data-testid^="director-chip-"]').first().click();

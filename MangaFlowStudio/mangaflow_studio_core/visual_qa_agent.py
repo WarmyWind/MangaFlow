@@ -30,6 +30,7 @@ import colorsys
 import io
 import json
 import logging
+import math
 import random
 import re
 import time
@@ -3702,11 +3703,49 @@ def evaluate_panel_candidate(
 
     drift_sigma = 0.0
     if fp and eff_anchor_sig:
+        # Mirror `style_lock.audit_project_style_coherence` source-conditioned residual math on faithful
+        # `manga2manga` redraws (`source_status=="compared"` & `source_corr>=0.55`) so halftone-sky redraws
+        # like `opm_mobi/p1_5` don't disagree with the book-level Style Lock audit!
+        src_fp: dict[str, float] | None = None
+        anchor_src_fp: dict[str, float] | None = None
+        if (
+            metrics.get("source_status") == "compared"
+            and not bool(metrics.get("source_mismatch"))
+            and float(metrics.get("source_corr") or 0.0) >= 0.55
+            and pdir.is_dir()
+        ):
+            src_im, _, _ = resolve_panel_source_image(pdir, page, panel)
+            if src_im is not None and min(src_im.size) >= 4:
+                try:
+                    src_fp = compute_image_style_fingerprint(src_im)
+                except Exception:
+                    src_fp = None
+            anc_rel = str(sb.get("master_style_anchor_path") or "").strip()
+            if src_fp is not None and anc_rel:
+                anc_stem = Path(anc_rel).stem
+                for pg_a in manifest.get("pages") or []:
+                    for pn_a in pg_a.get("panels") or []:
+                        if str(pn_a.get("id") or "") == anc_stem:
+                            a_src_im, _, _ = resolve_panel_source_image(pdir, pg_a, pn_a)
+                            if a_src_im is not None and min(a_src_im.size) >= 4:
+                                try:
+                                    anchor_src_fp = compute_image_style_fingerprint(a_src_im)
+                                except Exception:
+                                    anchor_src_fp = None
+                            break
+                    if anchor_src_fp is not None:
+                        break
+
         z_vals = []
         for k, floor in _FEATURE_FLOORS.items():
             a_val = _fp_val(eff_anchor_sig, k, _fp_val(fp, k))
             p_val = _fp_val(fp, k, a_val)
-            z_k = (p_val - a_val) / max(floor, abs(a_val) * 0.22)
+            denom = max(floor, abs(a_val) * 0.22)
+            z_k = (p_val - a_val) / denom
+            if k != "highlight_wash" and src_fp is not None and anchor_src_fp is not None:
+                z_src = (_fp_val(src_fp, k, _fp_val(anchor_src_fp, k)) - _fp_val(anchor_src_fp, k)) / denom
+                if z_k * z_src > 0.0:
+                    z_k -= math.copysign(min(abs(z_k), abs(z_src) * 0.90), z_k)
             if k == "highlight_wash" and z_k > 1.2:
                 has_crisp_ink = _fp_val(fp, "ink_p95_norm") >= max(16.0, _fp_val(eff_anchor_sig, "ink_p95_norm", 20.0) * 0.78)
                 if mono or (has_crisp_ink and float(fp.get("highlight_wash", 0.0)) < 0.42):
@@ -3718,7 +3757,12 @@ def evaluate_panel_candidate(
         anc_air = _fp_val(eff_anchor_sig, "airbrush", fp["airbrush"])
         anc_ink = _fp_val(eff_anchor_sig, "ink_p95_norm", fp["ink_p95_norm"])
         anc_hw = _fp_val(eff_anchor_sig, "highlight_wash", 0.05)
-        if not mono and fp["airbrush"] > max(0.24, anc_air + 0.14) and (fp["ink_p95_norm"] < anc_ink * 0.84 or fp["flat_cel"] < _fp_val(eff_anchor_sig, "flat_cel", 0.5) - 0.14):
+        src_inherited_halftone = bool(
+            src_fp is not None
+            and _fp_val(src_fp, "airbrush") >= 0.55
+            and fp["airbrush"] <= _fp_val(src_fp, "airbrush") + 0.08
+        )
+        if not mono and not src_inherited_halftone and fp["airbrush"] > max(0.24, anc_air + 0.14) and (fp["ink_p95_norm"] < anc_ink * 0.84 or fp["flat_cel"] < _fp_val(eff_anchor_sig, "flat_cel", 0.5) - 0.14):
             cmap = {str(c.get("id") or ""): c for c in (manifest.get("characters") or []) if isinstance(c, dict)}
             has_male = any(is_male_character(cmap.get(str(cid))) for cid in (panel.get("character_ids") or []))
             if has_male and (drift_sigma >= 1.40 or fp["ink_p95_norm"] < anc_ink * 0.78):
@@ -3908,6 +3952,8 @@ def diagnose_project_for_repair(
 
             # Merge exact book-level Style Lock outlier verdict (matches `inspect_page_visual_consistency` 1:1!)
             out_rec = outliers_by_id.get(pid)
+            style_only_codes = {"style_drift", "style_signature_drift", "airbrush_otome_drift"}
+            is_book_audit = int(style_audit.get("panel_count") or 0) >= 2
             if out_rec is not None:
                 drift_sigma = float(out_rec.get("drift_sigma") or drift_sigma)
                 intra_jump = float(out_rec.get("intra_page_jump") or 0.0)
@@ -3930,9 +3976,47 @@ def diagnose_project_for_repair(
                         defects.append(d_st)
                         vqa_score = max(0, vqa_score - 28)
                 else:
+                    # Whole-book Style Lock classified this panel strictly as P1 (NOT P0): downgrade
+                    # single-panel `style_drift` P0 false positives while keeping all genuine P1 flags
+                    # and preserving every non-style defect untouched!
+                    if is_book_audit and (
+                        any(d.get("defect_type") == "style_drift" for d in defects)
+                        or (set(p0_flags) & style_only_codes)
+                    ):
+                        defects = [d for d in defects if d.get("defect_type") != "style_drift"]
+                        p0_flags = [f for f in p0_flags if f not in style_only_codes]
+                        pen_r = sum(26 if d["severity"] == "high" else (14 if d["severity"] == "medium" else 5) for d in defects)
+                        ceil_r = 100
+                        if metrics.get("source_status") in ("missing", "unreadable", "invalid_crop", "low_information"):
+                            ceil_r = min(ceil_r, 88)
+                        d_codes_r = {d["defect_type"] for d in defects}
+                        if "source_structure_mismatch" in d_codes_r:
+                            ceil_r = min(ceil_r, 48)
+                        if "blank_or_low_entropy_panel" in d_codes_r:
+                            ceil_r = 10
+                        vqa_score = min(ceil_r, max(0, 100 - pen_r))
                     for f in o_flags:
                         if f not in p0_flags and f not in p1_flags:
                             p1_flags.append(f)
+            elif is_book_audit:
+                # Reconcile single-panel style flags against the authoritative whole-book Style Lock audit:
+                # if full-book `audit_project_style_coherence` confirmed this panel is NOT a style outlier,
+                # strip single-panel `style_drift` false positives while preserving ALL non-style defects!
+                if any(d.get("defect_type") == "style_drift" for d in defects) or (set(p0_flags + p1_flags) & style_only_codes):
+                    defects = [d for d in defects if d.get("defect_type") != "style_drift"]
+                    p0_flags = [f for f in p0_flags if f not in style_only_codes]
+                    p1_flags = [f for f in p1_flags if f not in style_only_codes]
+                    # Recompute VQA score cleanly from remaining real defects
+                    pen_r = sum(26 if d["severity"] == "high" else (14 if d["severity"] == "medium" else 5) for d in defects)
+                    ceil_r = 100
+                    if metrics.get("source_status") in ("missing", "unreadable", "invalid_crop", "low_information"):
+                        ceil_r = min(ceil_r, 88)
+                    d_codes_r = {d["defect_type"] for d in defects}
+                    if "source_structure_mismatch" in d_codes_r:
+                        ceil_r = min(ceil_r, 48)
+                    if "blank_or_low_entropy_panel" in d_codes_r:
+                        ceil_r = 10
+                    vqa_score = min(ceil_r, max(0, 100 - pen_r))
 
             p0_flags = list(dict.fromkeys(p0_flags))
             p1_flags = [f for f in dict.fromkeys(p1_flags) if f not in p0_flags]

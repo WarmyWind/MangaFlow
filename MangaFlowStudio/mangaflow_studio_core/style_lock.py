@@ -24,7 +24,7 @@ from typing import Any
 import numpy as np
 from PIL import Image, ImageFilter
 
-from .lettering_export import atomic_save_image, render_scene_page_image
+from .lettering_export import atomic_copy_file, atomic_save_image, render_scene_page_image
 from .project_service import (
     _file_url_for,
     _read_json,
@@ -1719,7 +1719,7 @@ def harmonize_project_scene_tone(
                         bak_p = backup_dir / f"{pid}.png"
                         dst_p = resolve_project_asset(pdir, pnl.get("image_path"), [pdir / "panels" / f"{pid}.png"])
                         if bak_p.is_file() and dst_p is not None:
-                            shutil.copy2(bak_p, dst_p)
+                            atomic_copy_file(bak_p, dst_p)
                             affected_pages.add(pg_num)
                             processed_panels.append({"panel_id": pid, "page": pg_num, "action": "reverted"})
         else:
@@ -1768,7 +1768,7 @@ def harmonize_project_scene_tone(
                             backup_dir.mkdir(parents=True, exist_ok=True)
                             bak_p = backup_dir / f"{pid}.png"
                             if not bak_p.is_file():
-                                shutil.copy2(rp, bak_p)
+                                atomic_copy_file(rp, bak_p)
                         with Image.open(rp) as src_im:
                             harm_im, h_info = harmonize_image_cielab_ink_protected(src_im, tgt_lab, strength=eff_strength)
                         atomic_save_image(harm_im, rp, fmt="PNG")

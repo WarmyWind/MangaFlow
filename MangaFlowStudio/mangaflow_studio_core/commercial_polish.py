@@ -24,7 +24,7 @@ from PIL import Image, ImageFilter
 
 from mangaflow.postprocess.ink_normalize import normalize_monochrome_image
 
-from .lettering_export import atomic_save_image, render_scene_page_image
+from .lettering_export import atomic_copy_file, atomic_save_image, render_scene_page_image
 from .project_service import (
     _file_url_for,
     _read_json,
@@ -365,7 +365,7 @@ def polish_project_panels(
                         bak_p = backup_dir / f"{pid}.png"
                         dst_p = resolve_project_asset(pdir, pnl.get("image_path"), [pdir / "panels" / f"{pid}.png"])
                         if bak_p.is_file() and dst_p is not None:
-                            shutil.copy2(bak_p, dst_p)
+                            atomic_copy_file(bak_p, dst_p)
                             polish_state.pop(pid, None)
                             affected_pages.add(pg_num)
                             actions.append({"panel_id": pid, "page": pg_num, "action": "reverted"})
@@ -483,7 +483,7 @@ def polish_project_panels(
                     bak_p = backup_dir / f"{pid}.png"
                     if backup and ent["raw_src_path"] == dst_p:
                         backup_dir.mkdir(parents=True, exist_ok=True)
-                        shutil.copy2(dst_p, bak_p)
+                        atomic_copy_file(dst_p, bak_p)
 
                     tgt_lab, tgt_iqr, tgt_ink, grp_sat = loc_targets.get(ent["loc_key"], (None, None, 0.0, 0.0))  # type: ignore[assignment]
                     ent_fp = ent["fp"]

@@ -8,6 +8,7 @@ from __future__ import annotations
 import math
 import os
 import re
+import shutil
 import time
 import uuid
 import zipfile
@@ -160,7 +161,13 @@ def atomic_save_image(img: Image.Image, path: Path, fmt: str = "PNG", **kwargs: 
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.parent / f".{path.name}.tmp.{os.getpid()}.{uuid.uuid4().hex[:6]}{path.suffix or '.png'}"
     try:
-        img.save(tmp, format=fmt, **kwargs)
+        with tmp.open("wb") as fh:
+            img.save(fh, format=fmt, **kwargs)
+            fh.flush()
+            try:
+                os.fsync(fh.fileno())
+            except OSError:
+                pass
         _windows_safe_replace(tmp, path)
     finally:
         if tmp.exists():
@@ -169,6 +176,23 @@ def atomic_save_image(img: Image.Image, path: Path, fmt: str = "PNG", **kwargs: 
             except OSError:
                 pass
     return path
+
+
+def atomic_copy_file(src: Path, dst: Path) -> Path:
+    """Copy a file atomically via a same-directory temp file + `os.replace` so concurrent HTTP readers
+    never observe a truncated/zero-length destination file (`ERR_CONTENT_LENGTH_MISMATCH`)."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.parent / f".{dst.name}.tmp.{os.getpid()}.{uuid.uuid4().hex[:6]}{dst.suffix or ''}"
+    try:
+        shutil.copy2(src, tmp)
+        _windows_safe_replace(tmp, dst)
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+    return dst
 
 
 _AUTHOR_POSTSCRIPT_LINE_RE = re.compile(
@@ -365,8 +389,8 @@ def portrait_head_exclusion_rect(
     px0, py0, pw, ph = [float(v) for v in panel_rect]
     aspect = pw / max(1.0, ph)
     if aspect > 1.65:
-        # Panoramic wide panel: tighter central subject band
-        nx0, ny0, nx1, ny1 = 0.34, 0.14, 0.66, 0.54
+        # Panoramic wide panel: protect full ensemble head band (left, center & right characters!)
+        nx0, ny0, nx1, ny1 = 0.18, 0.16, 0.82, 0.56
     elif aspect < 0.82:
         # Tall portrait panel: classic upper-center head/shoulders zone
         nx0, ny0, nx1, ny1 = 0.26, 0.10, 0.74, 0.48
@@ -956,12 +980,16 @@ def solve_panel_bubble_layout(
             fs = max(16, base_fs - scale_step * 2)
             # Adjust vertical column length / horizontal line wrap so bubbles stay compact enough to dock
             # cleanly into outer corners without spanning across center character foreheads!
-            spike_mult = 1.16 if kind == "shout" else 1.0
+            # Inflate `shout` by its real outer starburst spike extrusion (+22%) during collision & face avoidance.
+            spike_mult = 1.22 if kind == "shout" else 1.0
+            is_panoramic = (pw / max(1.0, ph)) > 1.65
             max_col = max(4, min(9, int(max(4, (avail_h * 0.56) / max(14.0, fs * 1.15)))))
             max_line_cap = (8 if avail_w < 680.0 else 10) if kind in ("speech", "thought", "shout", "whisper") else (9 if avail_w < 680.0 else 11)
             rx, ry, tw, th = measure_bubble_shell(str(b.get("text") or ""), kind=kind, orient=orient, fs=fs, max_col_chars=max_col, max_line_chars=max_line_cap)
-            # Shrink individual oversized bubble to fit inside panel AND respect horizontal face-safe width ceiling
-            height_limit = min(avail_h, ph * TITLE_BAND) if kind == "title" else avail_h
+            # Shrink individual oversized bubble to fit inside panel AND respect face-safe width/height ceilings
+            height_limit = min(avail_h, ph * TITLE_BAND) if kind == "title" else (
+                avail_h * 0.48 if (avoid_face_zone and is_panoramic and kind == "shout") else avail_h
+            )
             width_cap = avail_w * (0.96 if kind == "title" else (0.58 if (avoid_face_zone and avail_w >= 460.0 and kind in ("speech", "thought", "shout", "whisper")) else 0.88))
             while (rx * 2.0 * spike_mult > width_cap or ry * 2.0 * spike_mult > height_limit * 0.90) and fs > (15 if kind != "title" else 7):
                 fs -= 1
@@ -971,8 +999,7 @@ def solve_panel_bubble_layout(
             ry = min(ry, (avail_h * 0.48) / spike_mult)
             # Keep a single bubble from swallowing a panel. The starburst's
             # external spikes count toward this footprint as well (tighter on panoramic frames).
-            is_panoramic = (pw / max(1.0, ph)) > 1.65
-            shout_cap = 0.20 if is_panoramic else 0.22
+            shout_cap = 0.19 if is_panoramic else 0.22
             area_limit = avail_w * avail_h * (shout_cap if kind == "shout" else 0.38)
             occupied_area = (rx * spike_mult) * (ry * spike_mult)
             if occupied_area > area_limit > 0:
@@ -1826,6 +1853,92 @@ def solve_scene_bubbles_non_overlapping(
     return resolved_all
 
 
+def _polygon_head_band_horizontal_span(
+    poly_pts: list[tuple[float, float]],
+    rect: tuple[int, int, int, int],
+) -> tuple[float, float]:
+    """Compute normalized `[u_lo, u_hi]` unobstructed horizontal interior span of a diagonal polygon
+    across the upper-head portrait band (`y ∈ [ry + 0.14*rh .. ry + 0.38*rh]`)."""
+    rx, ry, rw, rh = rect
+    if rw <= 1 or rh <= 1 or len(poly_pts) < 3:
+        return (0.0, 1.0)
+    n = len(poly_pts)
+    u_los: list[float] = []
+    u_his: list[float] = []
+    for frac in (0.14, 0.22, 0.30, 0.38):
+        y = ry + rh * frac
+        xs: list[float] = []
+        for i in range(n):
+            x0, y0 = poly_pts[i]
+            x1, y1 = poly_pts[(i + 1) % n]
+            if (y0 <= y < y1) or (y1 <= y < y0):
+                t = (y - y0) / (y1 - y0)
+                xs.append(x0 + t * (x1 - x0))
+            elif abs(y0 - y) < 1e-3 and abs(y1 - y) < 1e-3:
+                xs.extend([x0, x1])
+        if len(xs) >= 2:
+            u_los.append(max(0.0, min(1.0, (min(xs) - rx) / float(rw))))
+            u_his.append(max(0.0, min(1.0, (max(xs) - rx) / float(rw))))
+    if not u_los:
+        return (0.0, 1.0)
+    u_los.sort()
+    u_his.sort()
+    mid = len(u_los) // 2
+    return (u_los[mid], u_his[mid])
+
+
+def frame_art_for_polygon_panel(
+    art: Image.Image,
+    rw: int,
+    rh: int,
+    *,
+    poly_pts: list[tuple[float, float]] | None = None,
+    rect: tuple[int, int, int, int] | None = None,
+    has_characters: bool = True,
+) -> Image.Image:
+    """Polygon-aware headroom-preserving crop that shifts portrait subjects into the unobstructed
+    visible interior of diagonal/wedge panel polygons so slanted borders NEVER slice faces or eyes!"""
+    rw_i = max(1, int(rw))
+    rh_i = max(1, int(rh))
+    if not has_characters or not poly_pts or not rect or not is_non_rectangular_polygon(poly_pts, rect):
+        return smart_cover_crop_resize(
+            art, rw_i, rh_i, polygon=poly_pts, rect=rect, has_characters=has_characters,
+        )
+
+    u_lo, u_hi = _polygon_head_band_horizontal_span(poly_pts, rect)
+    u_vis = 0.5 * (u_lo + u_hi)
+    shift_u = u_vis - 0.50
+    if abs(shift_u) < 0.08 or (u_hi - u_lo) < 0.25:
+        return smart_cover_crop_resize(
+            art, rw_i, rh_i, polygon=poly_pts, rect=rect, has_characters=has_characters,
+        )
+
+    # Gentle zoom-pan inside real source pixels (`scale <= 1.38`) so the center portrait (0.50*aw)
+    # lands cleanly inside the unobstructed upper interior (`u_vis`) with zero edge smearing!
+    aw, ah = art.size
+    target_ar = rw_i / float(rh_i)
+    src_ar = aw / float(max(1, ah))
+    if src_ar >= target_ar:
+        base_h = float(ah)
+        base_w = base_h * target_ar
+    else:
+        base_w = float(aw)
+        base_h = base_w / target_ar
+
+    zoom = min(1.38, max(1.0, 1.0 + abs(shift_u) * 1.55))
+    cw = max(16.0, min(float(aw), base_w / zoom))
+    ch = max(16.0, min(float(ah), base_h / zoom))
+
+    # Solve `(0.50 * aw - x0) / cw = u_vis` -> `x0 = 0.50 * aw - u_vis * cw`
+    x0 = max(0.0, min(float(aw) - cw, 0.50 * aw - u_vis * cw))
+    # Preserve generous upper headroom (same portrait-safe bias as `smart_cover_crop_resize`)
+    y0 = max(0.0, min(float(ah) - ch, (float(ah) - ch) * 0.14))
+    ix0, iy0 = int(round(x0)), int(round(y0))
+    ix1 = min(aw, max(ix0 + 1, int(round(x0 + cw))))
+    iy1 = min(ah, max(iy0 + 1, int(round(y0 + ch))))
+    return art.crop((ix0, iy0, ix1, iy1)).resize((rw_i, rh_i), Image.Resampling.LANCZOS)
+
+
 def render_scene_page_image(
     project_dir: Path,
     page_dict: dict[str, Any],
@@ -1892,11 +2005,11 @@ def render_scene_page_image(
                     art = reserve_title_band(
                         art, (rw, rh), bottom=float(titles[pid].get("y") or 0) > ry + rh * 0.65,
                     )
-                cropped = smart_cover_crop_resize(
+                cropped = frame_art_for_polygon_panel(
                     art,
                     max(1, rw),
                     max(1, rh),
-                    polygon=poly_pts if is_diag else None,
+                    poly_pts=poly_pts if is_diag else None,
                     rect=(rx, ry, max(1, rw), max(1, rh)),
                     has_characters=(str(pnl.get("role") or "").lower() != "scenery"),
                 )

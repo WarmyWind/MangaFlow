@@ -395,7 +395,7 @@ def _is_strict_repair_improvement(
     if cand_vqa == base_vqa and cand_high < base_high and cand_drift < base_drift - 0.15:
         return True
     if cand_vqa == base_vqa and base_p0 == cand_p0 == 0:
-        if cand_project_sl is not None and base_project_sl is not None and cand_project_sl > base_project_sl + 0.5:
+        if cand_project_sl is not None and base_project_sl is not None and cand_project_sl >= base_project_sl + 0.4 - 1e-6:
             return True
         if cand_drift < base_drift - 0.15:
             return True
@@ -1415,9 +1415,32 @@ class WorkbenchJobManager:
             vqa_after = float(final_diag.get("vqa_score") or 0.0)
             style_after = float(final_diag.get("style_coherence_score") or 0.0)
             plans_f = list(final_diag.get("panel_plans") or [])
+            # Sync `ready_for_release` honestly: if every remaining flagged plan is an exempt faithful
+            # sparse redraw panel (`_is_faithful_sparse_redraw_panel`) while final VQA >= target_score,
+            # Style Lock >= target_score, and project `p0_count == 0`, release-readiness is True!
+            non_exempt_blocking: list[dict[str, Any]] = []
+            for pl in plans_f:
+                pid_pl = str(pl.get("panel_id") or "")
+                is_blocking = bool(pl.get("p0_flags")) or float(pl.get("vqa_score") or 100.0) < target_score
+                if not is_blocking:
+                    continue
+                if pid_pl in panel_obj_map and _is_faithful_sparse_redraw_panel(
+                    work_dir,
+                    manifest_dict,
+                    panel_obj_map[pid_pl][1].model_dump(mode="json"),
+                    pl,
+                ):
+                    continue
+                non_exempt_blocking.append(pl)
+            eff_ready = bool(final_diag.get("ready_for_release")) or (
+                vqa_after >= target_score
+                and style_after >= target_score
+                and int(final_diag.get("p0_count") or 0) == 0
+                and len(non_exempt_blocking) == 0
+            )
             flagged = [
                 str(p.get("panel_id") or "")
-                for p in plans_f
+                for p in non_exempt_blocking
                 if p.get("p0_flags") or float(p.get("vqa_score") or 100.0) < 85.0
             ]
             # Preserve existing `qa_summary` keys (`average_score`, `panels_audited`, `flagged_panels`) for UI & tests
@@ -1427,7 +1450,7 @@ class WorkbenchJobManager:
                 "panels_audited": max(len(plans_f), int(prev_qa.get("panels_audited") or 0)),
                 "flagged_panels": flagged,
                 "style_coherence_score": round(style_after, 2),
-                "ready_for_release": bool(final_diag.get("ready_for_release")),
+                "ready_for_release": eff_ready,
             }
             job["style_audit_summary"] = {
                 "coherence_score": round(style_after, 2),
@@ -1447,7 +1470,7 @@ class WorkbenchJobManager:
                 "vqa_after": round(vqa_after, 2),
                 "style_before": round(style_before, 2),
                 "style_after": round(style_after, 2),
-                "ready_for_release": bool(final_diag.get("ready_for_release")),
+                "ready_for_release": eff_ready,
                 "anchor_panel_id": str(final_diag.get("anchor_panel_id") or ""),
                 "gpu_repairs_run": total_gpu_repairs,
                 "repaired_panels": repaired_panels,
@@ -1472,7 +1495,7 @@ class WorkbenchJobManager:
                     "repaired_panels": repaired_panels,
                     "polish_applied": bool(polish_actions),
                     "polish_reverted": bool(polish_reverted),
-                    "ready_for_release": bool(final_diag.get("ready_for_release")),
+                    "ready_for_release": eff_ready,
                 }
                 _write_json(work_dir / "workbench_meta.json", wb_meta_q)
             except Exception as wb_exc:
@@ -1697,6 +1720,9 @@ class WorkbenchJobManager:
                 best_seed = int(pnl.seed or 0)
                 best_params: dict[str, Any] | None = None
                 best_action = ""
+                best_post_sl = cur_project_sl
+                best_post_diag: dict[str, Any] | None = None
+                base_proj_vqa = float(diag_cur.get("vqa_score") or 0.0)
                 base_vqa = float(base_ev.get("vqa_score") or plan.get("vqa_score") or 0.0)
                 localized_target_defects = (
                     {
@@ -1892,52 +1918,84 @@ class WorkbenchJobManager:
                             and cand_page_jump < best_page_jump - 0.10
                         )
                     )
-                    if strictly_improved and beats_best:
-                        best_rank = cand_rank
-                        best_ev = cand_ev
-                        best_page_jump = cand_page_jump
-                        best_bytes = cand_bytes
-                        best_seed = cand_seed
-                        best_params = eff_commit_params
-                        best_action = "auto_repair_inpaint" if used_inpaint else "auto_repair"
-                    if (
-                        strictly_improved
-                        and bool(cand_ev.get("passed"))
-                        and not cand_ev.get("p0_flags")
-                        and float(cand_ev.get("vqa_score") or 0.0) >= target_score
-                        and (not is_style_only_repair or float(cand_ev.get("drift_sigma") or 0.0) < 1.25)
-                    ):
-                        break
+                    if is_style_only_repair:
+                        # Measure true full-project Style Lock per attempt so SL-only auto-heal:
+                        # 1) accepts genuine >= +0.4 SL improvements (fixing float-boundary rejection of 87.0->87.5),
+                        # 2) keeps running up to `max_repair_retries` (2/2) whenever project SL is still < target_score,
+                        # 3) always commits the strictly highest-SL non-regressing candidate across attempts!
+                        if (
+                            not cand_ev.get("p0_flags")
+                            and float(cand_ev.get("vqa_score") or 0.0) >= base_vqa
+                            and (not base_ev.get("passed") or bool(cand_ev.get("passed")))
+                        ):
+                            atomic_write_bytes(cur_path, cand_bytes)
+                            try:
+                                cand_sl_diag = await asyncio.to_thread(
+                                    _safe_diagnose_project,
+                                    self.projects_dir,
+                                    project_id,
+                                    target_score=target_score,
+                                )
+                                cand_post_sl = float(cand_sl_diag.get("style_coherence_score") or 0.0)
+                                cand_post_vqa = float(cand_sl_diag.get("vqa_score") or 0.0)
+                                cand_post_p0 = int(cand_sl_diag.get("p0_count") or 0)
+                            except Exception:
+                                cand_sl_diag = None
+                                cand_post_sl = cur_project_sl
+                                cand_post_vqa = 0.0
+                                cand_post_p0 = 1
+                            finally:
+                                atomic_write_bytes(cur_path, cur_bytes)
+                            if (
+                                cand_sl_diag is not None
+                                and cand_post_p0 == 0
+                                and cand_post_vqa >= base_proj_vqa
+                                and cand_post_sl >= cur_project_sl + 0.4 - 1e-6
+                                and cand_post_sl > best_post_sl + 1e-6
+                            ):
+                                best_post_sl = cand_post_sl
+                                best_post_diag = cand_sl_diag
+                                best_rank = cand_rank
+                                best_ev = cand_ev
+                                best_page_jump = cand_page_jump
+                                best_bytes = cand_bytes
+                                best_seed = cand_seed
+                                best_params = eff_commit_params
+                                best_action = "auto_repair_inpaint" if used_inpaint else "auto_repair"
+                            if best_post_sl >= target_score:
+                                break
+                    else:
+                        if strictly_improved and beats_best:
+                            best_rank = cand_rank
+                            best_ev = cand_ev
+                            best_page_jump = cand_page_jump
+                            best_bytes = cand_bytes
+                            best_seed = cand_seed
+                            best_params = eff_commit_params
+                            best_action = "auto_repair_inpaint" if used_inpaint else "auto_repair"
+                        if (
+                            strictly_improved
+                            and bool(cand_ev.get("passed"))
+                            and not cand_ev.get("p0_flags")
+                            and float(cand_ev.get("vqa_score") or 0.0) >= target_score
+                        ):
+                            break
 
                 if best_params is not None:
-                    # For style-only repairs (VQA already >= 90, P0=0), verify full-project Style Lock strictly improves
-                    # (> base_sl + 0.5) or panel drift drops cleanly (>= 0.15σ) without dropping project SL; else rollback!
+                    # For style-only repairs (VQA already >= 90, P0=0), commit the best verified attempt
+                    # (`best_post_sl >= cur_project_sl + 0.4`, already full-project diagnosed inside the loop!).
                     commit_ok = True
                     if is_style_only_repair:
-                        atomic_write_bytes(cur_path, best_bytes)
-                        try:
-                            post_sl_diag = await asyncio.to_thread(
-                                _safe_diagnose_project,
-                                self.projects_dir,
-                                project_id,
-                                target_score=target_score,
-                            )
-                            post_sl = float(post_sl_diag.get("style_coherence_score") or 0.0)
-                            post_vqa = float(post_sl_diag.get("vqa_score") or 0.0)
-                            post_p0 = int(post_sl_diag.get("p0_count") or 0)
-                            if post_p0 > 0 or post_vqa < float(diag_cur.get("vqa_score") or 0.0) or post_sl <= cur_project_sl + 0.5:
-                                atomic_write_bytes(cur_path, cur_bytes)
-                                commit_ok = False
-                                self._log(
-                                    job_id,
-                                    f"质量门禁零回退保护：{pid} 画风自愈后全书 SL {cur_project_sl:.1f}→{post_sl:.1f} 未达 +0.5 提升，保留原图。",
-                                )
-                            else:
-                                cur_project_sl = post_sl
-                                diag_cur = post_sl_diag
-                        except Exception:
+                        if best_post_diag is not None and best_post_sl >= cur_project_sl + 0.4 - 1e-6:
+                            cur_project_sl = best_post_sl
+                            diag_cur = best_post_diag
+                        else:
                             atomic_write_bytes(cur_path, cur_bytes)
                             commit_ok = False
+                            self._log(
+                                job_id,
+                                f"质量门禁零回退保护：{pid} 画风自愈后全书 SL {cur_project_sl:.1f}→{best_post_sl:.1f} 未达 +0.4 提升，保留原图。",
+                            )
                     if commit_ok:
                         if not is_style_only_repair:
                             _ensure_baseline_v1_archived(work_dir, pid, cur_path)

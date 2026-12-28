@@ -740,8 +740,18 @@ def _studio_visual_prompts(
         and role_val not in ("scenery", "establishing", "group", "crowd")
         and not re.search(r"\b(?:crowd|group\s+of|bystanders?|commuters?)\b", action, re.I)
     )
-    solo_prefix = "solo single focal character, " if is_solo_panel else ""
-    solo_neg = "duplicate character, clone, multiple identical people, twin copy" if is_solo_panel else ""
+    solo_prefix = (
+        "strictly ONE single character only, tight head-and-shoulders close-up centered in frame with softly blurred background, "
+        if (is_solo_panel and role_val in ("closeup", "insert"))
+        else ("solo single focal character, " if is_solo_panel else "")
+    )
+    solo_neg = (
+        "duplicate character, clone, multiple identical people, twin copy, second copy of same character, "
+        "double portrait, foreground face with background body, two identical girls, two identical boys, "
+        "inset portrait, split composition"
+        if is_solo_panel
+        else ""
+    )
     loc_obj = manifest.get_location(panel.location_id) if panel.location_id else None
     loc_ctx = f"{loc_obj.name if loc_obj else ''} {loc_obj.architecture_and_props if loc_obj else ''} {action}"
     is_wuxia_game_panel = bool(

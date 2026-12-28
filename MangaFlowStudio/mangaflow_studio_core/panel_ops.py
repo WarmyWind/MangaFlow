@@ -385,26 +385,80 @@ def _trim_white_scan_margins(im: Image.Image) -> Image.Image:
     return im
 
 
-def _fill_bw_sfx_clean(im: Image.Image, mask_l: Image.Image) -> Image.Image:
-    """Fill masked monochrome rough-sketch SFX/stamps cleanly with smooth paper-bright tone.
+def _fill_bw_sfx_clean(im: Image.Image, mask_l: Image.Image, *, corner_mode: bool = False) -> Image.Image:
+    """Seamless tone-matched, zero-ghost-outline fill for monochrome rough-sketch SFX & corner stamps.
 
-    Avoids 1D directional dark-building extrusion and coarse blur blocks (e.g. `opm_pdf/p2_src4`
-    left margin & bottom-right corner) by filling strictly from clean bright paper (`>=215`),
-    softly feathered at the boundary so MOSS paints continuous sunset sky/smoke cleanly.
+    - Keeps 100% opaque replacement strictly across `mask_bool` and feathers ONLY into a 2px
+      outer skirt, eliminating faint anti-aliased ghost outlines (`ゴゴゴ`/`イウウウ`) that MOSS
+      would otherwise re-trace!
+    - Per connected mask component, checks the 12px exterior ring:
+      * White-sky components (`>=68%` exterior pixels `>=220`) fill with crisp uniform `253` paper.
+      * Shaded smoke/building components (`opm_pdf/p2_4` bottom-right stamp & mid-left margin) fill
+        with a silky smooth non-black (`>=85`) luminance gradient — ZERO white rectangular cutout
+        and ZERO blocky dark-ink blur smears!
     """
     import numpy as np
+    from mangaflow.director.manga_redraw import _connected_components_with_stats
 
     mask_bool = np.asarray(mask_l, dtype=np.uint8) > 127
     if not mask_bool.any():
         return im
+    w, h = im.size
     orig = np.asarray(im, dtype=np.float32)
     gray = 0.299 * orig[:, :, 0] + 0.587 * orig[:, :, 1] + 0.114 * orig[:, :, 2]
-    bright_valid = (~mask_bool) & (gray >= 215.0)
-    paper_val = float(np.median(gray[bright_valid])) if bright_valid.any() else 252.0
-    paper_val = max(240.0, min(254.0, paper_val))
-    fill_arr = np.full_like(orig, paper_val)
-    soft = np.asarray(mask_l.filter(ImageFilter.GaussianBlur(radius=2.2)), dtype=np.float32)[:, :, None] / 255.0
-    out = np.clip(orig * (1.0 - soft) + fill_arr * soft, 0, 255).astype(np.uint8)
+
+    iw = min(w, 320)
+    ih = max(32, int(round(h * iw / float(w))))
+    small_gray_im = im.convert("L").resize((iw, ih), Image.Resampling.BILINEAR)
+    s_g = np.asarray(small_gray_im, dtype=np.float32)
+    s_g_smooth = np.asarray(small_gray_im.filter(ImageFilter.GaussianBlur(radius=3.5)), dtype=np.float32)
+    s_m = np.asarray(mask_l.resize((iw, ih), Image.Resampling.NEAREST), dtype=np.uint8) > 127
+    s_v = (~s_m) & (s_g >= 85.0)
+    if not s_v.any():
+        s_v = ~s_m
+    donor = np.where(s_g >= 220.0, 253.0, np.clip(s_g_smooth, 95.0, 253.0))
+    prop_m = ~s_v
+    inf_d = float(iw + ih)
+    l_c = donor.copy(); l_d = np.where(s_v, 0.0, inf_d)
+    for x in range(1, iw):
+        m = prop_m[:, x]; l_c[m, x] = l_c[m, x - 1]; l_d[m, x] = l_d[m, x - 1] + 1.0
+    r_c = donor.copy(); r_d = np.where(s_v, 0.0, inf_d)
+    for x in range(iw - 2, -1, -1):
+        m = prop_m[:, x]; r_c[m, x] = r_c[m, x + 1]; r_d[m, x] = r_d[m, x + 1] + 1.0
+    t_c = donor.copy(); t_d = np.where(s_v, 0.0, inf_d)
+    for y in range(1, ih):
+        m = prop_m[y, :]; t_c[y, m] = t_c[y - 1, m]; t_d[y, m] = t_d[y - 1, m] + 1.0
+    b_c = donor.copy(); b_d = np.where(s_v, 0.0, inf_d)
+    for y in range(ih - 2, -1, -1):
+        m = prop_m[y, :]; b_c[y, m] = b_c[y + 1, m]; b_d[y, m] = b_d[y + 1, m] + 1.0
+    wl = np.where(l_d < inf_d * 0.5, 1.0 / np.maximum(1.0, l_d), 0.0)
+    wr = np.where(r_d < inf_d * 0.5, 1.0 / np.maximum(1.0, r_d), 0.0)
+    wt = np.where(t_d < inf_d * 0.5, 1.0 / np.maximum(1.0, t_d), 0.0)
+    wb = np.where(b_d < inf_d * 0.5, 1.0 / np.maximum(1.0, b_d), 0.0)
+    ws = wl + wr + wt + wb
+    tone_small = np.where(ws > 1e-6, (l_c * wl + r_c * wr + t_c * wt + b_c * wb) / np.maximum(ws, 1e-6), 252.0)
+    blur_r = 7.0 if corner_mode else 4.0
+    tone_img = Image.fromarray(np.clip(tone_small, 0, 255).astype(np.uint8), mode="L").filter(
+        ImageFilter.GaussianBlur(radius=blur_r)
+    )
+    fill_luma = np.asarray(tone_img.resize((w, h), Image.Resampling.BILINEAR), dtype=np.float32)
+
+    for bx, by, bw, bh, _ in _connected_components_with_stats(mask_bool, min_pixel_area=4, min_bbox_area=4):
+        rx0, ry0 = max(0, bx - 12), max(0, by - 12)
+        rx1, ry1 = min(w, bx + bw + 12), min(h, by + bh + 12)
+        ring_m = ~mask_bool[ry0:ry1, rx0:rx1]
+        ring_g = gray[ry0:ry1, rx0:rx1][ring_m]
+        if ring_g.size and float((ring_g >= 220.0).mean()) >= 0.68:
+            sub_m = mask_bool[by : by + bh, bx : bx + bw]
+            fill_luma[by : by + bh, bx : bx + bw][sub_m] = 253.0
+
+    fill_rgb = np.stack([fill_luma, fill_luma, fill_luma], axis=2)
+    outer_skirt = mask_l.filter(ImageFilter.MaxFilter(5)).filter(ImageFilter.GaussianBlur(radius=1.5))
+    alpha = np.maximum(
+        mask_bool.astype(np.float32),
+        np.asarray(outer_skirt, dtype=np.float32) / 255.0,
+    )[:, :, None]
+    out = np.clip(orig * (1.0 - alpha) + fill_rgb * alpha, 0, 255).astype(np.uint8)
     return Image.fromarray(out, mode="RGB")
 
 
@@ -576,7 +630,7 @@ def clean_redraw_source(source: Path, *, redraw_mode: str = "") -> bytes:
             ch_c = float(np.mean(arr_c.max(axis=2) - arr_c.min(axis=2)))
             wh_c = float((gray_preview >= 232).mean())
             if ch_c < 12.0 and wh_c >= 0.44:
-                im = _fill_bw_sfx_clean(im, full_cmask)
+                im = _fill_bw_sfx_clean(im, full_cmask, corner_mode=True)
             else:
                 im = _fill_mask_from_boundary(im, full_cmask)
 
@@ -660,7 +714,7 @@ def clean_redraw_source(source: Path, *, redraw_mode: str = "") -> bytes:
         gray5 = np.asarray(preview5.convert("L"), dtype=np.int16)
         white5 = float((gray5 >= 232).mean())
         dark5 = float((gray5 < 80).mean())
-        if chroma5 < 12.0 and white5 >= 0.44 and dark5 <= 0.24:
+        if chroma5 < 12.0 and white5 >= 0.36 and dark5 <= 0.24:
             sfx_mask = np.zeros((h5, w5), dtype=np.uint8)
             # Protect solid mid-gray shaded character faces/bodies (`gray 62..178`) from hollow/margin cleaners
             mg_raw = ((gray5 >= 62) & (gray5 <= 178)).astype(np.uint8) * 255
@@ -704,43 +758,44 @@ def clean_redraw_source(source: Path, *, redraw_mode: str = "") -> bytes:
                 core_boxes = np.zeros((h5, w5), dtype=np.uint8)
                 for bx, by, bw, bh, _ in valid_thick:
                     seed_t[by : by + bh, bx : bx + bw] |= eroded[by : by + bh, bx : bx + bw]
-                    pad = k_erode + 5
+                    pad = k_erode + 7
                     core_boxes[max(0, by - pad) : min(h5, by + bh + pad), max(0, bx - pad) : min(w5, bx + bw + pad)] = 255
                 cur_t = seed_t.copy()
-                ink_brush = gray5 < 105
-                reach_box = np.asarray(Image.fromarray(core_boxes, mode="L").filter(ImageFilter.MaxFilter(25)), dtype=np.uint8) > 127
-                for _step in range(12):
+                ink_brush = (gray5 < 135) & (~mid_gray_protect)
+                reach_box = np.asarray(Image.fromarray(core_boxes, mode="L").filter(ImageFilter.MaxFilter(33)), dtype=np.uint8) > 127
+                for _step in range(18):
                     nxt_t = np.asarray(Image.fromarray((cur_t.astype(np.uint8) * 255), mode="L").filter(ImageFilter.MaxFilter(3)), dtype=np.uint8) > 127
                     cur_t = cur_t | (nxt_t & ink_brush & reach_box)
-                sel_thick = np.asarray(Image.fromarray((cur_t.astype(np.uint8) * 255), mode="L").filter(ImageFilter.MaxFilter(5)), dtype=np.uint8) > 127
-                # Also sweep tiny floating dakuten dots (`゛`) within 28px of validated thick SFX cores
-                near_thick = np.asarray(Image.fromarray(core_boxes, mode="L").filter(ImageFilter.MaxFilter(29)), dtype=np.uint8) > 127
-                all_dark5 = (gray5 < 95) & (~mid_gray_protect)
-                for dx, dy, dw, dh, _dcnt in _connected_components_with_stats(all_dark5, min_pixel_area=5, min_bbox_area=6):
-                    if dw <= w5 * 0.08 and dh <= h5 * 0.09 and near_thick[dy : dy + dh, dx : dx + dw].any():
+                k_dil = 7 if min(w5, h5) >= 240 else 5
+                sel_thick = np.asarray(Image.fromarray((cur_t.astype(np.uint8) * 255), mode="L").filter(ImageFilter.MaxFilter(k_dil)), dtype=np.uint8) > 127
+                # Also sweep tiny floating dakuten dots (`゛`) within 32px of validated thick SFX cores
+                near_thick = np.asarray(Image.fromarray(core_boxes, mode="L").filter(ImageFilter.MaxFilter(33)), dtype=np.uint8) > 127
+                all_dark5 = (gray5 < 110) & (~mid_gray_protect)
+                for dx, dy, dw, dh, _dcnt in _connected_components_with_stats(all_dark5, min_pixel_area=4, min_bbox_area=5):
+                    if dw <= w5 * 0.09 and dh <= h5 * 0.10 and near_thick[dy : dy + dh, dx : dx + dw].any():
                         rx0, ry0 = max(0, dx - 5), max(0, dy - 5)
                         rx1, ry1 = min(w5, dx + dw + 5), min(h5, dy + dh + 5)
-                        if float((gray5[ry0:ry1, rx0:rx1] >= 215).mean()) >= 0.55:
-                            sel_thick[max(0, dy - 3) : min(h5, dy + dh + 3), max(0, dx - 3) : min(w5, dx + dw + 3)] = True
-                sfx_mask[sel_thick] = 255
+                        if float((gray5[ry0:ry1, rx0:rx1] >= 210).mean()) >= 0.50:
+                            sel_thick[max(0, dy - 4) : min(h5, dy + dh + 4), max(0, dx - 4) : min(w5, dx + dw + 4)] = True
+                sfx_mask[sel_thick & (~mid_gray_protect)] = 255
 
             # Step 5b: Hollow white-filled outlined katakana (`ゴゴゴ`, `イウウウ`) on open white paper
             # beside a shaded mid-gray character subject (strictly protecting `mid_gray_protect` faces/horns).
             if float(mid_gray_protect.mean()) >= 0.10:
-                ink_h = (gray5 < 145) & (~mid_gray_protect) & (sfx_mask == 0)
-                h_comps = _connected_components_with_stats(ink_h, min_pixel_area=18, min_bbox_area=50)
+                ink_h = (gray5 < 160) & (~mid_gray_protect) & (sfx_mask == 0)
+                h_comps = _connected_components_with_stats(ink_h, min_pixel_area=16, min_bbox_area=45)
                 hollow_cands: list[tuple[int, int, int, int]] = []
                 for bx, by, bw, bh, pcnt in h_comps:
                     if bw < max(10, w5 * 0.025) or bh < max(14, h5 * 0.055):
                         continue
-                    if bw > w5 * 0.48 or bh > h5 * 0.62:
+                    if bw > w5 * 0.50 or bh > h5 * 0.65:
                         continue
-                    if float(mid_gray_protect[by : by + bh, bx : bx + bw].mean()) > 0.10:
+                    if float(mid_gray_protect[by : by + bh, bx : bx + bw].mean()) > 0.14:
                         continue
                     sub_g = gray5[by : by + bh, bx : bx + bw]
-                    bbox_white = float((sub_g >= 228).mean())
+                    bbox_white = float((sub_g >= 225).mean())
                     ink_fill = pcnt / float(max(1, bw * bh))
-                    if bbox_white < 0.48 or not (0.04 <= ink_fill <= 0.42):
+                    if bbox_white < 0.45 or not (0.04 <= ink_fill <= 0.44):
                         continue
                     rx0, ry0 = max(0, bx - 6), max(0, by - 6)
                     rx1, ry1 = min(w5, bx + bw + 6), min(h5, by + bh + 6)
@@ -748,21 +803,21 @@ def clean_redraw_source(source: Path, *, redraw_mode: str = "") -> bytes:
                     imask = np.zeros_like(ring, dtype=bool)
                     imask[by - ry0 : by + bh - ry0, bx - rx0 : bx + bw - rx0] = True
                     rpx = ring[~imask]
-                    if rpx.size == 0 or float((rpx >= 220).mean()) < 0.62:
+                    if rpx.size == 0 or float((rpx >= 218).mean()) < 0.58:
                         continue
-                    sub_ink = sub_g < 155
+                    sub_ink = sub_g < 165
                     has_l = np.maximum.accumulate(sub_ink, axis=1)
                     has_r = np.maximum.accumulate(sub_ink[:, ::-1], axis=1)[:, ::-1]
                     has_t = np.maximum.accumulate(sub_ink, axis=0)
                     has_b = np.maximum.accumulate(sub_ink[::-1, :], axis=0)[::-1, :]
-                    enclosed_w = float(((~sub_ink) & (sub_g >= 228) & has_l & has_r & has_t & has_b).mean())
-                    if enclosed_w >= 0.14:
+                    enclosed_w = float(((~sub_ink) & (sub_g >= 225) & has_l & has_r & has_t & has_b).mean())
+                    if enclosed_w >= 0.12:
                         hollow_cands.append((bx, by, bw, bh))
                 if len(hollow_cands) >= 2:
                     for bx, by, bw, bh in hollow_cands:
-                        sub_m = (gray5[by : by + bh, bx : bx + bw] < 165) & (~mid_gray_protect[by : by + bh, bx : bx + bw])
+                        sub_m = (gray5[by : by + bh, bx : bx + bw] < 185) & (~mid_gray_protect[by : by + bh, bx : bx + bw])
                         sub_m = (
-                            np.asarray(Image.fromarray((sub_m.astype(np.uint8) * 255), mode="L").filter(ImageFilter.MaxFilter(5)), dtype=np.uint8)
+                            np.asarray(Image.fromarray((sub_m.astype(np.uint8) * 255), mode="L").filter(ImageFilter.MaxFilter(7)), dtype=np.uint8)
                             > 127
                         )
                         sub_m &= ~mid_gray_protect[by : by + bh, bx : bx + bw]
@@ -2115,6 +2170,24 @@ def _extract_non_boilerplate_redraw_cues(raw_prompt: str, beat_summary: str = ""
 _WD14_CIRCUIT_BROKEN_BASES: set[str] = set()
 
 
+def _select_preferred_wd14_model(
+    avail_models: list[str],
+    preferred: str = "wd-eva02-large-tagger-v3",
+    cached_models_dir: Path | None = None,
+) -> str:
+    """Prefer an already-cached local WD14 ONNX model when available; otherwise fall back cleanly."""
+    if cached_models_dir is not None and cached_models_dir.is_dir():
+        cached_stems = {p.stem.lower() for p in cached_models_dir.glob("*.onnx")}
+        if preferred.lower() in cached_stems and (not avail_models or preferred in avail_models):
+            return preferred
+        for cand in avail_models:
+            if cand.lower() in cached_stems:
+                return cand
+    if avail_models and preferred not in avail_models:
+        return avail_models[0]
+    return preferred
+
+
 async def _tag_image_with_comfy_wd14(
     session: aiohttp.ClientSession,
     base: str,
@@ -2123,6 +2196,7 @@ async def _tag_image_with_comfy_wd14(
     source_bytes: bytes | None = None,
     source_path: str = "",
     model_name: str = "wd-eva02-large-tagger-v3",
+    cached_models_dir: Path | None = None,
 ) -> str:
     """Optionally tag a cleaned rough-sketch crop locally via ComfyUI `WD14Tagger|pysssss`.
 
@@ -2171,8 +2245,7 @@ async def _tag_image_with_comfy_wd14(
                 return ""
             req_in = info[node_name].get("input", {}).get("required", {})
             avail_models = _extract_comfy_combo_options(req_in.get("model"))
-            if avail_models and model_name not in avail_models:
-                model_name = avail_models[0]
+            model_name = _select_preferred_wd14_model(avail_models, preferred=model_name, cached_models_dir=cached_models_dir)
     except Exception:
         return ""
 
@@ -2801,7 +2874,20 @@ async def run_comfyui_generation(
                             "as distinct supporting figures so the contrast with the focal character reads clearly at a glance."
                         )
                     else:
-                        single_guard += " SOLO CHARACTER ONLY: depict strictly ONE person in the entire scene — strictly NO second person, NO duplicate character, NO clone."
+                        if panel_role in ("closeup", "insert"):
+                            single_guard += (
+                                " SOLO CLOSE-UP ONLY: depict strictly ONE person centered as a tight head-and-shoulders "
+                                "close-up with softly blurred background — strictly NEVER place a second standing body, "
+                                "foreground face beside a background clone, or twin copy."
+                            )
+                        else:
+                            single_guard += " SOLO CHARACTER ONLY: depict strictly ONE person in the entire scene — strictly NO second person, NO duplicate character, NO clone."
+                        solo_clone_neg = (
+                            "duplicate character, clone, twin copy, two identical girls, two identical boys, "
+                            "double portrait, foreground face with background body"
+                        )
+                        if "foreground face with background body" not in negative_text.lower():
+                            negative_text = f"{solo_clone_neg}, {negative_text}".strip(", ")
                 elif len(char_only_refs) >= 2:
                     pic_bindings = "; ".join(
                         f"Picture {idx_p} = {str(nm or f'Character {idx_p}')}"

@@ -173,7 +173,8 @@ def test_r5_typography_ocr_model_code_tilde_aside_and_panoramic_hair_clearance()
     ex = offline_planner._lettering_excerpt("我和你妈在亚马逊考察不能回去给你过生日了（旅游就旅游好了）", 24)
     assert "旅游就" not in ex and "（" not in ex, ex
 
-    # 4. 3+ char panoramic panel widens ensemble head protection box to (0.16, 0.14, 0.84, 0.54)
+    # 4. 3+ char panoramic panel widens ensemble head protection box to cover >= (0.16, 0.14, 0.84, 0.54)
+    #    (R6 further widens to (0.14, 0.14, 0.86, 0.56) for outer starburst-spike clearance)
     pano_pnl = PanelSpec(
         id="p2_1", page=2, index_in_page=1, role=PanelRole.ESTABLISHING,
         rect=(43, 43, 1154, 480), character_ids=["c1", "c2", "c3"],
@@ -181,7 +182,8 @@ def test_r5_typography_ocr_model_code_tilde_aside_and_panoramic_hair_clearance()
     )
     faces = _infer_offline_protected_faces(pano_pnl)
     ens = next(f for f in faces if f["name"] == "center_subject:ensemble_heads")
-    assert ens["box"] == (0.16, 0.14, 0.84, 0.54), ens
+    ex0, ey0, ex1, ey1 = ens["box"]
+    assert ex0 <= 0.16 and ey0 <= 0.14 and ex1 >= 0.84 and ey1 >= 0.54, ens
 
 
 def test_r5_offline_planner_filters_fake_names_third_person_speech_and_locks_wardrobe(tmp_path: Path) -> None:

@@ -45,6 +45,7 @@ _STOP_WORDS = {
     "在沙发", "沙发上", "他摇", "她摇", "他说", "她说", "我摇", "我说", "你看", "他看", "她看", "我看",
     "坐在旁", "一旁的", "旁边的", "面前的", "身后的", "心软", "沉默", "终究", "炫耀", "新款",
     "于是我", "于是他", "于是她", "于是不", "于是微", "黎明时", "黎明前", "黎明后", "深夜时", "黄昏时",
+    "马上就", "立刻就", "正准备", "突然间", "很快就", "早就", "这就", "那就", "也就是", "马上去", "马上来", "方备件",
 }
 _NON_CHARACTER_NAMES = {
     "朱雀桥", "长安城", "忘情岛", "梦游江湖", "世界频道", "等级榜", "PK榜", "理工大学", "小雨家族",
@@ -57,10 +58,11 @@ _BAD_CHAR_PREFIX = set(
     "他她它我你在把被从对向和与跟替给让叫就也都还再又才只很太最挺更不没别莫每某这那几多半全整"
     "一二三四五六七八九十坐站躺走跑看听问说笑哭摇点转回抬低伸放拿打开关进出来去上下里外前后左右"
 )
-_BAD_CHAR_SUBSTR = ("沙发", "说道", "笑道", "问道", "回答", "摇头", "点头", "看着", "盯着", "觉得", "看见", "听见", "知道", "坐在", "站在", "躺在", "突然", "满脸", "此时", "没有", "已经", "开始", "一个", "这个", "那个", "什么", "自己", "因为", "但是", "虽然", "如果", "而且", "电路", "机器", "的大", "的小", "于是", "黎明", "其实", "当时", "同时", "有时")
+_BAD_CHAR_SUBSTR = ("沙发", "说道", "笑道", "问道", "回答", "摇头", "点头", "看着", "盯着", "觉得", "看见", "听见", "知道", "坐在", "站在", "躺在", "突然", "满脸", "此时", "没有", "已经", "开始", "一个", "这个", "那个", "什么", "自己", "因为", "但是", "虽然", "如果", "而且", "电路", "机器", "的大", "的小", "于是", "黎明", "其实", "当时", "同时", "有时", "马上", "立刻", "准备", "很快", "刚刚", "正在", "备件")
 _NARRATOR_TAG_RE = re.compile(r"(?:说道|笑道|问道|喊道|回答道?|低声道|轻声道|冷声道|喃喃道|叹道|答道|哭道|怒道|叫道|追问道|解释道|补充道)[。！？，,.]?")
 _THIRD_PERSON_NARRATION_RE = re.compile(
-    r"^(?:他|她|它)(?:站在|坐在|跪在|走在|看着|望着|盯着|挠挠头|转身|低头|抬头|叹了口气|笑了笑|点了一根烟|摇了摇头|点了点头|默默地?|缓缓地?)"
+    r"^(?:(?:他|她|它)(?:站在|坐在|跪在|走在|看着|望着|盯着|挠挠头|转身|低头|抬头|叹了口气|笑了笑|点了一根烟|摇了摇头|点了点头|默默地?|缓缓地?)|"
+    r"(?:正在|正|刚|已经|默默|缓缓|悄悄)?[^，。！？]{0,10}(?:的他|的她|它)(?:好像|似乎|把头|转过|察觉|微微|轻轻|站|坐|跪|走|看|望|盯|笑|叹|摇|点))"
 )
 
 
@@ -182,23 +184,41 @@ def _split_chunk_by_sentences(chunk: str, n_panels: int) -> list[str]:
     return clauses + [""] * (n_panels - len(clauses))
 
 
+def _prepare_quote_scan_text(chunk: str) -> str:
+    """Clean stray unmatched closing ASCII quotes (`"` after `”` or after leading terminal punctuation)
+    so they never pair across narration or swallow subsequent balanced Chinese quotes."""
+    s = str(chunk or "")
+    if not s:
+        return s
+    # Remove stray ASCII `"` glued right onto a Chinese closing quote (e.g. `？”"`)
+    s = re.sub(r'([”」』])"', r"\1", s)
+    # If the beat begins with the tail of an earlier split quote (`...？" 正在...`), drop that orphan closing `"`
+    s = re.sub(r'^([^"\n“”「」『』]*[。！？!?…])"(?=\s*[^"\n])', r"\1", s)
+    return s
+
+
 def _extract_dialogues(chunk: str) -> list[str]:
     """Extract balanced spoken dialogue lines ONLY — rejecting narrator tags & third-person prose."""
-    patterns = [r'“([^“”\n]{1,180})”|「([^「」\n]{1,180})」|『([^『』\n]{1,180})』|"([^"\n]{1,180})"']
+    scan = _prepare_quote_scan_text(chunk)
+    patterns = [r'“([^“”\n]{1,180})”|「([^「」\n]{1,180})」|『([^『』\n]{1,180})』|"([^"\n“”「」『』]{1,180})"']
     found: list[str] = []
     for pat in patterns:
-        for m in re.finditer(pat, chunk):
+        for m in re.finditer(pat, scan):
             raw = next(part for part in m.groups() if part).strip()
             if _is_stat_block(raw) or _NARRATOR_TAG_RE.search(raw) or _THIRD_PERSON_NARRATION_RE.search(raw):
                 continue
-            # Reject inter-quote narration caught between an unmatched closing ASCII `"` and a later opening `"`
-            if match_is_ascii_gap := (m.group(4) is not None and re.search(r"[。！？!?]\s*(?:他|她|它)", raw)):
+            # Reject inter-quote narration caught between an unmatched closing ASCII `"` (preceded by `。！？…`)
+            # and a later quote (e.g. `在想什么呢？" 正在给他泡茶的她... "`)!
+            if m.group(4) is not None and (
+                (m.start() > 0 and scan[m.start() - 1] in "。！？!?…")
+                or re.search(r"[。！？!?]\s*(?:他|她|它)", raw)
+            ):
                 continue
             if any(bad in raw for bad in ("一旁的", "旁边的", "面前的", "接着说", "沉默了")):
                 continue
             # Reject inline scare-quote terms/nicknames (e.g. `游戏里的“老公”`, `所谓的“考古专家”`, `新游戏“第二世界”`)
             # unless preceded by a speech cue or containing terminal/pause punctuation!
-            before_ctx = chunk[max(0, m.start() - 6) : m.start()]
+            before_ctx = scan[max(0, m.start() - 6) : m.start()]
             has_speech_punct = bool(re.search(r"[，。！？!?…~～、,.]", raw))
             has_speech_verb = bool(re.search(r"[说道问喊叫回笑道答骂叹低轻冷笑][:：]?\s*$", before_ctx))
             if not has_speech_punct and not has_speech_verb and len(raw) <= 6:
@@ -211,7 +231,8 @@ def _extract_dialogues(chunk: str) -> list[str]:
 
 def _extract_dialogue_records(chunk: str, character_names: list[str] | None = None) -> list[tuple[str, str]]:
     """Return `(clean_text, speaker)` pairs using local attribution cues and turn-taking."""
-    names = [_canonical_character_name(n) for n in (character_names or _extract_character_names(chunk))]
+    scan = _prepare_quote_scan_text(chunk)
+    names = [_canonical_character_name(n) for n in (character_names or _extract_character_names(scan))]
     names = list(dict.fromkeys(n for n in names if n))
     aliases: dict[str, str] = {}
     for name in names:
@@ -220,18 +241,21 @@ def _extract_dialogue_records(chunk: str, character_names: list[str] | None = No
             aliases[alias] = name
     records: list[tuple[str, str]] = []
     last_speaker = ""
-    quote_re = re.compile(r'“([^“”\n]{1,180})”|「([^「」\n]{1,180})」|『([^『』\n]{1,180})』|"([^"\n]{1,180})"')
+    quote_re = re.compile(r'“([^“”\n]{1,180})”|「([^「」\n]{1,180})」|『([^『』\n]{1,180})』|"([^"\n“”「」『』]{1,180})"')
     cues = r"说道|笑道|问道|喊道|答道|回道|发过来|发消息|发来|回消息|回过去|叫道|低声|轻声|冷声|开口"
-    for match in quote_re.finditer(str(chunk or "")):
+    for match in quote_re.finditer(scan):
         raw = next((part for part in match.groups() if part), "").strip()
         if not raw or _is_stat_block(raw) or _NARRATOR_TAG_RE.search(raw) or _THIRD_PERSON_NARRATION_RE.search(raw):
             continue
-        if match.group(4) is not None and re.search(r"[。！？!?]\s*(?:他|她|它)", raw):
+        if match.group(4) is not None and (
+            (match.start() > 0 and scan[match.start() - 1] in "。！？!?…")
+            or re.search(r"[。！？!?]\s*(?:他|她|它)", raw)
+        ):
             continue
         if any(bad in raw for bad in ("一旁的", "旁边的", "面前的", "接着说", "沉默了")):
             continue
-        before = chunk[max(0, match.start() - 70) : match.start()]
-        after = chunk[match.end() : match.end() + 70]
+        before = scan[max(0, match.start() - 70) : match.start()]
+        after = scan[match.end() : match.end() + 70]
         has_punct = bool(re.search(r"[，。！？!?…~～、,.]", raw))
         has_verb = bool(re.search(rf"(?:{cues})[:：]?\s*$", before))
         if not has_punct and not has_verb and len(raw) <= 6:
@@ -321,7 +345,7 @@ def _is_plausible_cn_name(cand: str, *, allow_translit: bool = True) -> bool:
         return False
     if cand[0] in _BAD_CHAR_PREFIX:
         return False
-    if cand[-1] in set("的地得了着过在把被从对向和与呢吧吗呀啊哦嗯哈摇说笑看听问答走跑坐站躺上中下里外我你他她它时前后间"):
+    if cand[-1] in set("的地得了着过在把被从对向和与呢吧吗呀啊哦嗯哈摇说笑看听问答走跑坐站躺上中下里外我你他她它时前后间就也都还再又才只很太最挺更不没别"):
         return False
     # Transliterated foreign/sci-fi names (e.g. 爱尔莎, 艾莉丝, 克里斯)
     if allow_translit and len(cand) in (2, 3, 4):

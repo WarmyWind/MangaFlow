@@ -371,8 +371,70 @@ const VERTICAL_KINSOKU_NO_END = new Set(
   Array.from('﹁﹃︵︽︻︿「『（【《“‘(['),
 );
 
-function layoutVerticalColumns(rawText: string, maxCharsPerCol: number): string[][] {
+// Atomic CJK + ASCII tokenizer matching backend `compositor._tokenize_cjk_atomic` 1:1
+// so model codes (`PR3-7150`, `RX-78-2`, `v2.0`) NEVER split mid-code in the live canvas!
+const OCR_SPLIT_CODE_RE = /(?<![A-Za-z0-9])([A-Za-z]{1,5}\d*[-_]\d+)\s+(\d{1,5})(?=$|[\u3400-\u9fff\s，。！？；：、,.!?)）])/g;
+
+function isAsciiAlnum(ch: string): boolean {
+  if (!ch) return false;
+  const c = ch.charCodeAt(0);
+  return (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122);
+}
+
+function isAsciiRunToken(tok: string): boolean {
+  return tok.length >= 2 && isAsciiAlnum(tok[0]) && /^[\x21-\x7e]+$/.test(tok);
+}
+
+function verticalTokenCells(tok: string): number {
+  if (tok === '⋮⋮' || tok === '……' || tok === '——') return 2.0;
+  if (tok === '？！' || tok === '！？' || tok === '！！' || tok === '？？') return 1.0;
+  if (tok.length === 2 && /^[A-Za-z0-9]{2}$/.test(tok)) return 1.0;
+  if (tok.length >= 3 && isAsciiRunToken(tok)) {
+    return Math.min(10.0, Math.max(1.8, tok.length * 0.64));
+  }
+  return 1.0;
+}
+
+function tokenizeVerticalCjkAtomic(line: string): string[] {
+  const tokens: string[] = [];
+  const chars = Array.from(line);
+  const n = chars.length;
+  let i = 0;
+  while (i < n) {
+    const pair = i + 1 < n ? chars[i] + chars[i + 1] : '';
+    if (pair === '……' || pair === '——' || pair === '？！' || pair === '！？' || pair === '！！' || pair === '？？') {
+      tokens.push(pair === '……' ? '⋮⋮' : pair);
+      i += 2;
+    } else if (isAsciiAlnum(chars[i])) {
+      let j = i + 1;
+      while (j < n) {
+        if (isAsciiAlnum(chars[j])) {
+          j += 1;
+        } else if (
+          '.-_:,/'.includes(chars[j]) &&
+          j + 1 < n &&
+          isAsciiAlnum(chars[j + 1]) &&
+          (!',:'.includes(chars[j]) || (/\d/.test(chars[j - 1]) && /\d/.test(chars[j + 1])))
+        ) {
+          j += 1;
+        } else {
+          break;
+        }
+      }
+      if (j < n && chars[j] === '%') j += 1;
+      tokens.push(chars.slice(i, j).join(''));
+      i = j;
+    } else {
+      tokens.push(VERTICAL_CHAR_MAP[chars[i]] || chars[i]);
+      i += 1;
+    }
+  }
+  return tokens;
+}
+
+export function layoutVerticalColumns(rawText: string, maxCharsPerCol: number): string[][] {
   const clean = (rawText || '')
+    .replace(OCR_SPLIT_CODE_RE, '$1$2')
     .replace(/\.{2,}/g, '……')
     .replace(/(?<!…)…(?!…)/g, '……')
     .trim();
@@ -385,45 +447,44 @@ function layoutVerticalColumns(rawText: string, maxCharsPerCol: number): string[
       columns.push([' ']);
       continue;
     }
-    const chars = Array.from(para);
-    const tokens: string[][] = [];
-    for (let i = 0; i < chars.length; i++) {
-      if (chars[i] === '…' && chars[i + 1] === '…') {
-        tokens.push(['⋮', '⋮']);
-        i += 1;
-      } else {
-        tokens.push([VERTICAL_CHAR_MAP[chars[i]] || chars[i]]);
-      }
-    }
+    const rawTokens = tokenizeVerticalCjkAtomic(para);
+    // Expand `⋮⋮` back into 2 vertical dot cells while keeping multi-char ASCII codes atomic!
+    const atoms: { items: string[]; cells: number; first: string }[] = rawTokens.map((t) =>
+      t === '⋮⋮'
+        ? { items: ['⋮', '⋮'], cells: 2.0, first: '⋮' }
+        : { items: [t], cells: verticalTokenCells(t), first: t[0] || '' },
+    );
     let cur: string[] = [];
-    for (const tok of tokens) {
-      const first = tok[0];
-      if (cur.length === 0 && VERTICAL_KINSOKU_NO_START.has(first) && columns.length > 0) {
-        columns[columns.length - 1].push(...tok);
+    let curCells = 0;
+    for (const atom of atoms) {
+      const isHanging = atom.items.length === 1 && atom.items[0].length === 1 && VERTICAL_KINSOKU_NO_START.has(atom.first);
+      if (cur.length === 0 && isHanging && columns.length > 0) {
+        columns[columns.length - 1].push(...atom.items);
         continue;
       }
-      if (cur.length + tok.length > maxC) {
-        if (tok.length === 1 && VERTICAL_KINSOKU_NO_START.has(first)) {
-          cur.push(...tok);
-          columns.push(cur);
-          cur = [];
-          continue;
-        }
-        if (cur.length > 0 && VERTICAL_KINSOKU_NO_END.has(cur[cur.length - 1])) {
+      if (cur.length > 0 && curCells + atom.cells > maxC + 0.05 && !isHanging) {
+        if (VERTICAL_KINSOKU_NO_END.has(cur[cur.length - 1])) {
           const moved = cur.pop()!;
           if (cur.length > 0) columns.push(cur);
-          cur = [moved, ...tok];
+          cur = [moved, ...atom.items];
+          curCells = verticalTokenCells(moved) + atom.cells;
         } else {
-          if (cur.length > 0) columns.push(cur);
-          cur = [...tok];
+          columns.push(cur);
+          cur = [...atom.items];
+          curCells = atom.cells;
         }
       } else {
-        cur.push(...tok);
+        cur.push(...atom.items);
+        curCells += atom.cells;
       }
     }
     if (cur.length > 0) columns.push(cur);
   }
   return columns.length > 0 ? columns : [[' ']];
+}
+
+if (typeof window !== 'undefined') {
+  (window as unknown as Record<string, unknown>).__mfLayoutVerticalColumns = layoutVerticalColumns;
 }
 
 interface VerticalTextProps {
@@ -495,13 +556,52 @@ class VerticalMangaText extends FabricObject {
 
     columns.forEach((colChars, colIdx) => {
       const cx = startX - colIdx * colStep;
-      const colH = (colChars.length - 1) * charStep;
-      const startY = -colH / 2;
+      const totalCells = colChars.reduce((acc, t) => acc + verticalTokenCells(t), 0);
+      const colH = Math.max(0, totalCells * charStep);
+      let cursorY = -colH / 2;
 
-      colChars.forEach((ch, rowIdx) => {
-        const cy = startY + rowIdx * charStep;
+      colChars.forEach((ch) => {
+        const tCells = verticalTokenCells(ch);
+        const spanPx = tCells * charStep;
+        const cy = cursorY + spanPx / 2;
+        cursorY += spanPx;
         ctx.save();
-        if (ch === '⋮') {
+        if (ch.length >= 3 && isAsciiRunToken(ch)) {
+          // 90° CW rotated unbroken alphanumeric code (e.g. `PR3-7150`, `RX-78-2`, `v2.0`) matching backend!
+          ctx.translate(cx, cy);
+          ctx.rotate(Math.PI / 2);
+          const measured = ctx.measureText(ch).width || spanPx;
+          const fitScale = measured > spanPx * 0.94 ? (spanPx * 0.94) / measured : 1;
+          if (fitScale < 0.99) ctx.scale(fitScale, fitScale);
+          if (this.textStroke && this.textStrokeWidth > 0) {
+            ctx.strokeStyle = this.textStroke;
+            ctx.lineWidth = this.textStrokeWidth;
+            ctx.strokeText(ch, 0, 0);
+          }
+          ctx.fillStyle = String(this.fill || '#111111');
+          ctx.fillText(ch, 0, 0);
+        } else if (
+          (ch.length === 2 && /^[A-Za-z0-9]{2}$/.test(ch)) ||
+          ch === '？！' ||
+          ch === '！？' ||
+          ch === '！！' ||
+          ch === '？？'
+        ) {
+          // Tate-chu-yoko (纵中横): upright side-by-side pair inside 1 vertical cell
+          const subFs = Math.max(9, Math.round(fs * 0.78));
+          ctx.font = `${this.fontWeight || 600} ${subFs}px ${this.fontFamily || '"Noto Serif SC", serif'}`;
+          if (this.textStroke && this.textStrokeWidth > 0) {
+            ctx.strokeStyle = this.textStroke;
+            ctx.lineWidth = this.textStrokeWidth;
+            ctx.strokeText(ch, cx, cy);
+          }
+          ctx.fillStyle = String(this.fill || '#111111');
+          ctx.fillText(ch, cx, cy);
+        } else if (ch === '——') {
+          const lineW = Math.max(2, fs * 0.09);
+          ctx.fillStyle = String(this.fill || '#111111');
+          ctx.fillRect(cx - lineW / 2, cy - spanPx * 0.44, lineW, spanPx * 0.88);
+        } else if (ch === '⋮') {
           // Draw 3 crisp vertical ink dots directly (100% font-independent! BB-UX-R2-03)
           const r = Math.max(1.5, fs * 0.085);
           const span = fs * 0.29;
@@ -640,10 +740,13 @@ function measureVerticalTextBounds(text: string, fontSize: number, maxBoxH: numb
   const maxColHeight = Math.max(fs * 2.2, maxBoxH);
   const maxCharsPerCol = Math.max(3, Math.floor(maxColHeight / charStep));
   const columns = layoutVerticalColumns(raw, maxCharsPerCol);
-  const maxRows = Math.max(1, ...columns.map((c) => c.length));
+  const maxRows = Math.max(
+    1,
+    ...columns.map((c) => c.reduce((acc, tok) => acc + verticalTokenCells(tok), 0)),
+  );
   return {
     w: Math.max(fs * 1.3, (columns.length - 1) * colStep + fs * 1.25),
-    h: Math.max(fs * 1.3, (maxRows - 1) * charStep + fs * 1.25),
+    h: Math.max(fs * 1.3, maxRows * charStep + fs * 0.35),
   };
 }
 

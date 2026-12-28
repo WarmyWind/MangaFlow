@@ -523,11 +523,11 @@ def _estimate_bubble_half_extents(
             box = _measure_bubble_box(ImageDraw.Draw(scratch), panel, item, style, scale=1)
             hw = min(0.42, max(0.06, float(box["clamp_hw"]) / pw))
             hh = min(0.42, max(0.06, float(box["clamp_hh"]) / ph))
-            # The shout renderer extends beyond its nominal ellipse. Include
-            # the complete starburst footprint in every face/salient collision.
+            # The shout renderer extends beyond its nominal ellipse by ~18-22% at outer starburst tips.
+            # Include the full outer spike footprint in every face/salient collision!
             if item.kind == BubbleKind.SHOUT:
-                hw = min(0.44, hw * 1.16)
-                hh = min(0.44, hh * 1.16)
+                hw = min(0.46, hw * 1.22)
+                hh = min(0.46, hh * 1.22)
             return hw, hh
         except Exception:
             pass
@@ -535,7 +535,7 @@ def _estimate_bubble_half_extents(
     n_chars = max(2, len(item.text))
     fs = float(item.font_size or (29 if item.kind == BubbleKind.SHOUT else 25))
     orient = item.orientation or orientation
-    mult = 1.18 if item.kind == BubbleKind.SHOUT else 1.02
+    mult = 1.24 if item.kind == BubbleKind.SHOUT else 1.02
 
     if orient == TextOrientation.VERTICAL:
         max_c = max(6, min(11, int((ph * 0.56) / (fs * 1.15))))
@@ -737,10 +737,10 @@ def _infer_offline_protected_faces(panel: PanelSpec) -> list[dict[str, Any]]:
     if panel.character_ids:
         if len(panel.character_ids) >= 3:
             # 3+ person group shot: protect the upper-center ensemble head band (wider on panoramic frames
-            # so far-left/far-right characters' hairlines stay clear of jagged shout/speech bubbles!).
+            # so far-left/far-right characters' hairlines & eyes stay clear of jagged shout starburst tips!).
             pw_r = float(panel.rect[2]) if panel.rect and len(panel.rect) >= 4 else 1.0
             ph_r = float(panel.rect[3]) if panel.rect and len(panel.rect) >= 4 else 1.0
-            ens_box = (0.16, 0.14, 0.84, 0.54) if (pw_r / max(1.0, ph_r)) > 1.65 else (0.22, 0.14, 0.78, 0.54)
+            ens_box = (0.14, 0.14, 0.86, 0.56) if (pw_r / max(1.0, ph_r)) > 1.65 else (0.22, 0.14, 0.78, 0.54)
             protected.append({"name": "center_subject:ensemble_heads", "box": ens_box, "synthetic": True})
         elif panel.role == PanelRole.CLOSEUP:
             protected.append({"name": "center_subject:closeup", "box": (0.28, 0.16, 0.72, 0.76), "synthetic": True})
