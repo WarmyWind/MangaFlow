@@ -18,11 +18,13 @@ import {
 import {
   getStyleLock,
   harmonizeSceneTone,
+  polishProject,
   runStyleCoherenceAudit,
   updateStyleLock,
 } from '../api/workbench';
 import type {
   ProjectDetail,
+  QualityGateSummary,
   ScenePanel,
   StyleAnchorCandidate,
   StyleBibleConfig,
@@ -66,6 +68,7 @@ const FLAG_LABELS_ZH: Record<string, string> = {
   intra_page_jump: '同页画风跳变',
   style_signature_drift: '画风特征漂移',
   ai_baked_text_or_bubble: '疑似烤字/伪气泡',
+  internal_panel_split: '疑似格内分屏',
   corner_watermark_artifact: '角落水印残留',
   source_structure_mismatch: '原图结构偏移',
   monochrome_color_bleed: '黑白串色漂移',
@@ -82,6 +85,7 @@ function formatFlagZh(flag: string): string {
   if (key.includes('jump')) return '同页画风跳变';
   if (key.includes('signature')) return '画风特征漂移';
   if (key.includes('baked_text') || key.includes('bubble')) return '疑似烤字/伪气泡';
+  if (key.includes('split')) return '疑似格内分屏';
   if (key.includes('watermark')) return '角落水印残留';
   if (key.includes('structure')) return '原图结构偏移';
   if (key.includes('color_bleed')) return '黑白串色漂移';
@@ -125,6 +129,9 @@ export const StyleLockStudioCard: React.FC<StyleLockStudioCardProps> = ({
   const [saving, setSaving] = useState<boolean>(false);
   const [auditing, setAuditing] = useState<boolean>(false);
   const [harmonizing, setHarmonizing] = useState<boolean>(false);
+  const [polishing, setPolishing] = useState<boolean>(false);
+  const [polishHasBackup, setPolishHasBackup] = useState<boolean>(false);
+  const [lastQualityGate, setLastQualityGate] = useState<QualityGateSummary | null>(null);
 
   const [localBible, setLocalBible] = useState<StyleBibleConfig | null>(null);
   const [candidates, setCandidates] = useState<StyleAnchorCandidate[]>([]);
@@ -147,6 +154,8 @@ export const StyleLockStudioCard: React.FC<StyleLockStudioCardProps> = ({
         }
       }
       setCandidates(res?.candidate_anchors || []);
+      setPolishHasBackup(Boolean(res?.polish_has_backup));
+      setLastQualityGate(res?.last_quality_gate || null);
     } catch {
       // Graceful non-fatal fallback if backend route isn't mounted yet
     } finally {
@@ -239,6 +248,34 @@ export const StyleLockStudioCard: React.FC<StyleLockStudioCardProps> = ({
       );
     } finally {
       setHarmonizing(false);
+    }
+  };
+
+  const handleCommercialPolish = async (revert: boolean) => {
+    setPolishing(true);
+    try {
+      const res = await polishProject(project.id, {
+        pages: [currentPage || 1],
+        harmonize_strength: revert ? undefined : toneStrength,
+        backup: !revert,
+        revert,
+        recompose: true,
+      });
+      setPolishHasBackup(Boolean(res?.has_backup));
+      await onPageHarmonized?.();
+      onToast?.(
+        revert
+          ? `已撤销还原第 ${currentPage} 页商业精修（${res.panels_processed} 格）`
+          : `第 ${currentPage} 页 0 显存商业精修完成（高光压缩 + 护线调色 + 墨线微对比，共 ${res.panels_processed} 格）！`,
+        'success',
+      );
+    } catch (e) {
+      onToast?.(
+        `${revert ? '撤销精修' : '商业精修'}失败: ${e instanceof Error ? e.message : String(e)}`,
+        'error',
+      );
+    } finally {
+      setPolishing(false);
     }
   };
 
@@ -686,6 +723,103 @@ export const StyleLockStudioCard: React.FC<StyleLockStudioCardProps> = ({
               </button>
             </div>
           </div>
+
+          {/* 5. R5 Commercial Manga Polish (0-VRAM Filmic Roll-Off + Tone + Ink Micro-Contrast) */}
+          <div
+            data-testid="style-lock-polish-section"
+            className="rounded-lg bg-studio-panel/75 border border-studio-border p-2.5 space-y-2"
+          >
+            <div className="flex items-center justify-between gap-2 text-[11px]">
+              <span className="font-semibold text-studio-text flex items-center gap-1">
+                <Sparkles className="w-3.5 h-3.5 studio-accent-text shrink-0" />
+                <span>商业级精修（0显存）</span>
+              </span>
+              {polishHasBackup && (
+                <span
+                  data-testid="style-lock-polish-backup-badge"
+                  className="px-1.5 py-0.5 rounded-full studio-badge-emerald text-[9.5px] font-semibold"
+                >
+                  已留档可还原
+                </span>
+              )}
+            </div>
+            <p className="text-[9.5px] text-studio-muted leading-snug">
+              高光柔和压缩防洗白、锚点护线统一色调、边缘墨线锐化，自动留档支持一键无损撤销。
+            </p>
+            <div className="grid grid-cols-3 gap-1.5">
+              <button
+                type="button"
+                data-testid="style-lock-polish-apply-btn"
+                disabled={polishing || harmonizing}
+                onClick={() => void handleCommercialPolish(false)}
+                className="col-span-2 h-7.5 py-1 px-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-[10.5px] font-semibold flex items-center justify-center gap-1 disabled:opacity-45 transition"
+              >
+                {polishing ? (
+                  <Loader2 className="w-3 h-3 animate-spin" />
+                ) : (
+                  <Sparkles className="w-3 h-3" />
+                )}
+                <span>商业精修</span>
+              </button>
+              <button
+                type="button"
+                data-testid="style-lock-polish-revert-btn"
+                disabled={polishing || harmonizing}
+                onClick={() => void handleCommercialPolish(true)}
+                className="h-7.5 py-1 px-2 rounded-lg bg-studio-surface hover:bg-studio-hover border border-studio-border text-[10.5px] font-medium text-studio-secondary hover:text-studio-text flex items-center justify-center gap-1 disabled:opacity-45 transition"
+              >
+                <RotateCcw className="w-3 h-3" />
+                <span>撤销精修</span>
+              </button>
+            </div>
+          </div>
+
+          {/* 6. Persisted Auto Quality Gate Self-Heal Report */}
+          {lastQualityGate && (
+            <div
+              data-testid="style-lock-quality-gate-card"
+              className="rounded-lg bg-studio-panel border border-studio-border p-2.5 space-y-1.5"
+            >
+              <div className="flex items-center justify-between gap-1.5">
+                <span className="text-[11px] font-semibold text-studio-text flex items-center gap-1">
+                  <ShieldCheck className="w-3.5 h-3.5 studio-accent-text shrink-0" />
+                  <span>自动质检自愈战报</span>
+                </span>
+                <span
+                  className={`px-1.5 py-0.5 rounded-full text-[9.5px] font-bold ${
+                    lastQualityGate.ready_for_release ? 'qa-pill-green' : 'qa-pill-amber'
+                  }`}
+                >
+                  {lastQualityGate.ready_for_release ? '90+ 达标' : '待复核'}
+                </span>
+              </div>
+              <div className="grid grid-cols-2 gap-1.5 text-[10px] font-mono">
+                <div className="rounded bg-studio-surface border border-studio-border px-2 py-1 flex items-center justify-between">
+                  <span className="text-studio-muted">VQA</span>
+                  <span className="font-semibold text-studio-text">
+                    {Math.round(lastQualityGate.before_vqa ?? lastQualityGate.vqa_before ?? 0)}→
+                    {Math.round(lastQualityGate.after_vqa ?? lastQualityGate.vqa_after ?? 0)}
+                  </span>
+                </div>
+                <div className="rounded bg-studio-surface border border-studio-border px-2 py-1 flex items-center justify-between">
+                  <span className="text-studio-muted">画风锁</span>
+                  <span className="font-semibold text-studio-text">
+                    {(lastQualityGate.before_sl ?? lastQualityGate.style_before ?? 0).toFixed(1)}→
+                    {(lastQualityGate.after_sl ?? lastQualityGate.style_after ?? 0).toFixed(1)}
+                  </span>
+                </div>
+              </div>
+              <div className="flex items-center justify-between gap-1.5 text-[9.5px] text-studio-secondary flex-wrap">
+                {lastQualityGate.anchor_panel_id && (
+                  <span className="font-mono">锚点 {lastQualityGate.anchor_panel_id}</span>
+                )}
+                <span>
+                  自动修复 {(lastQualityGate.repaired_panels || []).length} 格
+                  {lastQualityGate.polish_applied && !lastQualityGate.polish_reverted ? ' · 已商业精修' : ''}
+                </span>
+              </div>
+            </div>
+          )}
         </div>
       )}
     </section>

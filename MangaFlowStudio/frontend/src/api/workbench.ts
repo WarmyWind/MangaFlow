@@ -1,5 +1,7 @@
 import { studioApi } from './client';
 import type {
+  CommercialPolishRequest,
+  CommercialPolishResponse,
   HarmonizeSceneToneRequest,
   HarmonizeSceneToneResponse,
   StyleCoherenceAuditResponse,
@@ -23,5 +25,10 @@ export const harmonizeSceneTone = (
   projectId: string,
   opts: HarmonizeSceneToneRequest = {},
 ): Promise<HarmonizeSceneToneResponse> => studioApi.harmonizeSceneTone(projectId, opts);
+
+export const polishProject = (
+  projectId: string,
+  opts: CommercialPolishRequest = {},
+): Promise<CommercialPolishResponse> => studioApi.polishProject(projectId, opts);
 
 export { studioApi };

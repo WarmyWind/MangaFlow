@@ -945,7 +945,7 @@ COMIC_REDRAW_MODES: list[dict[str, Any]] = [
         "badge": "村田级精绘 · 强烈推荐",
         "accent_gradient": ["#f59e0b", "#ef4444"],
         "legacy_redraw_mode": "artist_style",
-        "recommended_style": "watercolor_shojo",
+        "recommended_style": "full_color_anime",
         "color_mode": "full_color",
         "recommended_denoise": 0.72,
         "fidelity_default": 0.35,
@@ -953,7 +953,7 @@ COMIC_REDRAW_MODES: list[dict[str, Any]] = [
         "auto_visual_qa": True,
         "auto_quality_gate": True,
         "recommended_loras": [
-            {"name": r"MOSS\Style\MOSS-Image-Anime-LoRA.safetensors", "strength": 0.48, "enabled": True},
+            {"name": r"MOSS\Style\MOSS-Image-Anime-LoRA-ComfyUI.safetensors", "strength": 0.18, "enabled": True},
         ],
         "prompt_directive": (
             "Commercial theatrical full-color Japanese anime manga masterwork redraw elevating rough webcomic linework "
@@ -1023,7 +1023,7 @@ COMIC_REDRAW_MODES: list[dict[str, Any]] = [
         "auto_visual_qa": True,
         "auto_quality_gate": True,
         "recommended_loras": [
-            {"name": r"MOSS\Style\MOSS-Image-Anime-LoRA.safetensors", "strength": 0.48, "enabled": True},
+            {"name": r"MOSS\Style\MOSS-Image-Anime-LoRA-ComfyUI.safetensors", "strength": 0.48, "enabled": True},
         ],
         "prompt_directive": (
             "Authentic hand-drawn 2D Japanese anime manga style transfer converting source panels into refined thin-ink 2D cel "

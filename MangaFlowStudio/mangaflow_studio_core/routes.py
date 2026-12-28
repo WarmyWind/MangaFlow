@@ -35,6 +35,7 @@ from .bgm_studio import (
     export_project_share_poster,
     list_bgm_presets,
 )
+from .commercial_polish import polish_project_panels
 from .living_layers import ensure_panel_25d_layers
 from .sfx_studio import ensure_comic_sfx_mp3, list_comic_sfx_presets
 from .style_lock import (
@@ -3498,6 +3499,67 @@ async def wb_project_harmonize_scene_tone(request: web.Request) -> web.Response:
         return _json_error(str(exc), status=500)
 
 
+async def wb_project_polish(request: web.Request) -> web.Response:
+    """Run reversible 0-VRAM Commercial Manga Polish (highlight roll-off + tone harmonize + ink crispness) or revert."""
+    _check_ipc_auth(request)
+    pid = request.match_info["project_id"]
+    payload = await _read_json_body(request, allow_empty=True)
+    raw_pages = payload.get("pages")
+    pages_arg: list[int] | None = None
+    if isinstance(raw_pages, list) and raw_pages:
+        try:
+            pages_arg = [int(x) for x in raw_pages]
+        except (TypeError, ValueError):
+            return _json_error("pages must be a list of 1-based integers", status=400)
+    raw_panels = payload.get("panel_ids")
+    panels_arg: list[str] | None = None
+    if isinstance(raw_panels, list) and raw_panels:
+        panels_arg = [str(x).strip() for x in raw_panels if str(x).strip()]
+    strength_arg: float | None = None
+    if payload.get("harmonize_strength") is not None:
+        try:
+            strength_arg = float(payload["harmonize_strength"])
+        except (TypeError, ValueError):
+            return _json_error("harmonize_strength must be a float in [0.0, 0.45]", status=400)
+    recompose_flag = bool(payload.get("recompose", True))
+    try:
+        res = await asyncio.to_thread(
+            polish_project_panels,
+            request.app[KEY_PROJECTS_DIR],
+            pid,
+            pages=pages_arg,
+            panel_ids=panels_arg,
+            harmonize_strength=strength_arg,
+            backup=bool(payload.get("backup", True)),
+            revert=bool(payload.get("revert", False)),
+            recompose=recompose_flag,
+        )
+        if recompose_flag and res.get("affected_pages"):
+            hub: WorkbenchEventHub = request.app[KEY_EVENT_HUB]
+            await hub.broadcast(
+                "scene_patch",
+                {
+                    "project_id": pid,
+                    "reason": "commercial_polished",
+                    "reverted": bool(res.get("reverted")),
+                    "affected_pages": res.get("affected_pages", []),
+                    "panels_processed": res.get("panels_processed", 0),
+                    "has_backup": bool(res.get("has_backup")),
+                    "reload_page": True,
+                    "reload_project": True,
+                },
+                origin="desktop",
+            )
+        return _no_cache_json(res)
+    except FileNotFoundError as exc:
+        return _json_error(str(exc), status=404)
+    except (ValueError, KeyError, TypeError) as exc:
+        return _json_error(str(exc), status=400)
+    except Exception as exc:
+        LOGGER.exception("Commercial polish failed for %s", pid)
+        return _json_error(str(exc), status=500)
+
+
 # ============================================================================
 # Async Generation Jobs & Live SSE Progress
 # ============================================================================
@@ -3822,6 +3884,8 @@ def create_studio_app(
     app.router.add_post("/api/workbench/projects/{project_id}/style-lock", wb_project_style_lock_post)
     app.router.add_post("/api/workbench/projects/{project_id}/style-coherence-audit", wb_project_style_coherence_audit)
     app.router.add_post("/api/workbench/projects/{project_id}/harmonize-scene-tone", wb_project_harmonize_scene_tone)
+    app.router.add_post("/api/workbench/projects/{project_id}/polish", wb_project_polish)
+    app.router.add_post("/api/projects/{project_id}/polish", wb_project_polish)
     app.router.add_post("/api/workbench/projects/{project_id}/panels/{panel_id}/params", wb_panel_save_params)
     app.router.add_post("/api/workbench/projects/{project_id}/panels/{panel_id}/fx", wb_panel_set_fx)
     app.router.add_post("/api/workbench/projects/{project_id}/panels/{panel_id}/director-chips", wb_panel_director_chips)

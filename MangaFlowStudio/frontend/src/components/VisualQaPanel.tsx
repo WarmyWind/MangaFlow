@@ -433,7 +433,9 @@ export const PanelVisualQaCard: React.FC<PanelVisualQaCardProps> = ({
               <div className="flex items-center justify-between gap-1.5">
                 <span className="font-semibold text-studio-text flex items-center gap-1 min-w-0 truncate">
                   <AlertTriangle className="w-3 h-3 text-amber-500 shrink-0" />
-                  <span className="truncate">{domainLabelZh(def.domain)}</span>
+                  <span className="truncate">
+                    {def.defect_type === 'internal_panel_split' ? '格内分屏割裂' : domainLabelZh(def.domain)}
+                  </span>
                 </span>
                 <span
                   className={`px-1.5 py-0.5 rounded text-[9.5px] font-semibold shrink-0 ${

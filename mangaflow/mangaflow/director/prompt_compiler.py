@@ -658,16 +658,19 @@ def _framing_guidance_natural(role: PanelRole) -> str:
 # consumes visual descriptions, including on Step 4 recompiles and MOSS JSON layouts.
 # Keep positive FRAME_LOCK free of pink-elephant text/letter/bubble nouns (enforced in TEXT_NEGATIVE).
 FRAME_LOCK = (
+    "one single unified unbroken scene across the entire canvas, "
     "single continuous borderless full-bleed artwork, unified single camera view, "
     "clean unlettered illustration"
 )
 INK_LOCK = "pure black and white ink, monochrome, neutral grayscale halftone screentones, zero color"
 TEXT_NEGATIVE = (
+    "4koma, yonkoma, four-panel, comic strip, multi-panel comic page, split screen, "
+    "diptych, triptych, collage, vertical divider, white gutter, black divider line, "
+    "panel grid, storyboard grid, split frame, inset panel, picture-in-picture, panel borders, "
     "text, Chinese text, Japanese text, English letters, gibberish, garbled text, "
     "book cover typography, subtitles, speech bubbles, legacy speech bubble, balloon outlines, "
     "SFX lettering, katakana sfx, faux caption box, corner text box, watermark, scanlation credit, "
-    "signature, logo, UI, multi-panel comic page, split screen, inset panel, picture-in-picture, "
-    "panel borders, duplicate composition, overexposed whiteout, bleached highlights"
+    "signature, logo, UI, duplicate composition, overexposed whiteout, bleached highlights"
 )
 
 
@@ -1983,6 +1986,14 @@ def compile_moss_json_layout(
     h = _align16(int(height or panel.gen_size[1]))
     regions_pack = compile_panel_regions(panel, manifest)
     has_multi_regions = bool(regions_pack and len(regions_pack.get("regions") or []) >= 2)
+    # Tight multi-char close-ups/inserts and ultra-wide strips (`ar >= 2.10`) render far cleaner
+    # as one unified continuous natural-language scene; partitioning them into side-by-side boxes
+    # biases MOSS-Image toward drawing internal vertical comic split lines or 4-koma gutters!
+    if has_multi_regions and (
+        panel.role in (PanelRole.CLOSEUP, PanelRole.INSERT)
+        or (w / max(1, h)) >= 2.10
+    ):
+        return None
     is_wide_solo = bool(
         not has_multi_regions
         and len(panel.character_ids) == 1
@@ -2020,14 +2031,21 @@ def compile_moss_json_layout(
         summary_bits.insert(0, " ".join(ref_anchors))
     if eff_cm == ColorMode.MONOCHROME:
         summary_bits.append("Strictly pure monochrome black ink, white paper, and crisp halftone screentones, zero color.")
-    summary_bits.append("Single continuous borderless illustration filling 100% of the canvas edge-to-edge with zero panel borders, zero split lines, and zero printed text.")
+    summary_bits.append(
+        "One single unified continuous borderless illustration filling 100% of the canvas edge-to-edge "
+        "with all subjects sharing one unbroken background, zero panel borders, zero split lines, and zero printed text."
+    )
 
     items: list[dict[str, Any]] = []
     item_chars: list[CharacterBible] = []
     if has_multi_regions:
         regions = regions_pack["regions"]  # type: ignore[index]
-        # Distribute non-overlapping horizontal bounding boxes cleanly across the canvas
+        # Place multi-character boxes contiguously in mid-stage with breathing outer margins and ZERO
+        # vertical center gutter gap (eliminating MOSS diptych/vertical-divider priors while keeping
+        # left-to-right monotonic ordering `x1_left <= x0_right`).
         n = len(regions)
+        span_x0, span_x1 = (0.10, 0.90) if n == 2 else (0.06, 0.94)
+        step = (span_x1 - span_x0) / float(n)
         for idx, reg in enumerate(regions):
             cid = str(reg.get("character_id", ""))
             ch = manifest.get_character(cid)
@@ -2035,10 +2053,10 @@ def compile_moss_json_layout(
                 continue
             sv = (panel.character_states or {}).get(cid, "")
             c_desc = character_descriptor_for_role(ch, panel.role, eff_style, state_variant=sv)
-            x0 = 0.04 + (idx * (0.92 / n))
-            x1 = min(0.96, x0 + (0.92 / n) - 0.02)
-            y0 = 0.08 if panel.role != PanelRole.FULL else 0.05
-            y1 = 0.96
+            x0 = span_x0 + idx * step
+            x1 = min(span_x1, x0 + step)
+            y0 = 0.12 if panel.role != PanelRole.FULL else 0.07
+            y1 = 0.93
             items.append(
                 {
                     "label": "character",

@@ -305,10 +305,10 @@ def test_rough_sketch_redraw_routes_to_moss_edit_with_anime_lora_and_full_text_n
     assert "heroic anatomy" not in pos_prompt.lower()
     assert "lettering" not in pos_prompt.lower() and "watermark" not in pos_prompt.lower()
 
-    # 4. Auto-attached Anime Style LoRA + calibrated Edit LoRA (0.64)
+    # 4. Auto-attached Anime Style LoRA (capped <=0.18 to block 1girl sky phantoms) + Edit LoRA (0.72)
     lora_map = {n["inputs"]["lora_name"]: n["inputs"]["strength_model"] for n in wf.values() if n.get("class_type") == "LoraLoaderModelOnly"}
     assert any(ln.startswith(r"MOSS\Style\MOSS-Image-Anime-LoRA") for ln in lora_map), lora_map
-    assert lora_map["moss_image_edit_lora_rank_64_bf16.safetensors"] == pytest.approx(0.64)
+    assert lora_map["moss_image_edit_lora_rank_64_bf16.safetensors"] == pytest.approx(0.72)
 
 
 def test_published_bw_colorize_keeps_moss_edit_and_protects_minimalist_halftone_crops(

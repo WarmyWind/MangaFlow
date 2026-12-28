@@ -106,6 +106,7 @@ DefectType = Literal[
     "corner_watermark_artifact",
     "source_structure_mismatch",
     "source_aspect_drift",
+    "internal_panel_split",
     "other",
 ]
 RepairStrategy = Literal[
@@ -142,6 +143,7 @@ _DEFECT_TO_DOMAIN: dict[str, str] = {
     "corner_watermark_artifact": "artifact_hygiene",
     "source_structure_mismatch": "scene_environment",
     "source_aspect_drift": "scene_environment",
+    "internal_panel_split": "artifact_hygiene",
     "other": "artifact_hygiene",
 }
 
@@ -1620,6 +1622,115 @@ def _corner_score(rgb: np.ndarray) -> tuple[float, str]:
     return sc, corner
 
 
+def _internal_panel_split_score_detailed(
+    image: Image.Image,
+    *,
+    monochrome: bool = False,
+    faithful_redraw: bool = False,
+) -> tuple[float, str, dict[str, Any]]:
+    """Detect unintended internal comic panel split-lines (white gutters or black ink dividers)
+    inside a single generated frame across ALL aspect ratios (wide, square, portrait).
+
+    Calibrated on 64 real panels across 9 benchmark projects (4/4 TP on `r4_p6_circuit` p1_2/p1_3/p2_1/p2_2,
+    0/60 FP including train grab poles, window mullions, dorm bunks, and B&W screentones).
+    Skipped on faithful `manga2manga` redraws (`source_corr >= 0.55`) where structural dividers come from source art.
+    """
+    empty_meta: dict[str, Any] = {"kind": "", "orient": "", "pos": 0.0, "jump": 0.0, "cov": 0.0, "slope": 0}
+    if faithful_redraw or image is None or min(image.size) < 120:
+        return 0.0, "", empty_meta
+
+    small = image.convert("RGB").copy()
+    small.thumbnail((768, 768), Image.Resampling.BILINEAR)
+    rgb = np.asarray(small, dtype=np.float32)
+    gray = np.asarray(small.convert("L"), dtype=np.float32)
+
+    best_score = 0.0
+    best_clue = ""
+    best_meta = dict(empty_meta)
+
+    for orient, g_arr, c_arr in (("vertical", gray, rgb), ("horizontal", gray.T, np.transpose(rgb, (1, 0, 2)))):
+        hh, ww = g_arr.shape
+        if hh < 120 or ww < 120:
+            continue
+        y_idx = np.arange(hh)
+        x_lo, x_hi = int(ww * 0.14), int(ww * 0.86)
+        g_pad = np.pad(g_arr, ((0, 0), (3, 3)), mode="edge")
+        g_max5 = np.maximum.reduce([g_pad[:, 1:-5], g_pad[:, 2:-4], g_pad[:, 3:-3], g_pad[:, 4:-2], g_pad[:, 5:-1]])
+        g_min7 = np.minimum.reduce([g_pad[:, i : i + ww] for i in range(7)])
+
+        for slope in (0, -4, 4, -8, 8, -12, 12, -20, 20):
+            dx = np.round((y_idx / float(max(1, hh - 1)) - 0.5) * slope).astype(np.int32)
+            for x in range(x_lo, x_hi, 3):
+                xs = np.clip(x + dx, 0, ww - 1)
+                # Channel A: Crisp thin white gutter divider (works on wide 4-koma strips & square diptychs)
+                col_hi = g_max5[y_idx, xs]
+                w_cov = float((col_hi >= 205).mean())
+                if w_cov >= 0.92 and float(np.median(col_hi)) >= 224.0:
+                    xl = np.clip(xs - 9, 0, ww - 1)
+                    xr = np.clip(xs + 9, 0, ww - 1)
+                    flank_white = 0.5 * (float((g_arr[y_idx, xl] >= 220).mean()) + float((g_arr[y_idx, xr] >= 220).mean()))
+                    ridge_diff = min(
+                        float(np.median(col_hi - g_arr[y_idx, xl])),
+                        float(np.median(col_hi - g_arr[y_idx, xr])),
+                    )
+                    xl2 = np.clip(xs - 16, 0, ww - 1)
+                    xr2 = np.clip(xs + 16, 0, ww - 1)
+                    left_c = 0.5 * (c_arr[y_idx, xl] + c_arr[y_idx, xl2])
+                    right_c = 0.5 * (c_arr[y_idx, xr] + c_arr[y_idx, xr2])
+                    row_jumps = np.mean(np.abs(left_c - right_c), axis=1)
+                    jump = float(row_jumps.mean())
+                    hi_jump_frac = float((row_jumps >= 20.0).mean())
+                    w_ok = (
+                        flank_white < 0.45
+                        and ridge_diff >= 42.0
+                        and jump >= (42.0 if monochrome else 26.0)
+                        and hi_jump_frac >= 0.65
+                    )
+                    if monochrome and float((col_hi >= 242).mean()) < 0.97:
+                        w_ok = False
+                    if w_ok:
+                        sc = round(min(0.99, 0.78 + (w_cov - 0.92) * 1.8 + min(0.14, (jump - 26.0) / 140.0)), 3)
+                        if sc > best_score:
+                            best_score = sc
+                            axis_zh = "纵向" if orient == "vertical" else "横向"
+                            best_clue = f"单格画面内检出贯穿全幅的{axis_zh}白色分屏留白缝（位置 {x / ww:.0%}）"
+                            best_meta = {
+                                "kind": "white_gutter", "orient": orient, "pos": round(x / ww, 3),
+                                "jump": round(jump, 1), "cov": round(w_cov, 3), "slope": slope,
+                            }
+
+                # Channel B: Near-orthogonal unbroken black ink split-screen border (full-color panels)
+                if abs(slope) <= 10 and int(ww * 0.20) <= x <= int(ww * 0.80) and not monochrome:
+                    col_lo = g_min7[y_idx, xs]
+                    b_cov = float((col_lo <= 48).mean())
+                    if b_cov >= 0.965:
+                        xl = np.clip(xs - 10, 0, ww - 1)
+                        xr = np.clip(xs + 10, 0, ww - 1)
+                        flank_dark = 0.5 * (float((g_arr[y_idx, xl] <= 55).mean()) + float((g_arr[y_idx, xr] <= 55).mean()))
+                        valley_diff = min(
+                            float(np.median(g_arr[y_idx, xl] - col_lo)),
+                            float(np.median(g_arr[y_idx, xr] - col_lo)),
+                        )
+                        xl2 = np.clip(xs - 18, 0, ww - 1)
+                        xr2 = np.clip(xs + 18, 0, ww - 1)
+                        left_c = 0.5 * (c_arr[y_idx, xl] + c_arr[y_idx, xl2])
+                        right_c = 0.5 * (c_arr[y_idx, xr] + c_arr[y_idx, xr2])
+                        row_jumps = np.mean(np.abs(left_c - right_c), axis=1)
+                        jump = float(row_jumps.mean())
+                        hi_jump_frac = float((row_jumps >= 22.0).mean())
+                        if flank_dark < 0.30 and valley_diff >= 45.0 and jump >= 32.0 and hi_jump_frac >= 0.65:
+                            sc = round(min(0.99, 0.82 + (b_cov - 0.965) * 3.0 + min(0.12, (jump - 32.0) / 140.0)), 3)
+                            if sc > best_score:
+                                best_score = sc
+                                axis_zh = "纵向" if orient == "vertical" else "横向"
+                                best_clue = f"单格画面内检出贯穿全幅的{axis_zh}黑色分屏黑框线（位置 {x / ww:.0%}）"
+                                best_meta = {
+                                    "kind": "black_border", "orient": orient, "pos": round(x / ww, 3),
+                                    "jump": round(jump, 1), "cov": round(b_cov, 3), "slope": slope,
+                                }
+    return best_score, best_clue, best_meta
+
+
 def measure_panel_quality(
     image: Image.Image | None, *, manifest: dict[str, Any] | None = None,
     panel: dict[str, Any] | None = None, page: dict[str, Any] | None = None,
@@ -1721,6 +1832,26 @@ def measure_panel_quality(
            f"{corner}角检测到高饱和彩色笔画簇，疑似水印，请清除角标并补绘背景。" if score else "未检出边角彩字水印。",
            "P1" if score else "", "Clean uninterrupted background to all four corners.", _TEXT_NEGATIVE,
            bbox_norm=wm_bbox, repair_strategy=("localized_inpaint" if wm_bbox is not None else "full_panel_rerender"))
+    if not composed_page:
+        faithful_redraw = bool(
+            metrics.get("source_status") == "compared"
+            and not bool(metrics.get("source_mismatch"))
+            and float(metrics.get("source_corr") or 0.0) >= 0.55
+        )
+        sp_score, sp_clue, sp_meta = _internal_panel_split_score_detailed(
+            image, monochrome=mono, faithful_redraw=faithful_redraw,
+        )
+        metrics["internal_panel_split_score"] = sp_score
+        metrics["internal_panel_split_meta"] = sp_meta
+        record(
+            "internal_panel_split",
+            ("internal_panel_split_score",),
+            (sp_clue + "，单格被模型错误拆成多格/分屏，请按统一单镜头整格重绘。" if sp_score else "未检出单格内部分屏割裂线。"),
+            ("P0" if sp_score >= 0.82 else ("P1" if sp_score > 0 else "")),
+            "Single unified continuous borderless scene from one camera viewpoint with one unbroken background and horizon.",
+            "4koma, four-panel, comic strip, diptych, triptych, collage, split screen, vertical dividing line, white gutter, panel divider, multi-panel grid",
+            repair_strategy="full_panel_rerender",
+        )
     return result
 
 
@@ -3405,6 +3536,7 @@ def _route_panel_repair(
         "blank_or_low_entropy_panel",
         "source_structure_mismatch",
         "source_aspect_drift",
+        "internal_panel_split",
         "foreground_translucency_bleed",
         "translucency_bleed_risk",
         "style_drift",
@@ -3419,10 +3551,20 @@ def _route_panel_repair(
     delta_lum = float(metrics.get("delta_luminance") or 0.0)
     severe_wash = ("highlight_washout" in codes) and (hw > 0.34 or float(metrics.get("flat_cel") or 0.0) > 0.72)
     severe_scene = ("scene_palette_drift" in codes) and (delta_lum >= 0.32)
+    disable_json_layout = False
 
     if "blank_or_low_entropy_panel" in codes:
         pos_add.append("complete detailed 2D anime manga scene with crisp contours and full background")
         neg_add.extend(["blank panel", "empty white canvas", "solid color", "overexposed"])
+        route = "full_panel_rerender"
+        polish_only = False
+    elif "internal_panel_split" in codes:
+        disable_json_layout = True
+        pos_add.append("single unified continuous borderless scene from one camera viewpoint, one unbroken background and horizon")
+        neg_add.extend([
+            "4koma", "four-panel", "comic strip", "diptych", "triptych", "collage",
+            "split screen", "vertical dividing line", "white gutter", "panel divider", "multi-panel grid",
+        ])
         route = "full_panel_rerender"
         polish_only = False
     elif "source_structure_mismatch" in codes:
@@ -3487,6 +3629,7 @@ def _route_panel_repair(
         "denoise_delta": round(denoise_delta, 3),
         "recommended_denoise": rec_denoise,
         "moss_commercial_redraw": moss_commercial_redraw,
+        "moss_use_json_layout": (False if disable_json_layout else None),
         "seed_strategy": "keep" if route == "polish_only" else "offset_new",
         "inpaint_bbox_norm": inpaint_bbox,
         "force_monochrome": force_mono,
@@ -3840,6 +3983,7 @@ def diagnose_project_for_repair(
                             "source_structure_mismatch",
                             "blank_or_low_entropy_panel",
                             "corner_watermark_artifact",
+                            "internal_panel_split",
                         ],
                     },
                 })

@@ -22,6 +22,8 @@ import type {
   CharacterTemplatesListResponse,
   CollectorBundleResponse,
   ComicInspection,
+  CommercialPolishRequest,
+  CommercialPolishResponse,
   DirectorChipsCatalog,
   DriftLintResponse,
   GflowStatusResponse,
@@ -1112,6 +1114,12 @@ export const studioApi = {
   harmonizeSceneTone: (projectId: string, opts: HarmonizeSceneToneRequest = {}) =>
     apiJson<HarmonizeSceneToneResponse>(
       `/api/workbench/projects/${encodeURIComponent(projectId)}/harmonize-scene-tone`,
+      { method: 'POST', body: JSON.stringify(opts) },
+    ),
+
+  polishProject: (projectId: string, opts: CommercialPolishRequest = {}) =>
+    apiJson<CommercialPolishResponse>(
+      `/api/workbench/projects/${encodeURIComponent(projectId)}/polish`,
       { method: 'POST', body: JSON.stringify(opts) },
     ),
 };

@@ -1083,6 +1083,16 @@ class ComfyUIProvider(ImageProvider):
                 (l_col * wl + r_col * wr + t_col * wt + b_col * wb) / np.maximum(wsum, 1e-6),
                 fallback_rgb,
             )
+            if not is_colored_source:
+                # Enforce pure neutral monochrome luminance on B&W manga bubble fills so erased shout
+                # bubbles (e.g. dark train ceilings) never inherit chromatic brown/tan tints!
+                iluma = (
+                    0.299 * interp_small[:, :, 0]
+                    + 0.587 * interp_small[:, :, 1]
+                    + 0.114 * interp_small[:, :, 2]
+                )
+                iluma = np.clip(iluma, 175.0, 252.0)
+                interp_small = np.stack([iluma, iluma, iluma], axis=2)
             interp_full = np.asarray(
                 Image.fromarray(np.clip(interp_small, 0, 255).astype(np.uint8), mode="RGB").resize((w, h), Image.Resampling.BILINEAR),
                 dtype=np.float32,

@@ -44,6 +44,7 @@ _STOP_WORDS = {
     "空气", "世界", "时间", "今天", "明天", "昨天", "第二天", "晚上", "夜晚", "清晨", "午后", "刚才",
     "在沙发", "沙发上", "他摇", "她摇", "他说", "她说", "我摇", "我说", "你看", "他看", "她看", "我看",
     "坐在旁", "一旁的", "旁边的", "面前的", "身后的", "心软", "沉默", "终究", "炫耀", "新款",
+    "于是我", "于是他", "于是她", "于是不", "于是微", "黎明时", "黎明前", "黎明后", "深夜时", "黄昏时",
 }
 _NON_CHARACTER_NAMES = {
     "朱雀桥", "长安城", "忘情岛", "梦游江湖", "世界频道", "等级榜", "PK榜", "理工大学", "小雨家族",
@@ -56,8 +57,11 @@ _BAD_CHAR_PREFIX = set(
     "他她它我你在把被从对向和与跟替给让叫就也都还再又才只很太最挺更不没别莫每某这那几多半全整"
     "一二三四五六七八九十坐站躺走跑看听问说笑哭摇点转回抬低伸放拿打开关进出来去上下里外前后左右"
 )
-_BAD_CHAR_SUBSTR = ("沙发", "说道", "笑道", "问道", "回答", "摇头", "点头", "看着", "盯着", "觉得", "看见", "听见", "知道", "坐在", "站在", "躺在", "突然", "满脸", "此时", "没有", "已经", "开始", "一个", "这个", "那个", "什么", "自己", "因为", "但是", "虽然", "如果", "而且", "电路", "机器", "的大", "的小")
+_BAD_CHAR_SUBSTR = ("沙发", "说道", "笑道", "问道", "回答", "摇头", "点头", "看着", "盯着", "觉得", "看见", "听见", "知道", "坐在", "站在", "躺在", "突然", "满脸", "此时", "没有", "已经", "开始", "一个", "这个", "那个", "什么", "自己", "因为", "但是", "虽然", "如果", "而且", "电路", "机器", "的大", "的小", "于是", "黎明", "其实", "当时", "同时", "有时")
 _NARRATOR_TAG_RE = re.compile(r"(?:说道|笑道|问道|喊道|回答道?|低声道|轻声道|冷声道|喃喃道|叹道|答道|哭道|怒道|叫道|追问道|解释道|补充道)[。！？，,.]?")
+_THIRD_PERSON_NARRATION_RE = re.compile(
+    r"^(?:他|她|它)(?:站在|坐在|跪在|走在|看着|望着|盯着|挠挠头|转身|低头|抬头|叹了口气|笑了笑|点了一根烟|摇了摇头|点了点头|默默地?|缓缓地?)"
+)
 
 
 def _clean_sentence_fragment(s: str) -> str:
@@ -117,12 +121,12 @@ def _lettering_excerpt(text: str, limit: int) -> str:
         if text[limit].isascii() and text[limit].isalnum():
             prefix = re.sub(r"[A-Za-z0-9]+$", "", prefix) or re.match(r"[A-Za-z0-9]+", text)[0]
         out = prefix.rstrip("，、, （(「『“\"") + "……"
-    # Strip any dangling unmatched opening parenthesis/bracket left by truncation (e.g. `（旅……`)
+    # Strip any dangling unmatched opening parenthesis/bracket left by truncation (e.g. `过生日了（旅游就……`)
     for op, cl in (("（", "）"), ("(", ")"), ("「", "」"), ("『", "』"), ("“", "”")):
         if out.count(op) > out.count(cl):
             idx_op = out.rfind(op)
-            if idx_op >= len(out) - 5:
-                out = out[:idx_op].rstrip("，、, ") + ("……" if not out[:idx_op].endswith(("。", "！", "？", "……")) else "")
+            if idx_op >= len(out) // 2:
+                out = out[:idx_op].rstrip("，、, ") + ("……" if not out[:idx_op].rstrip("，、, ").endswith(("。", "！", "？", "……")) else "")
             else:
                 out = out.replace(op, "", 1)
     # Trim orphaned trailing sentence-starter connectors / 1-3 char sentence stubs after terminal punctuation
@@ -185,10 +189,10 @@ def _extract_dialogues(chunk: str) -> list[str]:
     for pat in patterns:
         for m in re.finditer(pat, chunk):
             raw = next(part for part in m.groups() if part).strip()
-            if _is_stat_block(raw):
+            if _is_stat_block(raw) or _NARRATOR_TAG_RE.search(raw) or _THIRD_PERSON_NARRATION_RE.search(raw):
                 continue
-            # Reject leaked narrator tags inside mis-paired quotes (e.g. `”坐在一旁的少女回答。“`)
-            if _NARRATOR_TAG_RE.search(raw):
+            # Reject inter-quote narration caught between an unmatched closing ASCII `"` and a later opening `"`
+            if match_is_ascii_gap := (m.group(4) is not None and re.search(r"[。！？!?]\s*(?:他|她|它)", raw)):
                 continue
             if any(bad in raw for bad in ("一旁的", "旁边的", "面前的", "接着说", "沉默了")):
                 continue
@@ -220,7 +224,9 @@ def _extract_dialogue_records(chunk: str, character_names: list[str] | None = No
     cues = r"说道|笑道|问道|喊道|答道|回道|发过来|发消息|发来|回消息|回过去|叫道|低声|轻声|冷声|开口"
     for match in quote_re.finditer(str(chunk or "")):
         raw = next((part for part in match.groups() if part), "").strip()
-        if not raw or _is_stat_block(raw) or _NARRATOR_TAG_RE.search(raw):
+        if not raw or _is_stat_block(raw) or _NARRATOR_TAG_RE.search(raw) or _THIRD_PERSON_NARRATION_RE.search(raw):
+            continue
+        if match.group(4) is not None and re.search(r"[。！？!?]\s*(?:他|她|它)", raw):
             continue
         if any(bad in raw for bad in ("一旁的", "旁边的", "面前的", "接着说", "沉默了")):
             continue
@@ -315,7 +321,7 @@ def _is_plausible_cn_name(cand: str, *, allow_translit: bool = True) -> bool:
         return False
     if cand[0] in _BAD_CHAR_PREFIX:
         return False
-    if cand[-1] in set("的地得了着过在把被从对向和与呢吧吗呀啊哦嗯哈摇说笑看听问答走跑坐站躺上中下里外"):
+    if cand[-1] in set("的地得了着过在把被从对向和与呢吧吗呀啊哦嗯哈摇说笑看听问答走跑坐站躺上中下里外我你他她它时前后间"):
         return False
     # Transliterated foreign/sci-fi names (e.g. 爱尔莎, 艾莉丝, 克里斯)
     if allow_translit and len(cand) in (2, 3, 4):
@@ -1441,11 +1447,22 @@ def _translate_scene_to_visual_prompt(
     if role in ("scenery", "insert"):
         traits = []
     # Names and raw beats are deliberately never interpolated. Costume details are
-    # limited to the active world, so a real-world uniform cannot follow an avatar.
+    # limited to the active world, so a real-world uniform cannot follow an avatar,
+    # while real-world dorm/campus scenes lock canonical per-character `real_world` wardrobe across pages!
     anchors = ""
     if world in ("neutral", "cyber", "home", "office"):
         anchors = visual_english(_build_costume_anchors_clause(list(char_objs or []), role))
+    elif world in ("dorm", "campus") and char_objs and role not in ("scenery", "insert"):
+        rw_outfits: list[str] = []
+        for ch in list(char_objs)[:2]:
+            sv = ch.get("state_variants") if isinstance(ch, dict) else getattr(ch, "state_variants", None)
+            if isinstance(sv, dict) and sv.get("real_world"):
+                rw_outfits.append(visual_english(str(sv["real_world"])))
+        if rw_outfits:
+            wardrobe = "; ".join(dict.fromkeys(rw_outfits))
     hints = "" if world in _AVATAR_WORLDS else visual_english(continuity_hint)
+    if world in _AVATAR_WORLDS:
+        wardrobe = re.sub(r"\b(?:school\s+uniform|navy\s+blazer|cardigan|schoolgirl|student\s+hoodie|backpack)\b", "", wardrobe, flags=re.I).strip(" ,")
     for name in char_names:
         if name and name.isascii():
             anchors = anchors.replace(name, "subject")

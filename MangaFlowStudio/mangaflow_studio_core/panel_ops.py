@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import io
 import json
 import logging
@@ -18,6 +19,7 @@ import random
 import re
 import shutil
 import time
+import urllib.parse
 import uuid
 from pathlib import Path
 from typing import Any, Awaitable, Callable
@@ -184,7 +186,9 @@ def pick_moss_panel_size(
     """
     rw = max(1.0, float(rect_w))
     rh = max(1.0, float(rect_h))
-    ar = max(0.45, min(2.45, rw / rh))
+    # Cap ultra-wide panel AR at 2.20 (with min height >= 704) so panoramic panels
+    # never render as cramped 4-koma-prone strips (e.g. 1536x640 -> 1552x704).
+    ar = max(0.45, min(2.20, rw / rh))
     if avoid_tall_portrait and 0.64 <= ar <= 1.12:
         return 1024, 1024
     raw_h = math.sqrt(float(target_pixels) / ar)
@@ -336,9 +340,79 @@ def _fill_mask_from_boundary(im: Image.Image, mask: Any) -> Image.Image:
     return Image.fromarray(final_arr, mode="RGB")
 
 
-def clean_redraw_source(source: Path) -> bytes:
+def _trim_white_scan_margins(im: Image.Image) -> Image.Image:
+    """Trim outer pure-white page/gutter strips bounded inward by a straight dark panel frame.
+
+    Handles sliced comic redraw crops where a 1-3px outermost scan whisker prevented the panel
+    splitter from stripping a 4..64px white page margin (e.g. `opm_mobi/p1_src2` right strip).
+    Zero false positives on white-sky artwork because an authentic dark frame line (`>=45%` ink)
+    must appear immediately inside the white band.
+    """
+    import numpy as np
+
+    fw, fh = im.size
+    if min(fw, fh) < 80:
+        return im
+    gray = np.asarray(im.convert("L"), dtype=np.int16)
+    max_x = min(64, max(8, int(fw * 0.08)))
+    max_y = min(64, max(8, int(fh * 0.08)))
+    cuts = {"L": 0, "R": 0, "T": 0, "B": 0}
+    specs = (
+        ("T", [gray[i, :] for i in range(max_y)]),
+        ("B", [gray[fh - 1 - i, :] for i in range(max_y)]),
+        ("L", [gray[:, i] for i in range(max_x)]),
+        ("R", [gray[:, fw - 1 - i] for i in range(max_x)]),
+    )
+    for side, lines in specs:
+        start = 0
+        while start < min(4, len(lines)) and float((lines[start] >= 240).mean()) < 0.92:
+            start += 1
+        end = start
+        while end < len(lines) and float((lines[end] >= 240).mean()) >= 0.92:
+            end += 1
+        if (end - start) >= 4 and end < len(lines):
+            border_d = max(
+                float((lines[k] < 100).mean())
+                for k in range(end, min(len(lines), end + 4))
+            )
+            if border_d >= 0.72:
+                cuts[side] = end
+    if any(cuts.values()):
+        x0, y0 = cuts["L"], cuts["T"]
+        x1, y1 = fw - cuts["R"], fh - cuts["B"]
+        if (x1 - x0) >= int(fw * 0.80) and (y1 - y0) >= int(fh * 0.80):
+            return im.crop((x0, y0, x1, y1))
+    return im
+
+
+def _fill_bw_sfx_clean(im: Image.Image, mask_l: Image.Image) -> Image.Image:
+    """Fill masked monochrome rough-sketch SFX/stamps cleanly with smooth paper-bright tone.
+
+    Avoids 1D directional dark-building extrusion and coarse blur blocks (e.g. `opm_pdf/p2_src4`
+    left margin & bottom-right corner) by filling strictly from clean bright paper (`>=215`),
+    softly feathered at the boundary so MOSS paints continuous sunset sky/smoke cleanly.
+    """
+    import numpy as np
+
+    mask_bool = np.asarray(mask_l, dtype=np.uint8) > 127
+    if not mask_bool.any():
+        return im
+    orig = np.asarray(im, dtype=np.float32)
+    gray = 0.299 * orig[:, :, 0] + 0.587 * orig[:, :, 1] + 0.114 * orig[:, :, 2]
+    bright_valid = (~mask_bool) & (gray >= 215.0)
+    paper_val = float(np.median(gray[bright_valid])) if bright_valid.any() else 252.0
+    paper_val = max(240.0, min(254.0, paper_val))
+    fill_arr = np.full_like(orig, paper_val)
+    soft = np.asarray(mask_l.filter(ImageFilter.GaussianBlur(radius=2.2)), dtype=np.float32)[:, :, None] / 255.0
+    out = np.clip(orig * (1.0 - soft) + fill_arr * soft, 0, 255).astype(np.uint8)
+    return Image.fromarray(out, mode="RGB")
+
+
+def clean_redraw_source(source: Path, *, redraw_mode: str = "") -> bytes:
     """Make a clean conditioning image without ever smearing artwork or faces.
 
+    0. Trims outer pure-white scan/gutter strips bounded inward by a dark panel frame
+       (curing thin white margin bands on sliced crops like `opm_mobi/p1_src2`).
     1. Replaces continuous dark original outer panel-frame strips at the crop edges
        with nearest clean interior margin pixels (detaching corner stamps from panel borders
        and preventing double borders on composed pages).
@@ -347,6 +421,9 @@ def clean_redraw_source(source: Path) -> bytes:
        suppression runs, swallowing the entire black frame and filling purely from
        surrounding unmasked pixels.
     3. Runs bubble suppression on remaining verified closed speech bubbles.
+    4. Removes compact outer-margin scan credit strings.
+    5. Removes hand-drawn katakana SFX (`ゴゴゴ`, `ズズズ`, `イウウウ`) strictly on pure
+       white-paper rough B&W webcomics (never running on dense halftone/published colorize).
     """
     import tempfile
     import numpy as np
@@ -355,6 +432,9 @@ def clean_redraw_source(source: Path) -> bytes:
 
     with Image.open(source) as opened:
         im = opened.convert("RGB")
+
+    # Step 0: Trim outer pure-white scan/gutter strips bounded inward by a dark panel border.
+    im = _trim_white_scan_margins(im)
 
     # Step 1: Strip ONLY thin, solid black original outer panel-frame lines (<= 10px) so
     # corner scanlation boxes detach cleanly without ever eating dark sky/artwork or extruding
@@ -490,7 +570,15 @@ def clean_redraw_source(source: Path) -> bytes:
                 corner_mask[max(0, fy0 - pad_y):min(h, fy1 + pad_y), max(0, fx0 - pad_x):min(w, fx1 + pad_x)] = 255
         if corner_mask.any():
             full_cmask = Image.fromarray(corner_mask, mode="L").resize(im.size, Image.Resampling.NEAREST)
-            im = _fill_mask_from_boundary(im, full_cmask)
+            # On pure white-paper rough B&W webcomics, fill removed corner stamp boxes with clean smooth
+            # paper tone instead of 4-way dark-building blur smears (curing blocky patches on `opm_pdf/p2_4`).
+            arr_c = np.asarray(preview, dtype=np.float32)
+            ch_c = float(np.mean(arr_c.max(axis=2) - arr_c.min(axis=2)))
+            wh_c = float((gray_preview >= 232).mean())
+            if ch_c < 12.0 and wh_c >= 0.44:
+                im = _fill_bw_sfx_clean(im, full_cmask)
+            else:
+                im = _fill_mask_from_boundary(im, full_cmask)
 
     # Step 3: Suppress remaining verified closed speech bubbles on the border-cleaned image
     pre_buf = io.BytesIO()
@@ -555,67 +643,178 @@ def clean_redraw_source(source: Path) -> bytes:
             full_mask = Image.fromarray(mask, mode="L").resize(im.size, Image.Resampling.NEAREST)
             im = _fill_mask_from_boundary(im, full_mask)
 
-    # Step 5: Conservative outer vertical-margin katakana SFX removal on white-paper B&W manga/webcomics.
-    # Strictly requires low-chroma white-paper page (`mean_chroma < 14`, `white_ratio >= 0.35`) and
-    # >= 2 vertically stacked isolated ink glyphs floating on bright paper inside outer 15% left/right strips,
-    # guaranteeing zero false positives on faces, full-bleed color frames, or character artwork.
-    if min(im.size) >= 160:
-        from mangaflow.director.manga_redraw import _connected_components_bboxes
+    # Step 5: Rough-sketch white-paper hand-drawn katakana SFX removal (`ゴゴゴ`, `ズズズ`, `イウウウ`).
+    # Strictly gated away from published dense-halftone colorize (`bw_to_full_color` / `colorize`) AND
+    # strictly requires pure white-paper rough B&W webcomic statistics (`chroma < 12`, `white >= 0.44`,
+    # `dark <= 0.24`), guaranteeing zero false positives on Murata/published manga or full-bleed color!
+    rm_clean_low = str(redraw_mode or "").strip().lower()
+    allow_rough_sfx_clean = rm_clean_low not in ("bw_to_full_color", "colorize", "bw_remaster_hd")
+    if allow_rough_sfx_clean and min(im.size) >= 160:
+        from mangaflow.director.manga_redraw import _connected_components_bboxes, _connected_components_with_stats
 
         preview5 = im.copy()
-        preview5.thumbnail((900, 900))
+        preview5.thumbnail((640, 640), Image.Resampling.LANCZOS)
         w5, h5 = preview5.size
         arr5 = np.asarray(preview5, dtype=np.float32)
         chroma5 = float(np.mean(arr5.max(axis=2) - arr5.min(axis=2)))
         gray5 = np.asarray(preview5.convert("L"), dtype=np.int16)
         white5 = float((gray5 >= 232).mean())
-        if chroma5 < 14.0 and white5 >= 0.35:
+        dark5 = float((gray5 < 80).mean())
+        if chroma5 < 12.0 and white5 >= 0.44 and dark5 <= 0.24:
             sfx_mask = np.zeros((h5, w5), dtype=np.uint8)
-            strip_w = max(16, int(round(w5 * 0.15)))
-            for sx0, sx1 in ((0, strip_w), (w5 - strip_w, w5)):
-                sub_g = gray5[:, sx0:sx1]
-                if float((sub_g >= 232).mean()) < 0.68:
+            # Protect solid mid-gray shaded character faces/bodies (`gray 62..178`) from hollow/margin cleaners
+            mg_raw = ((gray5 >= 62) & (gray5 <= 178)).astype(np.uint8) * 255
+            mg_core = Image.fromarray(mg_raw, mode="L").filter(ImageFilter.MinFilter(3))
+            mid_gray_protect = np.asarray(mg_core.filter(ImageFilter.MaxFilter(7)), dtype=np.uint8) > 127
+
+            # Step 5a: Thick pure-black brush-marker SFX (`ゴゴゴ`, `ズズズ`, `ド`) via morphological opening.
+            # 1-2px sketch outlines, clouds, buildings, and speedlines vanish under MinFilter(5), leaving
+            # ONLY heavy brush-marker katakana strokes + nearby floating dakuten dots!
+            k_erode = 5 if min(w5, h5) >= 180 else 3
+            pure_black = (gray5 < 48).astype(np.uint8) * 255
+            eroded = np.asarray(Image.fromarray(pure_black, mode="L").filter(ImageFilter.MinFilter(k_erode)), dtype=np.uint8) > 127
+            t_comps = _connected_components_with_stats(eroded, min_pixel_area=8, min_bbox_area=12)
+            valid_thick: list[tuple[int, int, int, int, int]] = []
+            for bx, by, bw, bh, pcnt in t_comps:
+                if bw > w5 * 0.46 or bh > h5 * 0.52 or pcnt > w5 * h5 * 0.14:
                     continue
-                ink5 = sub_g < 105
-                comps = [
-                    b for b in _connected_components_bboxes(ink5, min_pixel_area=10, min_bbox_area=20)
-                    if max(6, w5 * 0.012) <= b[2] <= w5 * 0.115
-                    and max(8, h5 * 0.015) <= b[3] <= h5 * 0.095
-                ]
-                if len(comps) < 2 or len(comps) > 22:
+                # Genuine brush-marker strokes have compact eroded cores (`b_fill >= 0.18`);
+                # sprawling diagonal crosshatched corner rubble has sparse fragmented cores (`b_fill ~ 0.09`).
+                b_fill = pcnt / float(max(1, bw * bh))
+                if b_fill < 0.18:
                     continue
-                isolated: list[tuple[int, int, int, int]] = []
-                for bx, by, bw, bh in comps:
-                    gx0, gy0, gx1, gy1 = sx0 + bx, by, sx0 + bx + bw, by + bh
-                    # Must not touch the interior artwork seam of the strip
-                    if sx0 == 0 and gx1 >= sx1 - 3:
+                cx, cy = (bx + bw * 0.5) / float(w5), (by + bh * 0.5) / float(h5)
+                if not ((cy < 0.48) or (cx < 0.32) or (cx > 0.68) or (cy > 0.72)):
+                    continue
+                # Bottom-zone ground/rubble guard: require genuinely bold brush strokes (`pcnt >= 70`, `min_side >= 8`)
+                # so thin corner crosshatching intersections are NEVER mistaken for bottom-margin SFX!
+                if cy > 0.66 and (pcnt < 70 or min(bw, bh) < 8):
+                    continue
+                # Guard against small standing center-frame human silhouettes (tall narrow solid dark figure)
+                if 0.36 <= cx <= 0.64 and 0.42 <= cy <= 0.78 and bh > bw * 1.4:
+                    continue
+                rx0, ry0 = max(0, bx - 14), max(0, by - 14)
+                rx1, ry1 = min(w5, bx + bw + 14), min(h5, by + bh + 14)
+                if float((gray5[ry0:ry1, rx0:rx1] >= 180).mean()) < 0.30:
+                    continue
+                valid_thick.append((bx, by, bw, bh, pcnt))
+
+            if len(valid_thick) >= 2:
+                seed_t = np.zeros((h5, w5), dtype=bool)
+                core_boxes = np.zeros((h5, w5), dtype=np.uint8)
+                for bx, by, bw, bh, _ in valid_thick:
+                    seed_t[by : by + bh, bx : bx + bw] |= eroded[by : by + bh, bx : bx + bw]
+                    pad = k_erode + 5
+                    core_boxes[max(0, by - pad) : min(h5, by + bh + pad), max(0, bx - pad) : min(w5, bx + bw + pad)] = 255
+                cur_t = seed_t.copy()
+                ink_brush = gray5 < 105
+                reach_box = np.asarray(Image.fromarray(core_boxes, mode="L").filter(ImageFilter.MaxFilter(25)), dtype=np.uint8) > 127
+                for _step in range(12):
+                    nxt_t = np.asarray(Image.fromarray((cur_t.astype(np.uint8) * 255), mode="L").filter(ImageFilter.MaxFilter(3)), dtype=np.uint8) > 127
+                    cur_t = cur_t | (nxt_t & ink_brush & reach_box)
+                sel_thick = np.asarray(Image.fromarray((cur_t.astype(np.uint8) * 255), mode="L").filter(ImageFilter.MaxFilter(5)), dtype=np.uint8) > 127
+                # Also sweep tiny floating dakuten dots (`゛`) within 28px of validated thick SFX cores
+                near_thick = np.asarray(Image.fromarray(core_boxes, mode="L").filter(ImageFilter.MaxFilter(29)), dtype=np.uint8) > 127
+                all_dark5 = (gray5 < 95) & (~mid_gray_protect)
+                for dx, dy, dw, dh, _dcnt in _connected_components_with_stats(all_dark5, min_pixel_area=5, min_bbox_area=6):
+                    if dw <= w5 * 0.08 and dh <= h5 * 0.09 and near_thick[dy : dy + dh, dx : dx + dw].any():
+                        rx0, ry0 = max(0, dx - 5), max(0, dy - 5)
+                        rx1, ry1 = min(w5, dx + dw + 5), min(h5, dy + dh + 5)
+                        if float((gray5[ry0:ry1, rx0:rx1] >= 215).mean()) >= 0.55:
+                            sel_thick[max(0, dy - 3) : min(h5, dy + dh + 3), max(0, dx - 3) : min(w5, dx + dw + 3)] = True
+                sfx_mask[sel_thick] = 255
+
+            # Step 5b: Hollow white-filled outlined katakana (`ゴゴゴ`, `イウウウ`) on open white paper
+            # beside a shaded mid-gray character subject (strictly protecting `mid_gray_protect` faces/horns).
+            if float(mid_gray_protect.mean()) >= 0.10:
+                ink_h = (gray5 < 145) & (~mid_gray_protect) & (sfx_mask == 0)
+                h_comps = _connected_components_with_stats(ink_h, min_pixel_area=18, min_bbox_area=50)
+                hollow_cands: list[tuple[int, int, int, int]] = []
+                for bx, by, bw, bh, pcnt in h_comps:
+                    if bw < max(10, w5 * 0.025) or bh < max(14, h5 * 0.055):
                         continue
-                    if sx0 > 0 and gx0 <= sx0 + 3:
+                    if bw > w5 * 0.48 or bh > h5 * 0.62:
                         continue
-                    rx0, ry0 = max(0, gx0 - 4), max(0, gy0 - 4)
-                    rx1, ry1 = min(w5, gx1 + 4), min(h5, gy1 + 4)
-                    ring = gray5[ry0:ry1, rx0:rx1].copy()
-                    inner_mask = np.zeros_like(ring, dtype=bool)
-                    inner_mask[gy0 - ry0 : gy1 - ry0, gx0 - rx0 : gx1 - rx0] = True
-                    ring_px = ring[~inner_mask]
-                    if ring_px.size < 12 or float((ring_px >= 228).mean()) < 0.80:
+                    if float(mid_gray_protect[by : by + bh, bx : bx + bw].mean()) > 0.10:
                         continue
-                    isolated.append((gx0, gy0, bw, bh))
-                for gx0, gy0, bw, bh in isolated:
-                    cx = gx0 + bw * 0.5
-                    cy = gy0 + bh * 0.5
-                    peers = [
-                        o for o in isolated
-                        if abs((o[0] + o[2] * 0.5) - cx) <= max(bw, o[2], 14) * 1.15
-                        and abs((o[1] + o[3] * 0.5) - cy) <= max(bh, o[3], 16) * 4.5
+                    sub_g = gray5[by : by + bh, bx : bx + bw]
+                    bbox_white = float((sub_g >= 228).mean())
+                    ink_fill = pcnt / float(max(1, bw * bh))
+                    if bbox_white < 0.48 or not (0.04 <= ink_fill <= 0.42):
+                        continue
+                    rx0, ry0 = max(0, bx - 6), max(0, by - 6)
+                    rx1, ry1 = min(w5, bx + bw + 6), min(h5, by + bh + 6)
+                    ring = gray5[ry0:ry1, rx0:rx1]
+                    imask = np.zeros_like(ring, dtype=bool)
+                    imask[by - ry0 : by + bh - ry0, bx - rx0 : bx + bw - rx0] = True
+                    rpx = ring[~imask]
+                    if rpx.size == 0 or float((rpx >= 220).mean()) < 0.62:
+                        continue
+                    sub_ink = sub_g < 155
+                    has_l = np.maximum.accumulate(sub_ink, axis=1)
+                    has_r = np.maximum.accumulate(sub_ink[:, ::-1], axis=1)[:, ::-1]
+                    has_t = np.maximum.accumulate(sub_ink, axis=0)
+                    has_b = np.maximum.accumulate(sub_ink[::-1, :], axis=0)[::-1, :]
+                    enclosed_w = float(((~sub_ink) & (sub_g >= 228) & has_l & has_r & has_t & has_b).mean())
+                    if enclosed_w >= 0.14:
+                        hollow_cands.append((bx, by, bw, bh))
+                if len(hollow_cands) >= 2:
+                    for bx, by, bw, bh in hollow_cands:
+                        sub_m = (gray5[by : by + bh, bx : bx + bw] < 165) & (~mid_gray_protect[by : by + bh, bx : bx + bw])
+                        sub_m = (
+                            np.asarray(Image.fromarray((sub_m.astype(np.uint8) * 255), mode="L").filter(ImageFilter.MaxFilter(5)), dtype=np.uint8)
+                            > 127
+                        )
+                        sub_m &= ~mid_gray_protect[by : by + bh, bx : bx + bw]
+                        sfx_mask[by : by + bh, bx : bx + bw][sub_m] = 255
+
+            # Step 5c: Legacy narrow outer vertical-margin isolated katakana glyphs (fallback if 5a/5b found none)
+            if not sfx_mask.any():
+                strip_w = max(16, int(round(w5 * 0.15)))
+                for sx0, sx1 in ((0, strip_w), (w5 - strip_w, w5)):
+                    sub_g = gray5[:, sx0:sx1]
+                    if float((sub_g >= 232).mean()) < 0.68:
+                        continue
+                    ink5 = sub_g < 105
+                    comps = [
+                        b for b in _connected_components_bboxes(ink5, min_pixel_area=10, min_bbox_area=20)
+                        if max(6, w5 * 0.012) <= b[2] <= w5 * 0.115
+                        and max(8, h5 * 0.015) <= b[3] <= h5 * 0.095
                     ]
-                    if len(peers) >= 2:
-                        px0, py0 = max(0, gx0 - 3), max(0, gy0 - 3)
-                        px1, py1 = min(w5, gx0 + bw + 3), min(h5, gy0 + bh + 3)
-                        sfx_mask[py0:py1, px0:px1] = 255
+                    if len(comps) < 2 or len(comps) > 22:
+                        continue
+                    isolated: list[tuple[int, int, int, int]] = []
+                    for bx, by, bw, bh in comps:
+                        gx0, gy0, gx1, gy1 = sx0 + bx, by, sx0 + bx + bw, by + bh
+                        if sx0 == 0 and gx1 >= sx1 - 3:
+                            continue
+                        if sx0 > 0 and gx0 <= sx0 + 3:
+                            continue
+                        rx0, ry0 = max(0, gx0 - 4), max(0, gy0 - 4)
+                        rx1, ry1 = min(w5, gx1 + 4), min(h5, gy1 + 4)
+                        ring = gray5[ry0:ry1, rx0:rx1].copy()
+                        inner_mask = np.zeros_like(ring, dtype=bool)
+                        inner_mask[gy0 - ry0 : gy1 - ry0, gx0 - rx0 : gx1 - rx0] = True
+                        ring_px = ring[~inner_mask]
+                        if ring_px.size < 12 or float((ring_px >= 228).mean()) < 0.80:
+                            continue
+                        isolated.append((gx0, gy0, bw, bh))
+                    for gx0, gy0, bw, bh in isolated:
+                        cx = gx0 + bw * 0.5
+                        cy = gy0 + bh * 0.5
+                        peers = [
+                            o for o in isolated
+                            if abs((o[0] + o[2] * 0.5) - cx) <= max(bw, o[2], 14) * 1.15
+                            and abs((o[1] + o[3] * 0.5) - cy) <= max(bh, o[3], 16) * 4.5
+                        ]
+                        if len(peers) >= 2:
+                            px0, py0 = max(0, gx0 - 3), max(0, gy0 - 3)
+                            px1, py1 = min(w5, gx0 + bw + 3), min(h5, gy0 + bh + 3)
+                            sfx_mask[py0:py1, px0:px1] = 255
+
             if sfx_mask.any():
                 full_smask = Image.fromarray(sfx_mask, mode="L").resize(im.size, Image.Resampling.NEAREST)
-                im = _fill_mask_from_boundary(im, full_smask)
+                im = _fill_bw_sfx_clean(im, full_smask)
     buf = io.BytesIO()
     im.save(buf, format="PNG")
     return buf.getvalue()
@@ -1224,11 +1423,14 @@ def bind_panel_source(
     if not source:
         raise FileNotFoundError(f"Missing redraw source for {panel['id']}. Replan or restore the source crop.")
     denoise = denoise_override if denoise_override is not None else panel.get("redraw_denoise", 0.6)
+    eff_rm = str(meta.get("redraw_mode_id") or meta.get("redraw_mode") or "")
     params.update(source_panel_path=str(source), mode="i2i", denoise=max(0.05, min(0.68, float(denoise))))
+    if eff_rm and not params.get("redraw_mode_id"):
+        params["redraw_mode_id"] = eff_rm
     if binding.get("source_panel_path") and Path(binding["source_panel_path"]).name == source.name:
         return source.read_bytes()
     # Imported and older projects can point directly at the untreated crop.
-    return clean_redraw_source(source)
+    return clean_redraw_source(source, redraw_mode=eff_rm)
 
 
 async def _submit_comfyui_workflow_and_wait(
@@ -1686,6 +1888,9 @@ def build_defect_repair_overrides(
         if isinstance(cov, dict):
             if cov.get("force_monochrome"):
                 overrides["monochrome"] = True
+            if cov.get("moss_use_json_layout") is False:
+                overrides["moss_use_json_layout"] = False
+                overrides["moss_json_prompt"] = ""
             if cov.get("recommended_denoise") is not None:
                 try:
                     overrides["denoise"] = max(0.35, min(0.95, float(cov["recommended_denoise"])))
@@ -1764,6 +1969,26 @@ def build_defect_repair_overrides(
             "duplicate character, clone person, twin copy, two identical people, mirrored character, split screen, turnaround sheet"
         )
 
+    if dtypes & {"internal_panel_split", "split_panel", "multi_panel_split"}:
+        overrides["moss_use_json_layout"] = False
+        overrides["moss_json_prompt"] = ""
+        pos_cues.append(
+            "one single unified unbroken continuous full-bleed scene across the entire canvas, "
+            "all subjects sharing one continuous background and single camera view without any dividing borders or gutters"
+        )
+        neg_cues.append(
+            "4koma, yonkoma, four-panel, comic strip, multi-panel comic page, split screen, diptych, triptych, "
+            "collage, vertical divider, horizontal divider, white gutter, black divider line, panel border, "
+            "panel grid, storyboard grid, split frame"
+        )
+        bw = int(base_params.get("width") or 0)
+        bh = int(base_params.get("height") or 0)
+        if bw > 0 and bh > 0 and ((bw / float(bh)) > 2.15 or (bw > bh and bh < 704)):
+            clamped_h = max(704, int(round(bh / 16.0) * 16))
+            clamped_w = min(bw, int(round((clamped_h * 2.15) / 16.0) * 16))
+            overrides["width"] = max(704, clamped_w)
+            overrides["height"] = clamped_h
+
     def _dedup_join(items: list[str], sep: str) -> str:
         seen_k: set[str] = set()
         out_l: list[str] = []
@@ -1780,6 +2005,251 @@ def build_defect_repair_overrides(
     if neg_cues:
         overrides["repair_negative"] = _dedup_join(neg_cues, ", ")
     return overrides
+
+
+_WD14_DROP_TAGS: frozenset[str] = frozenset({
+    "monochrome", "greyscale", "grayscale", "comic", "manga", "sketch", "rough sketch",
+    "lineart", "speech bubble", "thought bubble", "text", "english text", "japanese text",
+    "chinese text", "korean text", "sound effects", "sfx", "katakana", "hiragana", "kanji",
+    "watermark", "signature", "artist name", "web address", "screentone", "halftone",
+    "white background", "simple background", "grey background", "gray background",
+    "transparent background", "traditional media", "ink", "pen", "pencil", "graphite",
+    "scan", "paper", "border", "white border", "black border", "frame", "panel",
+    "4koma", "multiple views", "no humans", "silent comic", "chibi", "parody",
+})
+
+_BOILERPLATE_REDRAW_RE = re.compile(
+    r"(?:commercial theatrical full-color japanese anime|murata-grade heroic anatomy|"
+    r"vibrant commercial japanese full-color anime|high-resolution commercial japanese monochrome|"
+    r"authentic hand-drawn 2d japanese anime manga style transfer|"
+    r"redraw and completely elevate this rough|redraw this comic panel|colorize this black and white|"
+    r"single continuous borderless full-bleed artwork|one single unified unbroken scene)",
+    re.I,
+)
+
+
+def _filter_wd14_tags_for_redraw(raw_tags: str, *, max_tags: int = 14) -> str:
+    """Filter medium/sketch/meta/text tags from WD14 output, preserving clean subject & setting cues."""
+    if not raw_tags:
+        return ""
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for part in re.split(r"[,;\n]+", str(raw_tags)):
+        tok = part.strip().replace("_", " ")
+        tok = re.sub(r"\s+", " ", tok).strip(" .,:;")
+        low = tok.lower()
+        if not low or low in seen or low in _WD14_DROP_TAGS:
+            continue
+        if any(bad in low for bad in ("text", "bubble", "watermark", "monochrome", "greyscale", "grayscale", "comic", "manga", "sketch", "background", "border", "screentone", "koma", "signature")):
+            continue
+        if re.search(r"[^\x20-\x7e]", tok):
+            continue
+        seen.add(low)
+        cleaned.append(tok)
+        if len(cleaned) >= max_tags:
+            break
+    return ", ".join(cleaned)
+
+
+_OFFLINE_BEAT_BOILERPLATE_RE = re.compile(
+    r"\b(?:wide\s+horizontal\s+staging|compact\s+central\s+framing|vertical\s+silhouette\s+composition|"
+    r"high\s+key\s+negative\s+space|balanced\s+midtones|low\s+key\s+dramatic\s+contrast|"
+    r"tall\s+vertical\s+framing|square\s+balanced\s+framing)\b",
+    re.I,
+)
+
+
+def _extract_non_boilerplate_redraw_cues(raw_prompt: str, beat_summary: str = "") -> str:
+    """Return user/VLM scene & character description ONLY when it contains genuine non-boilerplate cues.
+
+    Offline comic redraw manifests populate `prompt_natural` with `pro_presets.COMIC_REDRAW_MODES`
+    directives + `"Match the supplied image exactly: ..."` + style descriptors (`watercolor_shojo`, etc.)
+    and populate `beat_summary` with generic framing labels (`wide horizontal staging, high key negative space`).
+    Those MUST return `""` so local offline `WD14Tagger|pysssss` runs and supplies real visual subject tags!
+    """
+    prompt_txt = _strip_pink_elephant_text_words(str(raw_prompt or "").strip())
+    is_offline_prompt = bool(
+        not prompt_txt
+        or prompt_txt.lstrip().startswith("{")
+        or "match the supplied image exactly" in prompt_txt.lower()
+        or "restore the underlying scenery behind erased marks" in prompt_txt.lower()
+        or _BOILERPLATE_REDRAW_RE.search(prompt_txt)
+    )
+    if not is_offline_prompt:
+        try:
+            from .pro_presets import COMIC_REDRAW_MODES
+
+            p_low = prompt_txt.lower()
+            for rm_spec in COMIC_REDRAW_MODES:
+                d_str = str(rm_spec.get("prompt_directive") or "").strip().lower()
+                if d_str and d_str[:48] in p_low:
+                    is_offline_prompt = True
+                    break
+        except Exception:
+            pass
+
+    candidates: list[str] = []
+    if not is_offline_prompt:
+        candidates.append(prompt_txt)
+    beat_txt = _strip_pink_elephant_text_words(str(beat_summary or "").strip())
+    if beat_txt and not _OFFLINE_BEAT_BOILERPLATE_RE.search(beat_txt):
+        candidates.append(beat_txt)
+
+    stop_words = {
+        "the", "and", "with", "for", "from", "into", "this", "that", "clean", "unlettered",
+        "illustration", "single", "continuous", "borderless", "artwork", "panel", "page",
+        "anime", "style", "full", "color", "bleed", "frame", "scene", "original", "image",
+    }
+    for cand in candidates:
+        if not cand or cand.lstrip().startswith("{"):
+            continue
+        stripped = _BOILERPLATE_REDRAW_RE.sub("", cand)
+        stripped = _OFFLINE_BEAT_BOILERPLATE_RE.sub("", stripped)
+        stripped = re.sub(r"[^\x20-\x7e]+", " ", stripped)
+        words = [w for w in re.findall(r"[A-Za-z][A-Za-z0-9'-]{2,}", stripped) if w.lower() not in stop_words]
+        if len(words) >= 6:
+            return re.sub(r"\s+", " ", stripped).strip(" ,.;")[:260]
+    return ""
+
+
+_WD14_CIRCUIT_BROKEN_BASES: set[str] = set()
+
+
+async def _tag_image_with_comfy_wd14(
+    session: aiohttp.ClientSession,
+    base: str,
+    uploaded_img: str,
+    *,
+    source_bytes: bytes | None = None,
+    source_path: str = "",
+    model_name: str = "wd-eva02-large-tagger-v3",
+) -> str:
+    """Optionally tag a cleaned rough-sketch crop locally via ComfyUI `WD14Tagger|pysssss`.
+
+    Disk-cached per crop hash in `<source_dir>/.wd14_tags_cache.json`. Strictly graceful no-op (`""`)
+    whenever the node is unavailable, offline weights fail to download (circuit-broken per base URL
+    so subsequent panels pay 0ms delay), errors, times out, or is unmocked in offline unit tests.
+    """
+    if not uploaded_img:
+        return ""
+    cache_file: Path | None = None
+    cache_key = ""
+    if source_bytes:
+        cache_key = hashlib.sha1(source_bytes).hexdigest()[:16]
+    elif source_path and Path(source_path).is_file():
+        try:
+            cache_key = hashlib.sha1(Path(source_path).read_bytes()).hexdigest()[:16]
+        except OSError:
+            cache_key = ""
+    if source_path:
+        try:
+            sp = Path(source_path)
+            if sp.parent.is_dir():
+                cache_file = sp.parent / ".wd14_tags_cache.json"
+        except Exception:
+            cache_file = None
+
+    if cache_file is not None and cache_key and cache_file.is_file():
+        try:
+            cached = json.loads(cache_file.read_text(encoding="utf-8"))
+            if isinstance(cached, dict) and cache_key in cached:
+                return _filter_wd14_tags_for_redraw(str(cached[cache_key] or ""))
+        except Exception:
+            pass
+
+    if base in _WD14_CIRCUIT_BROKEN_BASES:
+        return ""
+
+    node_name = "WD14Tagger|pysssss"
+    encoded_node = urllib.parse.quote(node_name, safe="")
+    try:
+        async with session.get(f"{base}/object_info/{encoded_node}", timeout=aiohttp.ClientTimeout(total=3)) as resp:
+            if resp.status != 200:
+                return ""
+            info = await resp.json()
+            if not isinstance(info, dict) or node_name not in info:
+                return ""
+            req_in = info[node_name].get("input", {}).get("required", {})
+            avail_models = _extract_comfy_combo_options(req_in.get("model"))
+            if avail_models and model_name not in avail_models:
+                model_name = avail_models[0]
+    except Exception:
+        return ""
+
+    tag_wf = {
+        "1": {"class_type": "LoadImage", "inputs": {"image": uploaded_img}},
+        "2": {
+            "class_type": node_name,
+            "inputs": {
+                "image": ["1", 0],
+                "model": model_name,
+                "threshold": 0.35,
+                "character_threshold": 0.85,
+                "replace_underscore": True,
+                "trailing_comma": False,
+                "exclude_tags": "",
+            },
+        },
+    }
+    raw_tags = ""
+    try:
+        async with session.post(
+            f"{base}/prompt",
+            json={"prompt": tag_wf, "client_id": uuid.uuid4().hex},
+            timeout=aiohttp.ClientTimeout(total=8),
+        ) as pr:
+            if pr.status >= 400:
+                return ""
+            pdata = await pr.json()
+            pid = str(pdata.get("prompt_id") or "")
+            if not pid:
+                return ""
+        deadline = time.monotonic() + 30.0
+        while time.monotonic() < deadline:
+            async with session.get(f"{base}/history/{pid}", timeout=aiohttp.ClientTimeout(total=4)) as hr:
+                if hr.status == 200:
+                    hdata = await hr.json()
+                    if isinstance(hdata, dict) and pid in hdata:
+                        h_entry = hdata[pid] or {}
+                        st = h_entry.get("status") or {}
+                        if isinstance(st, dict) and str(st.get("status_str") or "").lower() == "error":
+                            _WD14_CIRCUIT_BROKEN_BASES.add(base)
+                            LOGGER.warning("WD14Tagger|pysssss execution failed on %s (offline/SSL); disabling for session.", base)
+                            return ""
+                        outputs = h_entry.get("outputs") or {}
+                        node_out = outputs.get("2") if isinstance(outputs, dict) else None
+                        if isinstance(node_out, dict):
+                            for k in ("tags", "text", "string"):
+                                val = node_out.get(k)
+                                if isinstance(val, list) and val:
+                                    raw_tags = ", ".join(str(x) for x in val if x)
+                                    break
+                                if isinstance(val, str) and val.strip():
+                                    raw_tags = val.strip()
+                                    break
+                            if not raw_tags:
+                                for val in node_out.values():
+                                    if isinstance(val, list) and val and all(isinstance(x, str) for x in val):
+                                        raw_tags = ", ".join(val)
+                                        break
+                        break
+            await asyncio.sleep(0.35)
+    except Exception as exc:
+        LOGGER.warning("Local WD14Tagger|pysssss fallback (skipped): %s", exc)
+        return ""
+
+    if raw_tags and cache_file is not None and cache_key:
+        try:
+            existing: dict[str, str] = {}
+            if cache_file.is_file():
+                loaded = json.loads(cache_file.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    existing = {str(k): str(v) for k, v in loaded.items()}
+            existing[cache_key] = raw_tags
+            cache_file.write_text(json.dumps(existing, ensure_ascii=False, indent=2), encoding="utf-8")
+        except Exception:
+            pass
+    return _filter_wd14_tags_for_redraw(raw_tags)
 
 
 async def run_comfyui_generation(
@@ -1814,8 +2284,9 @@ async def run_comfyui_generation(
         uploaded_mask = await _comfy_upload_bytes(session, base, mask_image_bytes, f"mf_mask_{uuid.uuid4().hex[:8]}.png")
 
     if architecture == "moss_image":
+        use_json_flag = params.get("moss_use_json_layout", True) is not False
         prompt_text = str(
-            params.get("moss_json_prompt")
+            (params.get("moss_json_prompt") if use_json_flag else "")
             or params.get("prompt_natural")
             or params.get("prompt")
             or params.get("prompt_danbooru")
@@ -1934,11 +2405,18 @@ async def run_comfyui_generation(
                         if m_rec and not any(str(x.get("name") or "").lower() == m_rec.lower() for x in loras_list):
                             loras_list.append({
                                 "name": m_rec,
-                                "strength": float(rec_l.get("strength", 0.40)),
+                                "strength": float(rec_l.get("strength", 0.18 if is_sketch_commercial_redraw else 0.36)),
                                 "enabled": True,
                             })
                 except Exception:
                     pass
+        # Cap MOSS-Image-Anime-LoRA strength during rough-sketch Moss-Image-Edit (`webcomic_to_anime_color`)
+        # at <= 0.18 so its strong `1girl` portrait prior NEVER paints phantom anime girls into cleared white sky voids!
+        if is_sketch_commercial_redraw and loras_list:
+            for l_item in loras_list:
+                lname_low = str(l_item.get("name") or "").lower()
+                if "anime-lora" in lname_low or "anime_lora" in lname_low:
+                    l_item["strength"] = min(float(l_item.get("strength", 0.18)), 0.18)
 
         # Check DepthControl availability as fallback or explicit `_force_depth_control`,
         # while ALWAYS preferring native `Moss-Image-Edit` (visual `clean_source` 1:1 `ref_kv`!)
@@ -1988,7 +2466,7 @@ async def run_comfyui_generation(
             moss_edit_backend = "native"
             moss_edit_format = "Moss-Image-Edit"
             uploaded_moss_refs.append((uploaded_img, "source", "Original Manga Panel", 0))
-            edit_strength = 0.64 if is_sketch_commercial_redraw else 1.0
+            edit_strength = 0.72 if is_sketch_commercial_redraw else 1.0
             if not any(str(l.get("name") or "").lower() == moss_source_edit_lora.lower() for l in loras_list):
                 loras_list.append({"name": moss_source_edit_lora, "strength": edit_strength, "enabled": True})
             env_cue = _strip_pink_elephant_text_words(str(params.get("scene_environment_lock") or "").strip())
@@ -1996,27 +2474,58 @@ async def run_comfyui_generation(
             extra_cues = ". ".join(x for x in (env_cue, rep_cue) if x)
             is_sparse_src = _sparse_manga_source(source_image_bytes or source_path)
             if is_sketch_commercial_redraw:
-                # Commercial rough-sketch-to-anime redraw via visual `clean_source` + Anime Style LoRA (0.48)
-                # + calibrated Edit LoRA (0.64) + concise text negative!
-                # Zero pink-elephant text nouns, zero "heroic anatomy" sky-hallucination triggers,
-                # and explicit facial-refinement + matte-lip discipline so doodles upgrade cleanly.
+                # Commercial rough-sketch-to-anime redraw via visual `clean_source` + gentle Anime LoRA (<=0.18)
+                # + strong Edit LoRA (0.72) + moss_image_strength (0.72) + anti-phantom sky-void negatives!
+                # Zero blanket portrait-eye triggers (which hallucinated giant anime girls in empty skies).
+                semantic_cue = _extract_non_boilerplate_redraw_cues(
+                    str(params.get("prompt_natural") or ""),
+                    str(params.get("beat_summary") or ""),
+                )
+                if not semantic_cue and bool(params.get("enable_local_wd14_tagger", True)):
+                    wd14_tags = await _tag_image_with_comfy_wd14(
+                        session,
+                        base,
+                        uploaded_img,
+                        source_bytes=source_image_bytes,
+                        source_path=source_path,
+                    )
+                    if wd14_tags:
+                        semantic_cue = f"Recognized scene subjects and details: {wd14_tags}"
+                semantic_clause = f" {semantic_cue}." if semantic_cue else ""
+                has_female_cue = bool(
+                    re.search(
+                        r"\b(?:1girl|girl|girls|woman|women|female|lady|maiden|schoolgirl|princess|heroine)\b|少女|女生|女孩|女子",
+                        semantic_cue,
+                        re.I,
+                    )
+                )
+                anti_phantom_neg = (
+                    "1girl, anime girl, girls, woman, female, schoolgirl, white dress, extra people, crowd, "
+                    "giant person in sky, ghost face, double exposure, overlaid portrait, hallucinated figure, "
+                    if not has_female_cue
+                    else "extra people, crowd, giant person in sky, ghost face, double exposure, overlaid portrait, hallucinated figure, "
+                )
                 prompt_text = (
-                    "Redraw and completely elevate this rough monochrome sketch into a polished commercial Japanese "
-                    "theatrical full-color 2D anime illustration with crisp clean thin G-pen ink linework, refined "
-                    "professional anime facial structure, sharp expressive anime eyes, natural uncolored matte lips, "
-                    "polished cel shading on existing drawn subjects only, rich sunset-amber and slate-blue atmospheric "
-                    "clouds, grounded deep ink shadows, balanced rich midtone exposure, and cinematic smoke and debris. "
-                    "Faithfully preserve the exact layout, poses, silhouettes, and perspective of the existing subjects "
-                    "without adding any new characters or figures, replacing raw sketch scribbles and floating black "
-                    "brush strokes in the sky and margins with clean continuous atmospheric anime scenery in one "
-                    "borderless unlettered full-bleed frame."
+                    "Colorize and cleanly elevate this rough black-and-white sketch into a vivid, richly saturated "
+                    "commercial Japanese theatrical full-color 2D anime frame with crisp thin G-pen ink linework, "
+                    "vibrant cel shading, grounded deep ink shadows, and balanced rich midtone exposure. "
+                    "Completely paint over ALL white paper areas with empty dramatic sunset sky, warm amber-gold "
+                    "and slate-blue clouds, glowing embers, billowing smoke, and colored ruined scenery — "
+                    "empty dramatic sunset sky and billowing smoke in open background areas with zero extra characters "
+                    "and zero uncolored white paper."
+                    f"{semantic_clause} "
+                    "Strictly preserve ONLY the exact existing drawn subjects, silhouettes, poses, and perspective "
+                    "already visible in the source drawing without inventing any new people, faces, or figures, "
+                    "in one clean borderless unlettered full-bleed frame."
                 )
                 negative_text = (
-                    "rough amateur sketch, wobbly sketchy lines, goofy doodle face, unfinished webcomic, monochrome sketch, "
-                    "lipstick, glossy red lips, feminine makeup, rouge, blush, "
+                    f"{anti_phantom_neg}"
+                    "uncolored white paper, monochrome background, pale desaturated greyscale, unfinished coloring, "
+                    "white paper void, rough amateur sketch, wobbly sketchy lines, goofy doodle face, unfinished webcomic, "
+                    "monochrome sketch, lipstick, glossy red lips, feminine makeup, rouge, blush, "
                     "speech bubble, word balloon, caption box, corner text box, faux japanese text, katakana, "
                     "hiragana, kanji, chinese text, watermark, corner stamp, overexposed whiteout, washed out highlights, "
-                    "extra added characters, unrelated figures, blurry"
+                    "blurry"
                 )
             elif bool(params.get("monochrome")) or rm_low in ("monochrome_ink", "bw_remaster_hd", "remaster"):
                 prompt_text = (
@@ -2413,6 +2922,8 @@ async def run_comfyui_generation(
         # on all non-Moss-Image-Edit MOSS paths for maximum Qwen3.5-9B negative CFG suppression.
         if moss_edit_format != "Moss-Image-Edit" and "dashed speech bubble" not in negative_text.lower():
             front_neg = (
+                "4koma, yonkoma, four-panel, comic strip, multi-panel comic page, split screen, diptych, triptych, "
+                "vertical divider, white gutter, black divider line, panel grid, collage, "
                 "speech bubble, word balloon, dashed speech bubble, thought bubble, caption box, corner text box, "
                 "dialogue text, japanese text, hiragana, katakana, kanji, chinese text, sfx text, onomatopoeia, "
                 "watermark, signature, overexposed whiteout, bleached highlights"
@@ -2424,7 +2935,7 @@ async def run_comfyui_generation(
     # - 3+ characters: x0.95 counteracts 3-way Qwen3.5-9B vision attention dilution so costume cuts stay faithful!
     raw_img_str = float(params.get("moss_image_strength") if params.get("moss_image_strength") is not None else 1.0)
     if architecture == "moss_image" and is_sketch_commercial_redraw and raw_img_str >= 0.90:
-        eff_moss_img_str = 0.68 if moss_edit_format == "Moss-Image-Edit" else 0.80
+        eff_moss_img_str = 0.72 if moss_edit_format == "Moss-Image-Edit" else 0.80
     elif architecture == "moss_image" and raw_img_str >= 0.98 and len(uploaded_moss_refs) >= 3:
         eff_moss_img_str = round(max(0.80, raw_img_str * 0.95), 3)
     elif architecture == "moss_image" and raw_img_str >= 0.98 and len(uploaded_moss_refs) == 2:

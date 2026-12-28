@@ -651,6 +651,22 @@ try {
   await page.click('[data-testid="style-lock-harmonize-revert-btn"]');
   await page.waitForTimeout(250);
 
+  // R5 Commercial Polish (0-VRAM apply + revert REST & UI round-trip)
+  await page.waitForSelector('[data-testid="style-lock-polish-section"]', { timeout: 5000 });
+  const polishApplyRes = page.waitForResponse((r) => r.url().includes('/polish') && r.request().method() === 'POST');
+  await page.click('[data-testid="style-lock-polish-apply-btn"]');
+  const polishApplyJson = await (await polishApplyRes).json();
+  assert.equal(polishApplyJson.ok, true);
+  if (polishApplyJson.has_backup) {
+    await page.waitForSelector('[data-testid="style-lock-polish-backup-badge"]', { timeout: 5000 });
+  }
+  const polishRevertRes = page.waitForResponse((r) => r.url().includes('/polish') && r.request().method() === 'POST');
+  await page.click('[data-testid="style-lock-polish-revert-btn"]');
+  const polishRevertJson = await (await polishRevertRes).json();
+  assert.equal(polishRevertJson.ok, true);
+  assert.equal(polishRevertJson.reverted, true);
+  await page.waitForTimeout(200);
+
   await page.locator('[data-testid^="director-chip-"]').first().click();
   await page.click('[data-testid="director-axis-lighting"]');
   await page.locator('[data-testid^="director-chip-"]').first().click();

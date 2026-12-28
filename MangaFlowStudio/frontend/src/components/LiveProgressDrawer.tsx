@@ -264,6 +264,16 @@ export const LiveProgressDrawer: React.FC<LiveProgressDrawerProps> = ({
       void fetchFullOnce(true);
     };
 
+    es.addEventListener('quality_gate_completed', (ev) => {
+      const d = parseData(ev as MessageEvent);
+      if (d && typeof d === 'object') {
+        applyPatch((cur) => ({
+          ...cur,
+          quality_gate: d as JobState['quality_gate'],
+        }));
+      }
+    });
+
     es.addEventListener('job_completed', onTerminal('done'));
     es.addEventListener('job_failed', onTerminal('failed'));
     es.addEventListener('job_cancelled', onTerminal('cancelled'));
@@ -380,6 +390,36 @@ export const LiveProgressDrawer: React.FC<LiveProgressDrawerProps> = ({
                 </div>
               ))}
             </div>
+
+            {job.quality_gate && (
+              <div
+                data-testid="live-quality-gate-banner"
+                className="rounded-lg bg-studio-panel border border-studio-border px-3 py-2 flex items-center justify-between gap-2 flex-wrap text-[11px]"
+              >
+                <div className="flex items-center gap-1.5 font-semibold text-studio-text">
+                  <span
+                    className={`px-1.5 py-0.5 rounded-full text-[9.5px] font-bold ${
+                      job.quality_gate.ready_for_release ? 'qa-pill-green' : 'qa-pill-amber'
+                    }`}
+                  >
+                    {job.quality_gate.ready_for_release ? '自动自愈达标' : '自愈完成'}
+                  </span>
+                  <span className="font-mono">
+                    VQA {Math.round(job.quality_gate.before_vqa ?? job.quality_gate.vqa_before ?? 0)}→
+                    {Math.round(job.quality_gate.after_vqa ?? job.quality_gate.vqa_after ?? 0)}
+                  </span>
+                  <span className="text-studio-muted">·</span>
+                  <span className="font-mono">
+                    画风锁 {(job.quality_gate.before_sl ?? job.quality_gate.style_before ?? 0).toFixed(1)}→
+                    {(job.quality_gate.after_sl ?? job.quality_gate.style_after ?? 0).toFixed(1)}
+                  </span>
+                </div>
+                <div className="text-[10px] text-studio-secondary font-mono">
+                  {job.quality_gate.anchor_panel_id ? `锚点 ${job.quality_gate.anchor_panel_id} · ` : ''}
+                  自愈 {(job.quality_gate.repaired_panels || []).length} 格
+                </div>
+              </div>
+            )}
 
             {isActive && cancelError && <div role="alert" className="studio-error-banner px-3 py-2 text-[13px]">{cancelError}</div>}
             {job.error && (

@@ -105,6 +105,12 @@ _WEB_MIXED_SPELLINGS = {
 }
 # Mixed-script web-novel name spelling (`小雨YaoYao` -> `小雨妖妖`) without ASCII-after-CJK `\b` boundary bugs.
 _WEB_MIXED_YAOYAO_RE = re.compile(r"(?<![A-Za-z])YaoYao(?![A-Za-z])", re.I)
+# Heal OCR-split alphanumeric model codes (`PR3-71 50` -> `PR3-7150`, `RX-78 2` -> `RX-782`)
+_OCR_SPLIT_MODEL_CODE_RE = re.compile(r"(?<![A-Za-z0-9])([A-Za-z]{1,5}\d*[-_]\d+)\s+(\d{1,5})(?=$|[\u3400-\u9fff\s，。！？；：、,.!?)）])")
+# Remove stray single OCR space inside CJK runs (`2070年 夺得` -> `2070年夺得`) without merging distinct sentences
+_STRAY_CJK_SPACE_RE = re.compile(r"(?<=[\u3400-\u9fff]) (?=[\u3400-\u9fff])")
+# Long parenthetical narrator/author asides inside spoken dialogue (`（旅游就旅游好了，说什么考察...）`)
+_LONG_PARENS_ASIDE_RE = re.compile(r"[（(][^（）()]{8,}[）)]")
 _TRAILING_ORPHAN_CONNECTOR_RE = re.compile(
     r"(?<=[。！？!?…])\s*(?:另外|而且|但是|不过|可是|然而|所以|于是|然后|接着|还有|其实|顺便|因为|虽然|此外|总之|甚至|不仅|不但)\s*$"
 )
@@ -190,6 +196,8 @@ def clean_web_novel_text(text: str, *, kind: str = "summary", preserve_mixed_lat
         value = value.replace(source, replacement)
     if not preserve_mixed_latin:
         value = _WEB_MIXED_YAOYAO_RE.sub("妖妖", value)
+    value = _OCR_SPLIT_MODEL_CODE_RE.sub(r"\1\2", value)
+    value = _STRAY_CJK_SPACE_RE.sub("", value)
     value = _WEB_CHANNEL_PREFIX_RE.sub("", value)
     value = _WEB_SPAM_SUFFIX_RE.sub(r"\g<phrase>", value)
     # Keep at most two copies of a crowd chant. The second copy gives the lettering
@@ -280,6 +288,10 @@ def sanitize_bubble_text(text: str, *, kind: str = "speech", _preserve_mixed_lat
                 s = s.replace(op, "").replace(cl, "")
         if s.count('"') % 2 == 1:
             s = s.replace('"', "")
+        # Strip long parenthetical narrator/author aside commentary inside spoken dialogue
+        stripped_aside = _LONG_PARENS_ASIDE_RE.sub("", s).strip()
+        if len(stripped_aside) >= 4:
+            s = stripped_aside
 
     # Normalize ellipsis sequences -> standard double Chinese ellipsis …… for CJK / pure ellipsis bubbles,
     # while keeping crisp ASCII "..." for Latin/English and Korean Hangul text!
@@ -305,6 +317,7 @@ def sanitize_bubble_text(text: str, *, kind: str = "speech", _preserve_mixed_lat
         s = _HALFWIDTH_COLON_RE.sub("：", s)
         # Collapse runs of tildes (`~~~`, `～～～`) into one crisp `～` & remove stray spaces before CJK punctuation
         s = re.sub(r"[~～]{2,}", "～", s)
+        s = re.sub(r"([~～])[ \t]+([，。！？；：、])", r"\1\2", s)
         s = re.sub(r"[ \t]+([，。！？；：、～])", r"\1", s)
         # Strip orphaned transition connectors left hanging after terminal punctuation at truncation bounds
         s = _TRAILING_ORPHAN_CONNECTOR_RE.sub("", s)
@@ -957,8 +970,10 @@ def solve_panel_bubble_layout(
             rx = min(rx, (avail_w * 0.48) / spike_mult)
             ry = min(ry, (avail_h * 0.48) / spike_mult)
             # Keep a single bubble from swallowing a panel. The starburst's
-            # external spikes count toward this footprint as well.
-            area_limit = avail_w * avail_h * (0.24 if kind == "shout" else 0.38)
+            # external spikes count toward this footprint as well (tighter on panoramic frames).
+            is_panoramic = (pw / max(1.0, ph)) > 1.65
+            shout_cap = 0.20 if is_panoramic else 0.22
+            area_limit = avail_w * avail_h * (shout_cap if kind == "shout" else 0.38)
             occupied_area = (rx * spike_mult) * (ry * spike_mult)
             if occupied_area > area_limit > 0:
                 area_scale = math.sqrt(area_limit / occupied_area)

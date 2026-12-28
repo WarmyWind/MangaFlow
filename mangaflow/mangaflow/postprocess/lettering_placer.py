@@ -736,9 +736,12 @@ def _infer_offline_protected_faces(panel: PanelSpec) -> list[dict[str, Any]]:
 
     if panel.character_ids:
         if len(panel.character_ids) >= 3:
-            # 3+ person group shot: protect the upper-center ensemble head band so bubbles dock to far
-            # upper corners or bottom margins instead of sitting on the middle character's forehead/eyes!
-            protected.append({"name": "center_subject:ensemble_heads", "box": (0.22, 0.14, 0.78, 0.54), "synthetic": True})
+            # 3+ person group shot: protect the upper-center ensemble head band (wider on panoramic frames
+            # so far-left/far-right characters' hairlines stay clear of jagged shout/speech bubbles!).
+            pw_r = float(panel.rect[2]) if panel.rect and len(panel.rect) >= 4 else 1.0
+            ph_r = float(panel.rect[3]) if panel.rect and len(panel.rect) >= 4 else 1.0
+            ens_box = (0.16, 0.14, 0.84, 0.54) if (pw_r / max(1.0, ph_r)) > 1.65 else (0.22, 0.14, 0.78, 0.54)
+            protected.append({"name": "center_subject:ensemble_heads", "box": ens_box, "synthetic": True})
         elif panel.role == PanelRole.CLOSEUP:
             protected.append({"name": "center_subject:closeup", "box": (0.28, 0.16, 0.72, 0.76), "synthetic": True})
         elif panel.role in (PanelRole.MEDIUM, PanelRole.IMPACT):

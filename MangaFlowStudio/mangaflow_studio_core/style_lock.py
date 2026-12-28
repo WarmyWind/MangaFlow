@@ -338,9 +338,26 @@ def select_cast_compatible_style_anchor(
 
     had_incompatible_explicit = False
     blocked_anchor_cids: list[str] = []
+    from .visual_qa_agent import _internal_panel_split_score_detailed, load_qa_image
+
+    def _is_split_anchor_asset(asset_p: Path) -> bool:
+        try:
+            im_a = load_qa_image(asset_p)
+            if im_a is None:
+                return False
+            is_mono_proj = str(((manifest or {}).get("style") or {}).get("color_mode") or "").lower() == "monochrome"
+            is_redraw_proj = str((manifest or {}).get("mode") or "").lower() == "manga2manga"
+            sc, _, _ = _internal_panel_split_score_detailed(im_a, monochrome=is_mono_proj, faithful_redraw=is_redraw_proj)
+            return sc >= 0.82
+        except Exception:
+            return False
+
     for idx_ex, raw_ap in enumerate(explicit_cands):
         res_ap = resolve_project_asset(pdir, raw_ap, [pdir / raw_ap])
         if res_ap is None or not res_ap.is_file():
+            continue
+        if _is_split_anchor_asset(res_ap):
+            had_incompatible_explicit = True
             continue
         anc_cids = resolve_panel_cast_ids_for_asset(pdir, manifest, res_ap)
         if is_anchor_cast_compatible(anc_cids, target_cids):
@@ -1045,11 +1062,16 @@ def get_project_style_lock(projects_dir: Path, project_id: str) -> dict[str, Any
         {k: c[k] for k in ("panel_id", "page", "rel_path", "url", "score", "eligible", "excluded_reasons", "qa_score", "qa_passed")}
         for c in candidates[:10]
     ]
+    polish_bak_dir = pdir / "history" / "_polish_backup"
+    polish_has_backup = bool(polish_bak_dir.is_dir() and any(polish_bak_dir.glob("*.png")))
+    last_qg = wb_meta.get("last_quality_gate") if isinstance(wb_meta.get("last_quality_gate"), dict) else None
     return {
         "ok": True,
         "project_id": project_id,
         "style_bible": sb,
         "candidate_anchors": compact_cands,
+        "polish_has_backup": polish_has_backup,
+        "last_quality_gate": last_qg,
     }
 
 
@@ -1579,6 +1601,7 @@ def audit_project_style_coherence(projects_dir: Path, project_id: str) -> dict[s
             **{f"{code}_count": defect_types.count(code) for code in (
                 "source_structure_mismatch", "monochrome_color_bleed", "blank_or_low_entropy_panel",
                 "ai_baked_text_or_bubble", "corner_watermark_artifact", "source_aspect_drift",
+                "internal_panel_split",
             )},
             "ref_style_spread": ref_style_spread,
         },

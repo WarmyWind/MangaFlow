@@ -864,13 +864,14 @@ class WorkbenchJobManager:
                 )
                 planned.project_id = job["project_id"]
                 bindings = {}
+                eff_rm_id = str(cur_rm.get("id") if cur_rm else (payload.get("redraw_mode") or eff_rm))
                 for page in planned.pages:
                     for panel in page.panels:
                         if not panel.redraw_source_path:
                             raise ValueError(f"Missing source crop for {panel.id}")
                         crop = Path(panel.redraw_source_path)
                         clean = crop.with_stem(crop.stem + "_clean")
-                        clean.write_bytes(clean_redraw_source(crop))
+                        clean.write_bytes(clean_redraw_source(crop, redraw_mode=eff_rm_id))
                         panel.redraw_source_path = str(clean)
                         bindings[panel.id] = {"raw_panel_path": str(crop), "source_panel_path": str(clean)}
                 planned.metadata.update(
@@ -1121,7 +1122,7 @@ class WorkbenchJobManager:
                     if architecture == "moss_image" and pnl.rect and len(pnl.rect) >= 4 and pnl.rect[2] > 0 and pnl.rect[3] > 0:
                         rect_ar = float(pnl.rect[2]) / float(pnl.rect[3])
                         gen_ar = float(gw) / max(1.0, float(gh))
-                        if (gh < 680 and rect_ar < 2.25) or max(gen_ar / rect_ar, rect_ar / gen_ar) > 1.16:
+                        if gh < 704 or gen_ar > 2.22 or max(gen_ar / rect_ar, rect_ar / gen_ar) > 1.16:
                             gw, gh = pick_moss_panel_size(pnl.rect[2], pnl.rect[3])
                             pnl.gen_size = (gw, gh)
                     moss_json_prompt = self._compile_moss_prompt_if_needed(manifest, pnl, gen_defaults)
@@ -1393,6 +1394,7 @@ class WorkbenchJobManager:
         style_before = float(diag_init.get("style_coherence_score") or 0.0)
         diag_cur = diag_init
         polish_actions: list[dict[str, Any]] = []
+        polish_reverted = False
         repaired_panels: list[dict[str, Any]] = []
         total_gpu_repairs = 0
 
@@ -1433,7 +1435,14 @@ class WorkbenchJobManager:
                 "p0_count": int(final_diag.get("p0_count") or 0),
                 "p1_count": int(final_diag.get("p1_count") or 0),
             }
+            updated_ts = time.strftime("%Y-%m-%dT%H:%M:%S")
             gate_summary = {
+                "updated_at": updated_ts,
+                "enabled": True,
+                "before_vqa": round(vqa_before, 2),
+                "after_vqa": round(vqa_after, 2),
+                "before_sl": round(style_before, 2),
+                "after_sl": round(style_after, 2),
                 "vqa_before": round(vqa_before, 2),
                 "vqa_after": round(vqa_after, 2),
                 "style_before": round(style_before, 2),
@@ -1442,9 +1451,32 @@ class WorkbenchJobManager:
                 "anchor_panel_id": str(final_diag.get("anchor_panel_id") or ""),
                 "gpu_repairs_run": total_gpu_repairs,
                 "repaired_panels": repaired_panels,
+                "polish_applied": bool(polish_actions),
+                "polish_reverted": bool(polish_reverted),
                 "polish_actions": polish_actions,
             }
             job["quality_gate"] = gate_summary
+            # Persist `last_quality_gate` into `workbench_meta.json` so Studio UI reload retains full gate telemetry.
+            try:
+                from .project_service import _write_json, load_workbench_meta
+
+                wb_meta_q = load_workbench_meta(work_dir)
+                wb_meta_q["last_quality_gate"] = {
+                    "updated_at": updated_ts,
+                    "enabled": True,
+                    "before_vqa": round(vqa_before, 2),
+                    "after_vqa": round(vqa_after, 2),
+                    "before_sl": round(style_before, 2),
+                    "after_sl": round(style_after, 2),
+                    "anchor_panel_id": str(final_diag.get("anchor_panel_id") or ""),
+                    "repaired_panels": repaired_panels,
+                    "polish_applied": bool(polish_actions),
+                    "polish_reverted": bool(polish_reverted),
+                    "ready_for_release": bool(final_diag.get("ready_for_release")),
+                }
+                _write_json(work_dir / "workbench_meta.json", wb_meta_q)
+            except Exception as wb_exc:
+                LOGGER.warning("Failed to persist last_quality_gate into workbench_meta.json: %s", wb_exc)
             self._log(
                 job_id,
                 f"自动质量门禁完成：VQA {vqa_before:.1f} → {vqa_after:.1f}，"
@@ -1502,6 +1534,7 @@ class WorkbenchJobManager:
                             revert=True,
                             recompose=False,
                         )
+                        polish_reverted = True
                         self._log(
                             job_id,
                             f"零回退保护：0-VRAM 润色后 Style Lock {before_sl:.1f}→{after_sl:.1f} / VQA {before_vqa:.1f}→{after_vqa:.1f} 未提升，已自动回滚。",
@@ -1743,6 +1776,9 @@ class WorkbenchJobManager:
                         scene_env_lock=scene_env_lock,
                     )
                     retry_params = {**base_panel_params, **repair_ov}
+                    if repair_ov.get("moss_use_json_layout") is False:
+                        retry_params["moss_use_json_layout"] = False
+                        retry_params["moss_json_prompt"] = ""
                     used_inpaint = bool(attempt == 1 and inpaint_bbox is not None)
                     self._log(
                         job_id,
@@ -2718,7 +2754,7 @@ class WorkbenchJobManager:
                     ):
                         rect_ar = float(pnl.rect[2]) / float(pnl.rect[3])
                         gen_ar = float(eff_w) / max(1.0, float(eff_h))
-                        if (eff_h < 680 and rect_ar < 2.25) or max(gen_ar / rect_ar, rect_ar / gen_ar) > 1.16:
+                        if eff_h < 704 or gen_ar > 2.22 or max(gen_ar / rect_ar, rect_ar / gen_ar) > 1.16:
                             eff_w, eff_h = pick_moss_panel_size(pnl.rect[2], pnl.rect[3])
                             pnl.gen_size = (eff_w, eff_h)
                     explicit_job_overrides = {

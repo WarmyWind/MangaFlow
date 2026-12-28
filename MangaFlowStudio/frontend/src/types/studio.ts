@@ -683,8 +683,11 @@ export interface JobState {
   qa_summary?: {
     average_score?: number;
     panels_audited?: number;
-    flagged_panels?: number;
+    flagged_panels?: number | string[];
+    style_coherence_score?: number;
+    ready_for_release?: boolean;
   } | null;
+  quality_gate?: QualityGateSummary | null;
   pages: JobPageSnapshot[];
   logs: string[];
   error: string | null;
@@ -2165,11 +2168,33 @@ export interface StyleAnchorCandidate {
   score: number;
 }
 
+export interface QualityGateSummary {
+  updated_at?: string;
+  enabled?: boolean;
+  before_vqa?: number;
+  after_vqa?: number;
+  before_sl?: number;
+  after_sl?: number;
+  vqa_before?: number;
+  vqa_after?: number;
+  style_before?: number;
+  style_after?: number;
+  anchor_panel_id?: string;
+  repaired_panels?: string[];
+  gpu_repairs_run?: number;
+  polish_applied?: boolean;
+  polish_reverted?: boolean;
+  polish_actions?: number;
+  ready_for_release?: boolean;
+}
+
 export interface StyleLockResponse {
   ok?: boolean;
   project_id: string;
   style_bible: StyleBibleConfig;
   candidate_anchors: StyleAnchorCandidate[];
+  polish_has_backup?: boolean;
+  last_quality_gate?: QualityGateSummary | null;
 }
 
 export interface StyleLockUpdateRequest extends Partial<StyleBibleConfig> {
@@ -2228,6 +2253,28 @@ export interface HarmonizeSceneToneResponse {
   panels_updated?: number;
   strength?: number;
   message?: string;
+}
+
+export interface CommercialPolishRequest {
+  pages?: number[] | null;
+  panel_ids?: string[] | null;
+  harmonize_strength?: number;
+  backup?: boolean;
+  revert?: boolean;
+  recompose?: boolean;
+}
+
+export interface CommercialPolishResponse {
+  ok?: boolean;
+  project_id: string;
+  reverted?: boolean;
+  strength?: number;
+  panels_processed: number;
+  actions?: Record<string, unknown>[];
+  skipped?: Record<string, unknown>[];
+  affected_pages?: number[];
+  page_urls?: Record<number, string>;
+  has_backup?: boolean;
 }
 
 declare global {
