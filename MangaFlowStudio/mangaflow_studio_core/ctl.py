@@ -124,6 +124,9 @@ _TOOL_HELP = {
     "style_lock_update": "更新画风锁定设置。",
     "style_coherence_audit": "检查全书画风偏差。",
     "style_harmonize_pages": "统一指定页面的画风。",
+    "workflow_guide": "获取创作确认闸口指南、题材模型与 LoRA 推荐及 Agent 交互模板。",
+    "workflow_gate_status": "查看工程当前的阶段确认闸口配置与待确认节点。",
+    "workflow_gate_confirm": "确认指定创作闸口、调整暂停节点或开启免确认全自动执行。",
 }
 
 _FIELD_HELP = {
@@ -135,6 +138,9 @@ _FIELD_HELP = {
     "fidelity": "原图保真度，数值越大越忠于原图", "redraw_mode": "重绘方式", "planner_mode": "分镜规划方式",
     "style": "画风预设", "architecture": "绘图架构", "provider": "生图后端", "model": "模型名称",
     "auto_visual_qa": "绘制后检查画面", "story": "小说正文", "source_path": "本地源文件路径",
+    "auto_approve": "是否免确认全自动执行", "pause_at_gates": "需要暂停确认的闸口 ID 列表",
+    "confirm_gate": "要确认放行的单个闸口 ID", "confirm_gates": "批量确认放行的闸口 ID 列表",
+    "workflow_gates": "可选的人机确认闸口配置（auto_approve / pause_at_gates）",
 }
 
 _SAMPLE_VALUES = {

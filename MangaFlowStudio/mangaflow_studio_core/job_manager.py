@@ -58,6 +58,12 @@ from .scene_store import rebuild_scene_from_manifest
 from .upload_service import resolve_source_path
 from .visual_qa_agent import compare_source_structure, inspect_panel_visual_consistency
 from .vram_manager import VramIdleScheduler
+from .workflow_protocol import (
+    CANONICAL_GATE_MAP,
+    normalize_workflow_gates_config,
+    should_pause_at_gate,
+    update_project_workflow_gates,
+)
 
 
 def _slugify(title: str) -> str:
@@ -628,6 +634,48 @@ class WorkbenchJobManager:
             job["logs"] = job["logs"][-200:]
         self._emit(job_id, "log", {"message": line})
 
+    def _pause_job_at_gate(
+        self,
+        job_id: str,
+        work_dir: Path,
+        manifest: Any,
+        gate_id: str,
+    ) -> None:
+        """Persist manifest + awaiting_gate and cleanly pause a job at a Human-in-the-Loop confirmation gate."""
+        job = self.jobs[job_id]
+        (work_dir / "manifest.json").write_text(manifest.model_dump_json(indent=2), encoding="utf-8")
+        gate_state = update_project_workflow_gates(
+            self.projects_dir,
+            job["project_id"],
+            {"awaiting_gate": gate_id},
+        )
+        gate_info = CANONICAL_GATE_MAP.get(gate_id) or {}
+        gate_title = str(gate_info.get("title") or gate_id)
+        job["status"] = "paused"
+        job["phase"] = "awaiting_confirmation"
+        job["stage"] = "awaiting_confirmation"
+        job["awaiting_gate"] = gate_id
+        job["workflow_gates"] = gate_state
+        job["stage_label"] = f"已暂停等待确认：{gate_title}"
+        self._log(job_id, f"已在确认闸口暂停：{gate_title} ({gate_id})，等待用户确认后继续。")
+        self._emit(
+            job_id,
+            "workflow_gate_paused",
+            {
+                "job_id": job_id,
+                "project_id": job["project_id"],
+                "gate_id": gate_id,
+                "gate_title": gate_title,
+                "stage": gate_info.get("stage", ""),
+                "action_surface": gate_info.get("action_surface", "canvas"),
+                "pending_gates": gate_state.get("pending_gates") or [],
+                "next_gate": gate_state.get("next_gate"),
+                "awaiting_gate": gate_id,
+                "stage_label": job["stage_label"],
+                "overall_pct": job["overall_pct"],
+            },
+        )
+
     def get_job(self, job_id: str) -> dict[str, Any] | None:
         return self.jobs.get(job_id)
 
@@ -676,8 +724,10 @@ class WorkbenchJobManager:
             "architecture": architecture,
             "model": str(payload.get("model") or default_model),
             "style": str(payload.get("style") or "monochrome_seinen"),
-            "status": "running",  # running | done | failed | cancelled
+            "status": "running",  # running | paused | done | failed | cancelled
+            "phase": "initializing",
             "stage": "initializing",
+            "awaiting_gate": None,
             "stage_label": "正在初始化工作流…",
             "overall_pct": 2,
             "work_dir": str(work_dir),
@@ -1040,26 +1090,31 @@ class WorkbenchJobManager:
             qa_scores_run: list[dict[str, Any]] = []
             src_path_str = str(payload.get("source_path") or "").strip()
             init_cursor = len(manifest.source_story or "") if not src_path_str else min(len(manifest.source_story or ""), int(payload.get("max_chars") or 3000))
-            _write_json(
-                work_dir / "workbench_meta.json",
-                {
-                    "defaults": gen_defaults,
-                    "style_bible": {
-                        "enable_style_anchor_ref": True,
-                        "style_anchor_size": 512,
-                        "enable_scene_chain_ref": True,
-                        "scene_chain_size": 384,
-                        "strict_style_lock": True,
-                        "locked_loras": list(init_loras),
-                    },
-                    "script": {
-                        "source_path": src_path_str,
-                        "cursor_char_offset": init_cursor,
-                        "cursor_chapter": payload.get("chapter"),
-                    },
-                    "panels": {},
+            init_wb_meta: dict[str, Any] = {
+                "defaults": gen_defaults,
+                "style_bible": {
+                    "enable_style_anchor_ref": True,
+                    "style_anchor_size": 512,
+                    "enable_scene_chain_ref": True,
+                    "scene_chain_size": 384,
+                    "strict_style_lock": True,
+                    "locked_loras": list(init_loras),
                 },
-            )
+                "script": {
+                    "source_path": src_path_str,
+                    "cursor_char_offset": init_cursor,
+                    "cursor_chapter": payload.get("chapter"),
+                },
+                "panels": {},
+            }
+            if isinstance(payload.get("workflow_gates"), dict):
+                init_wb_meta["workflow_gates"] = normalize_workflow_gates_config(
+                    payload["workflow_gates"],
+                    mode=job["mode"],
+                    pages=len(manifest.pages) or int(payload.get("pages") or 4),
+                    default_auto_approve=True,
+                )
+            _write_json(work_dir / "workbench_meta.json", init_wb_meta)
 
             manifest.metadata["active_image_provider"] = provider
             manifest.metadata["active_image_model"] = gen_defaults["model"]
@@ -1073,6 +1128,12 @@ class WorkbenchJobManager:
                 self._log(job_id, f"剧情连贯性预检提示：{cont_rep.get('summary')}")
                 for ci in (cont_rep.get("issues") or [])[:4]:
                     self._log(job_id, f"  · [{ci.get('panel_id')}] {ci.get('title')}：{ci.get('suggestion')}")
+
+            for pre_gate in ("gate_3_bible", "gate_4_references", "gate_5_storyboard"):
+                do_pause, _gstate = should_pause_at_gate(work_dir, pre_gate)
+                if do_pause:
+                    self._pause_job_at_gate(job_id, work_dir, manifest, pre_gate)
+                    return
 
             panels_dir = work_dir / "panels"
             panels_dir.mkdir(parents=True, exist_ok=True)
@@ -1271,6 +1332,16 @@ class WorkbenchJobManager:
                             self._log(job_id, f"第 1 页画风锚点复核完成：{anc_res['anchor_panel_id']}")
                     except Exception:
                         pass
+
+                if pg_idx == 0 and len(manifest.pages) > 1:
+                    do_pause_p1, _gstate_p1 = should_pause_at_gate(work_dir, "gate_6_page1_anchor")
+                    if do_pause_p1:
+                        try:
+                            rebuild_scene_from_manifest(self.projects_dir, job["project_id"], int(pg.page))
+                        except Exception:
+                            pass
+                        self._pause_job_at_gate(job_id, work_dir, manifest, "gate_6_page1_anchor")
+                        return
 
             if qa_scores_run:
                 job["qa_summary"] = {
@@ -2520,8 +2591,17 @@ class WorkbenchJobManager:
 
             mpath = work_dir / "manifest.json"
             manifest = ProjectManifest.model_validate(normalize_legacy_manifest_dict(_read_json(mpath)))
+            if isinstance(payload.get("workflow_gates"), dict):
+                update_project_workflow_gates(self.projects_dir, project_id, payload["workflow_gates"])
             wb_meta = load_workbench_meta(work_dir)
             script_meta = wb_meta.setdefault("script", {})
+
+            if action in ("continue", "render_panels"):
+                for pre_gate in ("gate_3_bible", "gate_4_references", "gate_5_storyboard"):
+                    do_pause, _gstate = should_pause_at_gate(work_dir, pre_gate)
+                    if do_pause:
+                        self._pause_job_at_gate(job_id, work_dir, manifest, pre_gate)
+                        return
 
             target_page_objs: list[Any] = []
             panel_id_filter: set[str] | None = None
@@ -2558,6 +2638,7 @@ class WorkbenchJobManager:
                         target_page_objs = sorted(manifest.pages, key=lambda x: x.page)
             elif action == "continue":
                 continue_mode = str(payload.get("continue_mode") or "auto").lower()
+                has_explicit_batch = (payload.get("pages_to_add") is not None) or (payload.get("pages") is not None)
                 pages_to_add = max(1, min(20, int(payload.get("pages_to_add") or payload.get("pages") or 2)))
                 pending_objs = [
                     pg
@@ -2571,7 +2652,10 @@ class WorkbenchJobManager:
                     )
                 ]
                 if continue_mode in ("auto", "render_pending") and pending_objs and not str(payload.get("story_excerpt") or "").strip():
-                    target_page_objs = pending_objs[:pages_to_add]
+                    if continue_mode == "render_pending" or bool(payload.get("resume_from_gate")) or not has_explicit_batch:
+                        target_page_objs = pending_objs
+                    else:
+                        target_page_objs = pending_objs[:pages_to_add]
                     self._log(
                         job_id,
                         f"沿用现有分镜与人设，继续绘制待完成页面：第 {', '.join(str(p.page) for p in target_page_objs)} 页",
@@ -2965,6 +3049,16 @@ class WorkbenchJobManager:
                         )
                     except Exception:
                         pass
+
+                if action in ("continue", "render_panels") and int(pg.page) == 1 and pg_idx < len(target_page_objs) - 1:
+                    do_pause_p1, _gstate_p1 = should_pause_at_gate(work_dir, "gate_6_page1_anchor")
+                    if do_pause_p1:
+                        try:
+                            rebuild_scene_from_manifest(self.projects_dir, project_id, int(pg.page))
+                        except Exception:
+                            pass
+                        self._pause_job_at_gate(job_id, work_dir, manifest, "gate_6_page1_anchor")
+                        return
 
             if qa_scores_run:
                 job["qa_summary"] = {

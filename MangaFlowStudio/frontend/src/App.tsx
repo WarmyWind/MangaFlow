@@ -3482,6 +3482,7 @@ const StudioWorkspace: React.FC = () => {
           setProgressOpen(true);
           void refreshProjectsList();
         }}
+        onOpenAiBridge={() => setAiBridgeOpen(true)}
       />
 
       <LiveProgressDrawer
@@ -3494,8 +3495,38 @@ const StudioWorkspace: React.FC = () => {
           setWorkspaceMode('canvas');
           void openProject(pid, pg);
         }}
+        onJumpToGateReview={(pid, gateId) => {
+          if (gateId === 'gate_6_page1_anchor') {
+            setWorkspaceMode('canvas');
+            void openProject(pid, 1);
+          } else if (gateId === 'gate_5_storyboard') {
+            setWorkspaceMode('pipeline');
+            setPipelineStep('storyboard');
+            void openProject(pid, 1);
+          } else {
+            setWorkspaceMode('pipeline');
+            setPipelineStep('bible');
+            void openProject(pid, 1);
+          }
+        }}
         onClose={() => setProgressOpen(false)}
       />
+
+      {activeJob &&
+        !progressOpen &&
+        (activeJob.status === 'paused' ||
+          activeJob.phase === 'awaiting_confirmation' ||
+          Boolean(activeJob.awaiting_gate)) && (
+          <button
+            type="button"
+            data-testid="floating-paused-gate-pill"
+            onClick={() => setProgressOpen(true)}
+            className="fixed bottom-5 left-5 z-40 px-3.5 py-2 rounded-full bg-amber-500 text-slate-950 font-semibold text-xs shadow-lg hover:bg-amber-400 flex items-center gap-2 transition"
+          >
+            <span className="w-2 h-2 rounded-full bg-slate-950 animate-pulse" />
+            <span>已暂停等待确认 · 点击返回继续生成</span>
+          </button>
+        )}
 
       {inpaintTarget && (
         <InpaintModal

@@ -1,10 +1,10 @@
 # AI Agent 直接调用完全指南 & 提示词实战宝典
 
-> **[← 返回主 README](../README.md)** · **[安装与后端配置](INSTALLATION.md)** · **[工作台使用指南](WORKBENCH_GUIDE.md)**
+> **[← 返回主 README](../README.md)** · **[Agent 咨询式确认协议模板](AGENT_WORKFLOW_TEMPLATE.md)** · **[安装与后端配置](INSTALLATION.md)** · **[工作台使用指南](WORKBENCH_GUIDE.md)**
 
 **让 AI Agent 直接驱动 MangaFlow，是本项目最推荐、上限最高的使用方式。**
 
-`MangaFlowStudio` 采用 **Headless-First（无头核心优先）** 架构，将 99 项专业漫画与动态漫画能力统一注册在 `mangaflow_studio_core/commands.py` 命令总线中，并提供 **MCP、CLI、OpenAI/Gemini Function Calling、HTTP/WebSocket** 四种 Agent 原生协议：
+`MangaFlowStudio` 采用 **Headless-First（无头核心优先）** 架构，将 102 项专业漫画与动态漫画能力统一注册在 `mangaflow_studio_core/commands.py` 命令总线中，并提供 **MCP、CLI、OpenAI/Gemini Function Calling、HTTP/WebSocket** 四种 Agent 原生协议：
 
 - **工作台未打开时**：Agent 通过 MCP / CLI 直接以无头（Headless）模式本地运行全部能力，零弹窗、可自动化批处理。
 - **工作台已打开时**：MCP Server 与 CLI 会自动发现 `~/.mangaflow/daemon.json` 中的实时本地守护进程，并将 Agent 的每一次分格生成、局部重绘、气泡修改、画风锁更新通过 WebSocket **毫秒级实时同步到你的桌面画布**！
@@ -13,7 +13,7 @@
 
 ## 一、三种 Agent 接入方式
 
-### 方式 A：MCP 协议直连（最推荐 · 99 工具全解锁）
+### 方式 A：MCP 协议直连（最推荐 · 102 工具全解锁 + 自动注入 HIL 咨询确认协议）
 
 支持所有兼容 Model Context Protocol (MCP Stdio JSON-RPC 2.0) 的客户端：**Antigravity、Claude Code、Claude Desktop、Cursor、Windsurf、Cline** 等。
 
@@ -44,9 +44,12 @@
 > 如果你使用独立打包版 `MangaFlowStudio`（无需 Python/uv），可直接把 `command` 指向 `mangaflow-daemon.exe`，`args` 设为 `["--mcp"]`！
 
 **内置 MCP Resources（只读上下文直查）**：
+- `mangaflow://workflow/guide` — **HIL 6 大确认闸口协议、题材 → 模型/LoRA/画风推荐矩阵（自动探测本机 LoRA）与中文咨询式确认卡模板**
 - `mangaflow://projects` — 列出工作区全部漫画项目及页数/完成度
 - `mangaflow://catalog` — 实时探测 ComfyUI 模型/架构/LoRA/显存、外部 API 与画风预设
 - `mangaflow://daemon/status` — 检查桌面工作台是否在线（是否处于同屏联动模式）
+
+> **内置 MCP `initialize.instructions` 交互纪律**：MCP 握手阶段自动向宿主 Agent 下发默认 **Human-in-the-Loop（关键节点确认 + 咨询式推荐）** 协议——除非你首句明确说明「无需确认 / 全自动 / 一键直出」，否则 Agent 开拍前会主动给出 **(A) 题材契合的模型/LoRA/画风推荐与预期效果 + (B) 备选方案 + 填好示例** 供你一步拍板，详见 [`docs/AGENT_WORKFLOW_TEMPLATE.md`](AGENT_WORKFLOW_TEMPLATE.md)。
 
 ---
 
@@ -54,12 +57,13 @@
 
 任何可以执行终端命令的 Coding Agent（如 Codex CLI、Claude Code、Aider、OpenClaw 等）都可以直接调用两套互补 CLI：
 
-#### 1. 99 工具工作台命令总线（`mangaflow_studio_core.ctl`）
+#### 1. 102 工具工作台命令总线（`mangaflow_studio_core.ctl`）
 
 ```bash
-# 查看全部 99 个工具（或导出为 openai / gemini / mcp JSON Schema）
+# 查看全部 102 个工具（或导出为 openai / gemini / mcp JSON Schema）
 uv run --project MangaFlowStudio python -m mangaflow_studio_core.ctl list-tools --format table
 uv run --project MangaFlowStudio python -m mangaflow_studio_core.ctl list-tools --format openai
+uv run --project MangaFlowStudio python -m mangaflow_studio_core.ctl workflow_guide --mode all --pages 4
 
 # 检查桌面工作台是否在线
 uv run --project MangaFlowStudio python -m mangaflow_studio_core.ctl daemon-status
@@ -112,12 +116,16 @@ uv run --project mangaflow mangaflow compose --dir mangaflow_outputs/demo_ch1
 
 ---
 
-## 二、可复用的「职业漫画总导演 Agent 系统指令」
+## 二、可复用的「职业漫画总导演 Agent 系统指令」与 HIL 咨询式确认协议
+
+> 完整 6 大确认闸口、**题材 → 模型/LoRA/画风推荐矩阵**与**已填好示例确认卡**（可直接粘贴为 Claude / Cursor / Codex / Antigravity System Prompt 或 Skill）请参阅独立模板 **[`docs/AGENT_WORKFLOW_TEMPLATE.md`](AGENT_WORKFLOW_TEMPLATE.md)**，或在运行期直接读取 `mangaflow://workflow/guide`。
 
 你可以把下方这段指令保存为你的 **Project Rule / System Prompt / Agent Skill**，让 Agent 永久掌握商业级漫画制作的纪律与最佳实践：
 
 ```markdown
 你是一名具备商业出版标准的 AI 漫画总导演与制作人，通过 `mangaflow-studio`（MCP / `mangaflow_studio_core.ctl`）与 `mangaflow` CLI 完成创作。请始终遵守以下铁律：
+
+0. **先咨询推荐、关键闸口逐级确认（除非用户明确说无需确认）**：开拍前先读取 `mangaflow://workflow/guide`（或 `workflow_guide`）与 `catalog_models` / `studio_doctor`；**严禁把空白表单甩给用户！**必须主动结合题材给出 **(A) 推荐首选方案（含基模架构/模型、LoRA 名称与权重及视觉作用、预期成片效果）+ (B) 1–2 个备选风格 + 已填好的示例卡片**，并在人设圣经 (`gate_3_bible`)、定妆图 (`gate_4_references`)、分镜脚本 (`gate_5_storyboard`) 与长篇第 1 页试片 (`gate_6_page1_anchor`) 逐级请用户确认（通过 `workflow_gate_status` / `workflow_gate_confirm` 同步进度）。仅当用户明确表达「无需确认 / 全自动 / 一键直出 / auto_approve」时才跳过确认直接跑完。
 
 1. **先体检再开工**：每次新任务开始先调用 `studio_doctor` 与 `catalog_models`，确认生图引擎（优先本地 ComfyUI MOSS-Image 或用户指定后端）、可用 LoRA、显存与中文字体状态。
 2. **先立人设圣经，严防微漂移**：创作小说漫画前必须先用 `step_bible_extract` 提炼角色/场景视觉圣经，并运行 `characters_drift_lint` 清理易导致扩散模型崩坏的微观细节（如颈部接缝、泪痣、极小不对称首饰）；连载续章必须复用已有角色模板（`character_template_apply`）或 `--reuse-bible`。
@@ -240,12 +248,13 @@ uv run --project mangaflow mangaflow compose --dir mangaflow_outputs/demo_ch1
 
 ---
 
-## 四、99 工具命令总线分类速查表
+## 四、102 工具命令总线分类速查表
 
 所有工具均可通过 **MCP**、`mangaflow_studio_core.ctl <tool_name>` 或 `POST /api/workbench/tools/invoke` 调用：
 
 | 分类 | 核心工具名 | 用途说明 |
 |---|---|---|
+| **HIL 确认协议 & 题材推荐** | `workflow_guide`、`workflow_gate_status`、`workflow_gate_confirm` | 获取 6 大确认闸口指南、题材→模型/LoRA/画风推荐矩阵与中文 Agent 交互模板；读写与同步项目级闸口确认状态（支持阶段暂停/确认续跑） |
 | **项目管理 & 人设库** | `project_list`、`project_open`、`project_create`、`project_get_config`、`project_update_config`、`pro_preset_list`、`project_apply_pro_preset`、`character_template_list`、`character_template_save`、`character_template_apply` | 项目生命周期管理、商业风格预设一键套用、跨项目全局角色模板库（含三视图与参数绑定） |
 | **一键工作流 & 任务控制** | `novel_to_manga`、`comic_to_manga`、`project_continue_pages`、`page_regenerate`、`list_redraw_modes`、`comic_source_inspect`、`project_source_page_info`、`job_status`、`job_cancel` | 一键小说转漫、原作漫画重绘、跨话增量续画、章节页码切片预览、任务进度跟踪与取消 |
 | **7 步可拆解管线** | `pipeline_status`、`step_bible_extract`、`step_ref_generate`、`step_adaptation_outline`、`step_storyboard_plan`、`step_storyboard_update`、`step_prompts_compile`、`step_postprocess`、`step_qa_validate`、`project_audit_continuity`、`characters_drift_lint` | 逐步精细掌控圣经提炼、参考图、商业节拍、多边形分镜、双语提示词编译、后处理与连贯性审计 |

@@ -6,7 +6,7 @@
 
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![React 19 + Tauri 2](https://img.shields.io/badge/Studio-React%2019%20%2B%20Tauri%202-24C8DB?logo=tauri&logoColor=white)](MangaFlowStudio/)
-[![99-Tool Command Bus](https://img.shields.io/badge/Agent%20Bus-99%20Unified%20Tools-7C3AED)](#推荐方式一ai-agent-直接调用强烈首选)
+[![102-Tool Command Bus](https://img.shields.io/badge/Agent%20Bus-102%20Unified%20Tools-7C3AED)](#推荐方式一ai-agent-直接调用强烈首选)
 [![MCP Ready](https://img.shields.io/badge/MCP-JSON--RPC%202.0%20Stdio-10B981)](docs/AGENT_GUIDE.md)
 [![ComfyUI + Nano Banana](https://img.shields.io/badge/Backends-MOSS--Image%20%7C%20Anima%20%7C%20Nano%20Banana-F59E0B)](docs/INSTALLATION.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-22C55E.svg)](LICENSE)
@@ -27,7 +27,7 @@
 **MangaFlow** 是一套面向商业出版标准打造的 **AI 漫画全自动生成、跨画风重绘与动态漫画制作系统**，采用 **Headless-First（无头核心优先）双层架构**：
 
 - **`mangaflow/`（核心自动化引擎 & CLI）**：沉淀全套商业漫改管线——小说智能分章、分层角色/场景视觉圣经、跨话连载继承（`--reuse-bible`）、多格式原作漫画解析（PDF/MOBI/CBZ/EPUB/图像目录）、混合分格与递归 XY-Cut 读序、14 套职业画风预设与 16 套多边形分格模板、双语/JSON-BBox 提示词编译、多后端生图驱动（**本地 ComfyUI MOSS-Image / Anima / SDXL / Flux** + **Google Nano Banana / Vertex AI OAuth** + **OpenAI 兼容 API** + **零 API Key 离线渲染队列**）、静态预检、避脸写植合页、R2L 印刷级 PDF 与原生 `manga-editor-desu` 矢量气泡工程导出。
-- **`MangaFlowStudio/`（v2.0.0 "2100 Edition" 空间级工作台 & 99 工具统一命令总线）**：构建于核心引擎之上的现代原生桌面/浏览器工作台（React 19 + Fabric.js v6 + Tauri 2），将所有创作、**Style Lock v2 画风总控**、**4 维闭环视觉质检自愈**、**4 语无损出海**、**零显存真 2.5D 动态漫画（MP4 + 神经配音 + BGM + 音效）**、**自动显存守卫**与**多格式商业出版**统一注册为 **99 个标准工具**——**GUI、WebSocket、MCP、OpenAI/Gemini Function Calling 与 CLI 五端 100% 同源**。
+- **`MangaFlowStudio/`（v2.0.0 "2100 Edition" 空间级工作台 & 102 工具统一命令总线）**：构建于核心引擎之上的现代原生桌面/浏览器工作台（React 19 + Fabric.js v6 + Tauri 2），将所有创作、**HIL 咨询式 6 闸口交互确认协议**、**Style Lock v2 画风总控**、**4 维闭环视觉质检自愈**、**4 语无损出海**、**零显存真 2.5D 动态漫画（MP4 + 神经配音 + BGM + 音效）**、**自动显存守卫**与**多格式商业出版**统一注册为 **102 个标准工具**——**GUI、WebSocket、MCP、OpenAI/Gemini Function Calling 与 CLI 五端 100% 同源**。
 
 ```mermaid
 flowchart LR
@@ -37,7 +37,7 @@ flowchart LR
         A3["MangaFlowStudio 2100<br/>Tauri 2 桌面端 / 浏览器工作台"]
     end
 
-    subgraph Core["Headless-First 核心层（99 工具总线 + 实时画布同步）"]
+    subgraph Core["Headless-First 核心层（102 工具总线 + HIL 确认闸口 + 实时画布同步）"]
         C1["剧本改编 & 原作解析<br/>novel2manga / manga2manga"]
         C2["Style Lock v2 一致性总控<br/>主画风锚点 · Cast-Subset 防串人 · BiRefNet 实体核"]
         C3["4 维视觉质检 & 自动自愈<br/>面部 / 肢体关节 / 服饰 / 场景光影"]
@@ -185,7 +185,7 @@ flowchart LR
 
 | 维度 | 核心能力亮点 |
 |---|---|
-| **🤖 Agent 原生 99 工具总线** | `mangaflow_studio_core/commands.py` 单点注册 **99 个强类型 Pydantic 工具**，原生暴露为 **MCP Stdio Server**、**OpenAI/Gemini Function Calling Schema**、**CLI (`mangaflow-studio-ctl`)** 与 **HTTP/WebSocket API**。当桌面工作台打开时，Agent 的每一次调用自动通过 WebSocket 实时推流至画布（`scene_patch`），关闭工作台则无缝切换纯无头执行。 |
+| **🤖 Agent 原生 102 工具总线 & HIL 咨询确认协议** | `mangaflow_studio_core/commands.py` 单点注册 **102 个强类型 Pydantic 工具**，原生暴露为 **MCP Stdio Server**、**OpenAI/Gemini Function Calling Schema**、**CLI (`mangaflow-studio-ctl`)** 与 **HTTP/WebSocket API**。内置 **6 大 Human-in-the-Loop 确认闸口协议**（`mangaflow://workflow/guide` + `workflow_guide` / `workflow_gate_status` / `workflow_gate_confirm`），Agent 默认结合题材主动给出 **(A) 推荐模型/LoRA/画风与预期效果 + (B) 备选方案 + 填好示例** 供用户一步确认（除非用户明确声明「无需确认/全自动」），并支持桌面工作台阶段暂停/确认续跑同屏联动。 |
 | **📖 双核心全自动创作管线** | **`novel2manga`**：支持长篇 TXT/MD 自动识别编码与智能分章、商业节奏页数预算、分层角色/场景圣经、`--reuse-bible` 百话连载跨话继承老角色 ID 与参考图。<br/>**`manga2manga`**：纯 Python 解析 PDF/MOBI/CBZ/EPUB/图像目录，内置 8 种重绘模式（`remaster`/`colorize`/`monochrome_ink`/`3d_to_2d`/`2d_to_3d`/`artist_style`/`genre_shift`/`auto`）与 3 种布局策略（`preserve`/`repanel`/`recompose`），工作台内支持 4 大商业重绘快捷模式与实时滑块「对照原漫」。 |
 | **🎛️ 多引擎后端 + 零成本协同** | 原生适配 **本地 ComfyUI `MOSS-Image`**（超长自然语言、原生 JSON/BBox 多主体布局、CharRef v2 + KV-Cache、深度结构锁定与自动去旧气泡）、**本地 ComfyUI `Anima`**（LLLite 线稿锁构图、区域隔离条件、自动在线快训角色微 LoRA）、**SDXL / Flux**、**Google Nano Banana（含 Vertex AI 零 API Key OAuth）**、**OpenAI 兼容 API**，以及**零 API Key 离线渲染队列**（`--plan-only` → `render_queue.json` → 宿主 Agent 生图 → `sync-renders`）。 |
 | **🔒 Style Lock v2 & 自动质量门禁自愈** | 彻底攻克长篇漫画的画风分裂、格内分屏割裂、黑白串色、AI 烤字/伪气泡、原图构图跑偏、独角特写克隆与逆光半透明穿透：自动锁定 **512px 主画风视觉锚点（自动排除问题格/分屏格）** + **384px 同场景链式锚定** + **Cast-Subset 角色子集防串人安全门**；内置 **0 显存全本画风体检 + 双通道 `internal_panel_split` 格内分屏检测**、**可撤销 0 显存商业精修引擎（`commercial_polish.py`：胶片高光滚降 + 护线 CIELAB 调色 + 边缘门控 G 笔锐化，支持工作台一键精修/还原）**，以及默认开启的 **有界零回退自动质量门禁（自动锚定 → 0 显存润色 → 定向局部/整格自愈 + 战报持久化与 SSE 实时推送）**。 |
@@ -218,7 +218,7 @@ cd MangaFlow
 # 1) 安装核心引擎 mangaflow 依赖
 uv sync --project mangaflow
 
-# 2) 安装工作台后端 & 99 工具 MCP/CLI 命令总线依赖
+# 2) 安装工作台后端 & 102 工具 MCP/CLI 命令总线依赖
 uv sync --project MangaFlowStudio
 
 # 3) （如需使用可视化工作台界面）构建前端静态资源
@@ -250,7 +250,7 @@ cd ../..
 
 1. **导演级编剧与审片闭环**：Agent 可以亲自阅读原著小说、把握伏笔与情绪留白、自主规划跨页节奏，并在每页出图后直接调用 `page_snapshot` / `panel_visual_qa` / `style_coherence_audit` **用多模态视觉亲自看图质检**，发现崩坏立即定向 `panel_inpaint` 或 `panel_regenerate`（退化自动回滚）。
 2. **全程人机同屏联动**：如果你同时打开 `MangaFlowStudio` 桌面工作台，Agent 通过 **MCP** 或 **`ctl`** 发出的每一条指令（换模板、调气泡、重绘分格、锁画风）都会通过本地 WebSocket **毫秒级实时刷新到你的桌面画布上**！
-3. **复杂长篇一气呵成**：从 25 页全本连载、全本一致性体检修复，到多语出海翻译、配音选角、2.5D 动态漫画 MP4 与典藏合集打包，只需**一段自然语言指令**即可自动调度 99 个底层工具完成。
+3. **复杂长篇一气呵成 + 默认咨询式确认**：从题材模型/LoRA 推荐、25 页全本连载、全本一致性体检修复，到多语出海翻译、配音选角、2.5D 动态漫画 MP4 与典藏合集打包，Agent 既能按 6 大确认闸口主动给方案示例与你协作拍板，也支持一句话「无需确认，全自动跑完」调度 102 个底层工具一键直出（详见 [`docs/AGENT_WORKFLOW_TEMPLATE.md`](docs/AGENT_WORKFLOW_TEMPLATE.md)）。
 
 ### 第一步：30 秒接入 MCP（推荐）
 
@@ -279,12 +279,12 @@ cd ../..
 ```
 
 > **无 MCP 环境？同样极简！** Agent 可直接通过终端调用：
-> - **99 工具命令总线 CLI**：`uv run --project MangaFlowStudio python -m mangaflow_studio_core.ctl list-tools`
+> - **102 工具命令总线 CLI**：`uv run --project MangaFlowStudio python -m mangaflow_studio_core.ctl list-tools`
 > - **核心引擎 CLI**：`uv run --project mangaflow mangaflow --help`
 
 ### 第二步：直接复制即可开跑的实战提示词（Prompt Cookbook）
 
-> 更多进阶导演 System Prompt、99 工具全表与 10+ 细分场景提示词，请参阅 **[`docs/AGENT_GUIDE.md`](docs/AGENT_GUIDE.md)**。
+> 更多进阶导演 System Prompt、**HIL 6 闸口咨询式交互模板**（[`docs/AGENT_WORKFLOW_TEMPLATE.md`](docs/AGENT_WORKFLOW_TEMPLATE.md)）、102 工具全表与 10+ 细分场景提示词，请参阅 **[`docs/AGENT_GUIDE.md`](docs/AGENT_GUIDE.md)**。
 
 #### 提示词 1：小说 / 故事 → 全彩商业级连载漫画（推荐主力）
 
@@ -411,8 +411,8 @@ MangaFlow/
 │   ├── tests/                      # 核心引擎与漫画重绘自动化测试套件
 │   └── config.*.yaml               # MOSS-Image / Anima / Vertex OAuth / 通用配置模板
 │
-├── MangaFlowStudio/                # v2.0.0 ("2100 Edition") 商业级空间工作台 & 99 工具总线
-│   ├── mangaflow_studio_core/      # Headless-First Daemon、99 工具总线、MCP Server、CLI、Style Lock v2、
+├── MangaFlowStudio/                # v2.0.0 ("2100 Edition") 商业级空间工作台 & 102 工具总线
+│   ├── mangaflow_studio_core/      # Headless-First Daemon、102 工具总线、HIL 咨询确认协议、MCP Server、CLI、Style Lock v2、
 │   │                               # commercial_polish 0 显存精修、4 维视觉 QA（含 internal_panel_split）、
 │   │                               # 自动质量门禁自愈、重绘源图净化、真 2.5D 动态漫画引擎、BGM/SFX、显存守卫
 │   ├── frontend/                   # React 19 + TypeScript + Tailwind + Fabric.js v6（1:1 原子竖排 WYSIWYG）+ spatial2100
@@ -423,7 +423,8 @@ MangaFlow/
 │   └── tests/                      # 后端 E2E、R2–R6 商业质检/自愈/排版回归套件（266+ 用例）与 Playwright UI 冒烟测试
 │
 └── docs/                           # 详尽文档与实拍画廊
-    ├── AGENT_GUIDE.md              # 首选：AI Agent 直接调用完全指南（MCP + CLI + 99 工具表 + 提示词库）
+    ├── AGENT_GUIDE.md              # 首选：AI Agent 直接调用完全指南（MCP + CLI + 102 工具表 + 提示词库）
+    ├── AGENT_WORKFLOW_TEMPLATE.md  # 可直接复制的 Agent 咨询式交互确认模板（6 大闸口 + 题材模型/LoRA推荐）
     ├── INSTALLATION.md             # 完整安装、ComfyUI/云端后端配置与桌面安装包构建指南
     ├── WORKBENCH_GUIDE.md          # 次选：MangaFlowStudio 可视化工作台使用指南
     └── showcase/                   # 实际生成的商业级漫画与工作台实机精选样张
@@ -433,7 +434,8 @@ MangaFlow/
 
 ## 📚 文档导航
 
-- **[AI Agent 直接调用完全指南 & 提示词库 (`docs/AGENT_GUIDE.md`)](docs/AGENT_GUIDE.md)** — **推荐首选**：MCP 接入、CLI 零配置调用、零 API Key 离线协同、职业导演 System Prompt、99 工具全览与 10+ 实战提示词模板。
+- **[AI Agent 直接调用完全指南 & 提示词库 (`docs/AGENT_GUIDE.md`)](docs/AGENT_GUIDE.md)** — **推荐首选**：MCP 接入、CLI 零配置调用、零 API Key 离线协同、职业导演 System Prompt、102 工具全览与 10+ 实战提示词模板。
+- **[AI Agent 咨询式交互确认协议模板 (`docs/AGENT_WORKFLOW_TEMPLATE.md`)](docs/AGENT_WORKFLOW_TEMPLATE.md)** — 直接复制到 Claude / Cursor / Codex / Antigravity 的 System Prompt 模板，内置 6 大确认闸口、题材 → 模型/LoRA/画风推荐矩阵与完整填表示例。
 - **[全平台安装与后端配置指南 (`docs/INSTALLATION.md`)](docs/INSTALLATION.md)** — Python/Node 环境搭建、本地 ComfyUI（MOSS-Image & Anima）模型清单、Google Vertex AI 零 Key OAuth、Tauri 独立安装包构建与排错。
 - **[MangaFlowStudio 工作台使用指南 (`docs/WORKBENCH_GUIDE.md`)](docs/WORKBENCH_GUIDE.md)** — 可视化画布、原漫对照、Style Lock v2 画风体检、4 语出海与零显存真 2.5D 动态漫画导出操作手册。
 - **子模块技术参考**：[`mangaflow/README.md`](mangaflow/README.md) ｜ [`MangaFlowStudio/README.md`](MangaFlowStudio/README.md) ｜ [`mangaflow/references/ANCHOR_LIBRARY.md`](mangaflow/references/ANCHOR_LIBRARY.md)

@@ -3005,7 +3005,7 @@ def create_project(projects_dir: Path, payload: dict[str, Any]) -> dict[str, Any
     manifest.metadata["active_comfy_architecture"] = gen_defaults["architecture"]
     (pdir / "manifest.json").write_text(manifest.model_dump_json(indent=2), encoding="utf-8")
 
-    wb_meta = {
+    wb_meta: dict[str, Any] = {
         "defaults": gen_defaults,
         "script": {
             "source_path": source_path,
@@ -3014,6 +3014,15 @@ def create_project(projects_dir: Path, payload: dict[str, Any]) -> dict[str, Any
         },
         "panels": {},
     }
+    if isinstance(payload.get("workflow_gates"), dict):
+        from .workflow_protocol import normalize_workflow_gates_config
+
+        wb_meta["workflow_gates"] = normalize_workflow_gates_config(
+            payload["workflow_gates"],
+            mode=mode,
+            pages=int(payload.get("pages") or 4),
+            default_auto_approve=True,
+        )
     _write_json(pdir / "workbench_meta.json", wb_meta)
     return get_project_config(projects_dir, project_id)
 

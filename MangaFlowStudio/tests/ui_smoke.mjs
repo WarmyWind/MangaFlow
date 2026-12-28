@@ -89,6 +89,22 @@ async function exerciseLaunchpad(browser) {
     }
   }
   await launch.click();
+  // R7 HIL Pre-Flight Confirmation Card, Consultative Genre Chips & Execution Mode Toggles
+  await ui('wizard-hil-gates-section').waitFor();
+  await ui('wizard-preflight-summary').waitFor();
+  await ui('wizard-genre-reco-bar').waitFor();
+  await ui('wizard-genre-reco-card').waitFor();
+  await ui('wizard-genre-chip-urban_romance_webtoon').click();
+  assert.equal(await ui('wizard-genre-chip-urban_romance_webtoon').getAttribute('aria-pressed'), 'true');
+  assert.match(await ui('wizard-genre-reco-card').innerText(), /推荐理由|预期画面效果/);
+  await ui('wizard-genre-chip-healing_scifi_watercolor').click();
+  assert.equal(await ui('wizard-gate-mode-confirm').getAttribute('aria-pressed'), 'true');
+  assert.ok(await ui('wizard-gate-checkbox-gate_3_bible').isChecked());
+  assert.ok(await ui('wizard-gate-checkbox-gate_4_references').isChecked());
+  await ui('wizard-gate-mode-auto').click();
+  assert.equal(await ui('wizard-gate-mode-auto').getAttribute('aria-pressed'), 'true');
+  await ui('wizard-gate-mode-confirm').click();
+  assert.equal(await ui('wizard-gate-mode-confirm').getAttribute('aria-pressed'), 'true');
   await ui('wizard-easy-advanced-toggle').click();
   assert.equal(await ui('wizard-architecture-select').inputValue(), 'moss_image');
   assert.equal(await ui('wizard-model-select').inputValue(), 'test-moss.safetensors');
@@ -207,6 +223,9 @@ async function exerciseLaunchpad(browser) {
   assert.equal(submitted.page_range, '1-4');
   assert.equal(submitted.clip_name, 'test-clip.safetensors');
   assert.equal(submitted.vae_name, 'test-vae.safetensors');
+  assert.ok(submitted.workflow_gates && typeof submitted.workflow_gates === 'object', 'R7 workflow_gates payload missing');
+  assert.equal(submitted.workflow_gates.auto_approve, false);
+  assert.ok(Array.isArray(submitted.workflow_gates.confirmed_gates) && submitted.workflow_gates.confirmed_gates.includes('gate_1_scope'));
   const drawer = ui('live-progress-drawer');
   assert.match(await drawer.innerText(), /正在解析参考源/);
   assert.doesNotMatch(await drawer.innerText(), /暂无批量绘制任务/);
@@ -218,6 +237,86 @@ async function exerciseLaunchpad(browser) {
   await drawer.getByText('任务已停止', { exact: true }).first().waitFor();
   assert.equal(cancelRequests, 1);
   assert.equal(await ui('progress-cancel').count(), 0);
+
+  // R7 Paused-Gate Confirmation Banner & 1-click Confirm-Continue flow inside LiveProgressDrawer
+  let confirmedGateBody = null;
+  const pausedJob = {
+    id: 'r7-paused-job',
+    project_id: PROJECT_ID,
+    status: 'running',
+    stage: 'bible',
+    overall_pct: 22,
+    provider: 'comfyui',
+    title: 'R7 暂停确认测试',
+    stage_label: '正在提取人设与场景圣经…',
+    pages: [],
+    logs: [],
+  };
+  await page.unroute('**/api/workbench/jobs');
+  await page.route('**/api/workbench/jobs', (route) => route.fulfill({ status: 202, json: pausedJob }));
+  await page.route('**/jobs/r7-paused-job/events', (route) =>
+    route.fulfill({
+      contentType: 'text/event-stream',
+      body: `retry: 60000\nevent: workflow_gate_paused\ndata: ${JSON.stringify({
+        awaiting_gate: 'gate_3_bible',
+        gate_id: 'gate_3_bible',
+        stage_label: '已暂停等待确认：角色人设与场景圣经文字定稿',
+      })}\n\n`,
+    }),
+  );
+  await page.route('**/jobs/r7-paused-job', (route) =>
+    route.fulfill({
+      json: {
+        ...pausedJob,
+        status: 'paused',
+        phase: 'awaiting_confirmation',
+        awaiting_gate: 'gate_3_bible',
+      },
+    }),
+  );
+  await page.route(`**/api/workbench/projects/${encodeURIComponent(PROJECT_ID)}/workflow/gates`, async (route) => {
+    if (route.request().method() === 'POST') {
+      confirmedGateBody = route.request().postDataJSON();
+      return route.fulfill({
+        json: {
+          ok: true,
+          project_id: PROJECT_ID,
+          auto_approve: false,
+          pause_at_gates: ['gate_4_references'],
+          confirmed_gates: ['gate_1_scope', 'gate_2_style_model_lora', 'gate_3_bible'],
+          pending_gates: ['gate_4_references'],
+          next_gate: 'gate_4_references',
+          awaiting_gate: null,
+          job: { ...pausedJob, status: 'done', overall_pct: 100, awaiting_gate: null, stage_label: '漫画生成完成！' },
+        },
+      });
+    }
+    return route.fulfill({
+      json: {
+        ok: true,
+        project_id: PROJECT_ID,
+        auto_approve: false,
+        pause_at_gates: ['gate_3_bible', 'gate_4_references'],
+        confirmed_gates: ['gate_1_scope', 'gate_2_style_model_lora'],
+        pending_gates: ['gate_3_bible', 'gate_4_references'],
+        next_gate: 'gate_3_bible',
+        awaiting_gate: 'gate_3_bible',
+      },
+    });
+  });
+  await page.locator('[data-testid="live-progress-drawer"] button[aria-label="关闭进度抽屉"]').click();
+  await launch.click();
+  await starter.click();
+  await ui('wizard-launch-btn').click();
+  await ui('live-paused-gate-banner').waitFor();
+  assert.match(await ui('live-paused-gate-banner').innerText(), /gate_3_bible|人设与场景圣经/);
+  await ui('gate-jump-review-btn').waitFor();
+  await ui('gate-auto-approve-rest-btn').waitFor();
+  await ui('gate-confirm-continue-btn').click();
+  await drawer.getByText('漫画生成完成！').first().waitFor();
+  assert.equal(confirmedGateBody?.confirm_gate, 'gate_3_bible');
+  await page.unroute(`**/api/workbench/projects/${encodeURIComponent(PROJECT_ID)}/workflow/gates`);
+  await page.unroute('**/api/workbench/jobs');
   // Reuse the real project and vary only the original pagination metadata.
   await page.unroute('**/api/workbench/bootstrap');
   const base = '**/api/workbench/projects/' + encodeURIComponent(PROJECT_ID);
@@ -1092,13 +1191,20 @@ try {
   if (drawerBox && Math.abs(drawerBox.y - 48) > 1.5) {
     throw new Error(`LiveProgressDrawer top misaligned with 48px TopBar: y=${drawerBox.y}`);
   }
-  // Wait for mock job to complete and verify QA-R2-02 stage_label updates to "漫画生成完成！" + zero SSE storm!
+  // R7 Real Live Pause -> Click "后续无需确认，全自动跑完" -> Resume to 100% 漫画生成完成！
+  await page.waitForSelector('[data-testid="live-paused-gate-banner"]', { timeout: 15000 });
+  const livePauseTxt = await page.locator('[data-testid="live-paused-gate-banner"]').innerText();
+  if (!livePauseTxt.includes('gate_3_bible') && !livePauseTxt.includes('人设与场景圣经')) {
+    throw new Error(`Unexpected R7 live paused gate banner text: ${livePauseTxt}`);
+  }
+  await page.click('[data-testid="gate-auto-approve-rest-btn"]');
+  // Wait for resumed mock job to complete and verify QA-R2-02 stage_label updates to "漫画生成完成！" + zero SSE storm!
   await page.waitForFunction(
     () => {
       const el = document.querySelector('[data-testid="live-progress-drawer"]');
       return el && el.textContent && el.textContent.includes('100%') && el.textContent.includes('漫画生成完成');
     },
-    { timeout: 15000 },
+    { timeout: 25000 },
   );
   const doneDrawerText = await page.locator('[data-testid="live-progress-drawer"]').innerText();
   if (doneDrawerText.includes('正在写植嵌字')) {
@@ -1333,6 +1439,22 @@ try {
   if (await page.locator('[data-testid="character-templates-modal"]').isVisible()) {
     throw new Error('TopBar CharacterTemplatesModal failed to dismiss on Escape!');
   }
+
+  // R7: AI Bridge Modal — Copyable Consultative Agent Workflow Template + Genre Recommendation Matrix
+  await page.click('[data-testid="ai-bridge-btn"]');
+  await page.waitForSelector('[data-testid="ai-bridge-modal"]', { timeout: 5000 });
+  await page.waitForSelector('[data-testid="agent-workflow-template-card"]', { timeout: 5000 });
+  await page.waitForSelector('[data-testid="copy-agent-template-btn"]', { timeout: 5000 });
+  await page.waitForSelector('[data-testid="agent-template-preview"]', { timeout: 5000 });
+  const tplPreviewTxt = await page.locator('[data-testid="agent-template-preview"]').innerText();
+  if (!tplPreviewTxt || tplPreviewTxt.length < 80 || !tplPreviewTxt.includes('无需确认')) {
+    throw new Error(`R7 Agent template preview incomplete: len=${tplPreviewTxt?.length}`);
+  }
+  await page.click('[data-testid="agent-guide-mode-redraw"]');
+  await page.click('[data-testid="agent-guide-mode-novel"]');
+  await page.click('[data-testid="copy-agent-template-btn"]');
+  await page.keyboard.press('Escape');
+  await page.waitForTimeout(150);
 
   // 9b. Project Settings Modal & Continue/Regenerate Pages Modal interactive smoke!
   await page.click('[data-testid="project-settings-btn"]');

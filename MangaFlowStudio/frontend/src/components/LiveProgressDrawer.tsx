@@ -5,8 +5,11 @@ import {
   CheckCircle2,
   Download,
   ExternalLink,
+  FastForward,
   Layers,
   Loader2,
+  PauseCircle,
+  Play,
   StopCircle,
   Terminal,
   X,
@@ -14,7 +17,14 @@ import {
 } from 'lucide-react';
 import { studioApi } from '../api/client';
 import { qaScoreToneClass } from './VisualQaPanel';
-import type { JobPageSnapshot, JobPanelSnapshot, JobState } from '../types/studio';
+import { WORKFLOW_GATE_META } from '../utils/workflowGates';
+import type {
+  JobPageSnapshot,
+  JobPanelSnapshot,
+  JobState,
+  ProjectWorkflowGatesResponse,
+  WorkflowGateId,
+} from '../types/studio';
 
 export type ProgressDrawerTab = 'pages' | 'logs';
 
@@ -25,6 +35,7 @@ interface LiveProgressDrawerProps {
   onTabChange: (tab: ProgressDrawerTab) => void;
   onJobUpdate: (job: JobState) => void;
   onOpenProjectPage: (projectId: string, page: number) => void;
+  onJumpToGateReview?: (projectId: string, gateId: WorkflowGateId) => void;
   onClose: () => void;
 }
 
@@ -43,6 +54,7 @@ export const LiveProgressDrawer: React.FC<LiveProgressDrawerProps> = ({
   onTabChange,
   onJobUpdate,
   onOpenProjectPage,
+  onJumpToGateReview,
   onClose,
 }) => {
   const jobRef = useRef<JobState | null>(job);
@@ -63,9 +75,21 @@ export const LiveProgressDrawer: React.FC<LiveProgressDrawerProps> = ({
   const isActive = isActiveGeneration(job);
   const [cancelId, setCancelId] = useState('');
   const [cancelError, setCancelError] = useState('');
+  const [gateState, setGateState] = useState<ProjectWorkflowGatesResponse | null>(null);
+  const [gateBusy, setGateBusy] = useState<'confirm' | 'auto' | null>(null);
+  const [gateError, setGateError] = useState('');
   const cancelling = isActive && (cancelId === jobId || job?.cancel_requested || job?.status === 'cancelling');
   const completed = job?.status === 'done' || job?.status === 'completed';
+  const activeGateId: WorkflowGateId | null =
+    job?.awaiting_gate ||
+    job?.workflow_gates?.awaiting_gate ||
+    (job?.status === 'paused' || job?.phase === 'awaiting_confirmation' ? gateState?.awaiting_gate || null : null);
+  const isPausedAtGate = Boolean(
+    job && !completed && (job.status === 'paused' || job.phase === 'awaiting_confirmation' || activeGateId),
+  );
+  const activeGateMeta = activeGateId ? WORKFLOW_GATE_META[activeGateId] : null;
   const stageLabel = !job ? '' : completed ? '漫画生成完成！'
+    : isPausedAtGate ? `已暂停等待确认：${activeGateMeta?.title || activeGateId || '人工核对'}`
     : job.status === 'cancelled' ? '任务已停止'
     : job.status === 'failed' ? '生成失败'
     : cancelling ? '正在终止任务（等待当前 ComfyUI 步完成）'
@@ -75,7 +99,26 @@ export const LiveProgressDrawer: React.FC<LiveProgressDrawerProps> = ({
   useEffect(() => {
     setCancelError('');
     setCancelId('');
+    setGateError('');
+    setGateState(null);
   }, [jobId]);
+
+  // Fetch authoritative per-project HIL gate status whenever a job is paused at a confirmation gate
+  useEffect(() => {
+    if (!open || !job?.project_id || !isPausedAtGate) return;
+    let cancelled = false;
+    void studioApi
+      .getProjectWorkflowGates(job.project_id)
+      .then((res) => {
+        if (!cancelled) setGateState(res);
+      })
+      .catch(() => {
+        // graceful fallback to job.awaiting_gate when endpoint is unavailable in lightweight mocks
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [open, job?.project_id, isPausedAtGate, job?.awaiting_gate]);
 
   // A cancel acknowledgement can precede the worker's final event.
   useEffect(() => {
@@ -274,6 +317,24 @@ export const LiveProgressDrawer: React.FC<LiveProgressDrawerProps> = ({
       }
     });
 
+    es.addEventListener('workflow_gate_paused', (ev) => {
+      const d = parseData(ev as MessageEvent);
+      const gateId = String(d.awaiting_gate ?? d.gate_id ?? d.gate ?? '');
+      const meta = WORKFLOW_GATE_META[gateId];
+      applyPatch((cur) => ({
+        ...cur,
+        status: 'paused',
+        phase: 'awaiting_confirmation',
+        awaiting_gate: gateId || cur.awaiting_gate || null,
+        stage_label:
+          typeof d.stage_label === 'string' && d.stage_label.trim()
+            ? d.stage_label
+            : `已暂停等待确认：${meta?.title || gateId || '人工核对'}`,
+      }));
+      es.close();
+      void fetchFullOnce(true);
+    });
+
     es.addEventListener('job_completed', onTerminal('done'));
     es.addEventListener('job_failed', onTerminal('failed'));
     es.addEventListener('job_cancelled', onTerminal('cancelled'));
@@ -306,6 +367,37 @@ export const LiveProgressDrawer: React.FC<LiveProgressDrawerProps> = ({
         setCancelId('');
         setCancelError(`终止请求失败，请重试。 ${err instanceof Error ? err.message : String(err)}`);
       }
+    }
+  };
+
+  const handleConfirmGateAndResume = async (autoApproveRest: boolean) => {
+    if (!job?.project_id || !activeGateId || gateBusy) return;
+    setGateError('');
+    setGateBusy(autoApproveRest ? 'auto' : 'confirm');
+    try {
+      const gateRes = await studioApi.updateProjectWorkflowGates(job.project_id, {
+        confirm_gate: activeGateId,
+        ...(autoApproveRest ? { auto_approve: true, pause_at_gates: [] } : {}),
+      });
+      setGateState(gateRes);
+      if (gateRes.job && gateRes.job.id) {
+        onJobUpdate(gateRes.job);
+      } else {
+        const resumed = await studioApi.continueProjectPages(job.project_id, {
+          resume_paused_job: true,
+          confirmed_gate: activeGateId,
+          workflow_gates: {
+            auto_approve: autoApproveRest ? true : gateRes.auto_approve,
+            pause_at_gates: autoApproveRest ? [] : gateRes.pause_at_gates,
+            confirmed_gates: gateRes.confirmed_gates,
+          },
+        });
+        onJobUpdate(resumed);
+      }
+    } catch (err) {
+      setGateError(`确认并继续失败：${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setGateBusy(null);
     }
   };
 
@@ -351,6 +443,8 @@ export const LiveProgressDrawer: React.FC<LiveProgressDrawerProps> = ({
               <div className="flex items-center gap-2 min-w-0">
                 {completed ? (
                   <CheckCircle2 className="w-4 h-4 text-emerald-500 shrink-0" />
+                ) : isPausedAtGate ? (
+                  <PauseCircle className="w-4 h-4 text-amber-500 shrink-0" />
                 ) : job.status === 'failed' || job.status === 'cancelled' ? (
                   <XCircle className="w-4 h-4 text-rose-500 shrink-0" />
                 ) : (
@@ -390,6 +484,81 @@ export const LiveProgressDrawer: React.FC<LiveProgressDrawerProps> = ({
                 </div>
               ))}
             </div>
+
+            {isPausedAtGate && activeGateId && (
+              <div
+                data-testid="live-paused-gate-banner"
+                className="rounded-xl bg-amber-500/10 border border-amber-500/45 p-3 space-y-2.5"
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <div className="space-y-0.5 min-w-0">
+                    <div className="text-xs font-bold text-studio-text flex items-center gap-1.5">
+                      <PauseCircle className="w-4 h-4 text-amber-500 shrink-0" />
+                      <span>已暂停等待确认：{activeGateMeta?.title || activeGateId}</span>
+                    </div>
+                    <p className="text-[11px] text-studio-secondary leading-relaxed">
+                      {activeGateMeta?.checklistHint || '请核对当前阶段成果无误后点击继续，避免盲目消耗显存返工。'}
+                    </p>
+                  </div>
+                  <span className="px-2 py-0.5 rounded-full studio-badge-amber text-[10px] font-mono shrink-0">
+                    {activeGateId}
+                  </span>
+                </div>
+
+                <div className="flex items-center flex-wrap gap-2">
+                  <button
+                    type="button"
+                    data-testid="gate-jump-review-btn"
+                    onClick={() => {
+                      if (onJumpToGateReview) {
+                        onJumpToGateReview(job.project_id, activeGateId);
+                      } else {
+                        onOpenProjectPage(job.project_id, 1);
+                      }
+                      onClose();
+                    }}
+                    className="h-8 px-3 rounded-lg bg-studio-panel hover:bg-studio-hover border border-studio-borderStrong text-xs font-medium text-studio-text flex items-center gap-1.5"
+                  >
+                    <ExternalLink className="w-3.5 h-3.5 studio-accent-text" />
+                    <span>{activeGateMeta?.reviewCtaLabel || '前往核对成果'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="gate-confirm-continue-btn"
+                    disabled={gateBusy !== null}
+                    onClick={() => void handleConfirmGateAndResume(false)}
+                    className="h-8 px-3.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold flex items-center gap-1.5 disabled:opacity-50"
+                  >
+                    {gateBusy === 'confirm' ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Play className="w-3.5 h-3.5" />
+                    )}
+                    <span>确认无误，继续下一阶段</span>
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="gate-auto-approve-rest-btn"
+                    disabled={gateBusy !== null}
+                    onClick={() => void handleConfirmGateAndResume(true)}
+                    className="h-8 px-3 rounded-lg studio-badge-emerald hover:opacity-90 border border-emerald-500/35 text-xs font-medium flex items-center gap-1.5 disabled:opacity-50"
+                  >
+                    {gateBusy === 'auto' ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <FastForward className="w-3.5 h-3.5" />
+                    )}
+                    <span>后续无需确认，全自动跑完</span>
+                  </button>
+                </div>
+
+                {gateError && (
+                  <div role="alert" className="rounded-lg studio-error-banner px-2.5 py-1.5 text-[11px]">
+                    {gateError}
+                  </div>
+                )}
+              </div>
+            )}
 
             {job.quality_gate && (
               <div

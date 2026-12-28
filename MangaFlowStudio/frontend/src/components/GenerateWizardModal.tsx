@@ -31,6 +31,12 @@ import { BUILTIN_PRO_STYLE_PRESETS, ProStylePresetsGrid } from './ProStylePreset
 import { LiquidTabs } from './LiquidTabs';
 import { StarterStoriesStrip } from './StarterStoriesStrip';
 import { ANIMA_DEFAULTS, MOSS_IMAGE_DEFAULTS } from '../utils/formatters';
+import {
+  FALLBACK_GENRE_RECOMMENDATIONS,
+  getDefaultPauseGates,
+  PAUSABLE_GATE_IDS,
+  WORKFLOW_GATE_META,
+} from '../utils/workflowGates';
 import type {
   JobState,
   NovelSelection,
@@ -39,6 +45,7 @@ import type {
   BackendCapabilities,
   ComicInspection,
   ComfyArchitecture,
+  GenreRecommendationItem,
   LoraBinding,
   NovelInspection,
   PacingMode,
@@ -47,6 +54,7 @@ import type {
   StarterStoryItem,
   StudioMode,
   StylePreset,
+  WorkflowGateId,
   WorkspaceSource,
 } from '../types/studio';
 
@@ -62,6 +70,7 @@ interface GenerateWizardModalProps {
   workspaceSources: { novels: WorkspaceSource[]; comics: WorkspaceSource[] };
   onClose: () => void;
   onJobStarted: (job: JobState) => void;
+  onOpenAiBridge?: () => void;
 }
 
 const COMMERCIAL_REDRAW_MODES: {
@@ -209,6 +218,7 @@ export const GenerateWizardModal: React.FC<GenerateWizardModalProps> = ({
   workspaceSources,
   onClose,
   onJobStarted,
+  onOpenAiBridge,
 }) => {
   const isEasy = studioMode === 'easy';
   const [mode, setMode] = useState<'novel2manga' | 'manga2manga'>(initialMode);
@@ -221,6 +231,13 @@ export const GenerateWizardModal: React.FC<GenerateWizardModalProps> = ({
   const [selectedProPresetId, setSelectedProPresetId] = useState<string>('healing_watercolor_moss');
   const [autoVisualQa, setAutoVisualQa] = useState<boolean>(true);
   const [easyAdvancedOpen, setEasyAdvancedOpen] = useState<boolean>(false);
+  const [hilAutoApprove, setHilAutoApprove] = useState<boolean>(false);
+  const [pauseGates, setPauseGates] = useState<WorkflowGateId[]>(() => getDefaultPauseGates(initialMode, 3));
+  const [gatesTouched, setGatesTouched] = useState<boolean>(false);
+  const [genreRecommendations, setGenreRecommendations] = useState<GenreRecommendationItem[]>(
+    FALLBACK_GENRE_RECOMMENDATIONS,
+  );
+  const [selectedGenreId, setSelectedGenreId] = useState<string>('healing_scifi_watercolor');
 
   // Novel state
   const [novelInfo, setNovelInfo] = useState<NovelInspection | null>(null);
@@ -337,6 +354,43 @@ export const GenerateWizardModal: React.FC<GenerateWizardModalProps> = ({
       applyStarterStory(initialStarterStory);
     }
   }, [open, initialStarterStory]);
+
+  const effectivePagesCount = mode === 'manga2manga' ? Math.max(1, targetPages || 1) : Math.max(1, pages || 1);
+
+  useEffect(() => {
+    if (!open) return;
+    setGatesTouched(false);
+    let cancelled = false;
+    void studioApi
+      .getWorkflowGuide({ mode: 'all', pages: 4 })
+      .then((guide) => {
+        if (!cancelled && Array.isArray(guide?.genre_recommendations) && guide.genre_recommendations.length > 0) {
+          setGenreRecommendations(guide.genre_recommendations);
+        }
+      })
+      .catch(() => {
+        // graceful local fallback stays active
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [open]);
+
+  useEffect(() => {
+    if (!gatesTouched) {
+      setPauseGates(getDefaultPauseGates(mode, effectivePagesCount));
+    }
+  }, [mode, effectivePagesCount, gatesTouched]);
+
+  // Keep selected genre recommendation aligned when switching between Novel and Redraw tabs
+  useEffect(() => {
+    const modeRecs = genreRecommendations.filter(
+      (g) => !g.mode || g.mode === mode || (mode === 'manga2manga' && Boolean(g.redraw_mode)),
+    );
+    if (modeRecs.length > 0 && !modeRecs.some((g) => g.genre_id === selectedGenreId)) {
+      setSelectedGenreId(modeRecs[0].genre_id);
+    }
+  }, [mode, genreRecommendations, selectedGenreId]);
 
   if (!open) return null;
 
@@ -563,6 +617,11 @@ export const GenerateWizardModal: React.FC<GenerateWizardModalProps> = ({
         denoise,
         planner_mode: plannerMode,
         auto_visual_qa: autoVisualQa,
+        workflow_gates: {
+          auto_approve: hilAutoApprove,
+          pause_at_gates: hilAutoApprove ? [] : pauseGates,
+          confirmed_gates: ['gate_1_scope', 'gate_2_style_model_lora'],
+        },
       };
 
       if (mode === 'novel2manga') {
@@ -1442,6 +1501,390 @@ export const GenerateWizardModal: React.FC<GenerateWizardModalProps> = ({
                   <p className="truncate text-studio-secondary" title={model}>当前模型 · {model}</p>
                 </div>
               )}
+
+              {/* R7 Pre-Flight Confirmation Summary + Human-in-the-Loop (HIL) Confirmation Gates */}
+              {(() => {
+                const presetCatalog = proPresets.length > 0 ? proPresets : BUILTIN_PRO_STYLE_PRESETS;
+                const activeProPreset =
+                  presetCatalog.find((p) => p.id === selectedProPresetId) ||
+                  presetCatalog.find((p) => p.style_preset === styleId) ||
+                  null;
+                const activeStyleObj = styles.find((s) => s.id === styleId);
+                const activeStyleLabel =
+                  activeProPreset?.name ||
+                  (activeStyleObj ? STYLE_TITLE_OVERRIDES[activeStyleObj.id] || activeStyleObj.name.split(' (')[0] : styleId);
+                const activeRedrawMeta = COMMERCIAL_REDRAW_MODES.find((r) => r.id === redrawMode);
+                const archDisplay =
+                  provider === 'external_api'
+                    ? `外部 API (${apiType === 'nano_banana' ? 'Gemini / Nano Banana' : 'OpenAI 兼容'})`
+                    : architecture === 'moss_image'
+                      ? 'MOSS-Image'
+                      : architecture === 'anima'
+                        ? 'Anima DiT'
+                        : architecture.toUpperCase();
+                const shortModel = model.replace(/\.(safetensors|ckpt|gguf)$/i, '');
+                const FONT_ZH: Record<string, string> = {
+                  chill_round: '寒蝉半圆体',
+                  lxgw_wenkai: '霞鹜文楷',
+                  smiley_sans: '得意黑',
+                  noto_serif_sc: '思源宋体',
+                  noto_sans_sc: '思源黑体',
+                };
+                const lf = activeProPreset?.lettering_fonts;
+                const fontSummary = lf
+                  ? [lf.speech_font, lf.narration_font, lf.sfx_font]
+                      .filter(Boolean)
+                      .map((f) => FONT_ZH[String(f)] || String(f))
+                      .filter((v, i, arr) => arr.indexOf(v) === i)
+                      .join(' · ')
+                  : '寒蝉半圆体 · 霞鹜文楷 · 得意黑';
+                const activeLoras = loras.filter((l) => l.enabled !== false);
+                const modeGenreRecs = genreRecommendations.filter((g) => {
+                  if (mode === 'manga2manga') {
+                    return g.mode === 'manga2manga' || Boolean(g.redraw_mode);
+                  }
+                  return !g.mode || g.mode === 'novel2manga';
+                });
+                const activeGenreRec =
+                  modeGenreRecs.find((g) => g.genre_id === selectedGenreId) || modeGenreRecs[0] || null;
+
+                const applyGenreRecommendation = (rec: GenreRecommendationItem) => {
+                  setSelectedGenreId(rec.genre_id);
+                  const matchedPreset = presetCatalog.find(
+                    (p) => p.id === rec.recommended_preset || p.style_preset === rec.style_preset,
+                  );
+                  if (matchedPreset) {
+                    setSelectedProPresetId(matchedPreset.id);
+                    setStyleId(rec.style_preset || matchedPreset.style_preset);
+                    if (typeof matchedPreset.style_overrides?.enable_pop_out === 'boolean') {
+                      setEnablePopOut(matchedPreset.style_overrides.enable_pop_out);
+                    }
+                  } else if (rec.style_preset) {
+                    setStyleId(rec.style_preset);
+                  }
+                  const matchedRedrawId =
+                    rec.redraw_mode ||
+                    (COMMERCIAL_REDRAW_MODES.some((r) => r.id === rec.recommended_preset)
+                      ? rec.recommended_preset
+                      : undefined);
+                  if (mode === 'manga2manga' && matchedRedrawId) {
+                    setRedrawMode(matchedRedrawId);
+                    const rm = COMMERCIAL_REDRAW_MODES.find((r) => r.id === matchedRedrawId);
+                    if (rm) setRedrawFidelity(rm.fidelityDefault);
+                  }
+                  if (provider === 'comfyui' && rec.architecture) {
+                    const arch = rec.architecture as ComfyArchitecture;
+                    engineChosen.current = true;
+                    const preferredModel =
+                      arch === recommendation?.architecture && recommendation.model
+                        ? recommendation.model
+                        : availableModels.find((m) => m.toLowerCase().includes((rec.model || '').toLowerCase())) ||
+                          rec.model ||
+                          undefined;
+                    configureEngine(arch, preferredModel);
+                    // Auto-mount any recommended LoRAs that exist locally in ComfyUI
+                    if (Array.isArray(rec.loras)) {
+                      const matchedLoras: LoraBinding[] = [];
+                      for (const rl of rec.loras) {
+                        const needle = String(rl.name || '').toLowerCase().replace(/\.safetensors$/i, '');
+                        const hit = availableLoras.find(
+                          (al) =>
+                            al.name.toLowerCase().includes(needle) ||
+                            al.display_name.toLowerCase().includes(needle),
+                        );
+                        if (hit) {
+                          matchedLoras.push({
+                            name: hit.name,
+                            strength: Number(rl.weight ?? rl.strength ?? 0.38),
+                            enabled: true,
+                          });
+                        }
+                      }
+                      if (matchedLoras.length > 0 || rec.loras.length === 0) {
+                        setLoras(matchedLoras);
+                      }
+                    }
+                  }
+                };
+
+                const toggleGate = (gateId: WorkflowGateId) => {
+                  setGatesTouched(true);
+                  setPauseGates((prev) =>
+                    prev.includes(gateId) ? prev.filter((g) => g !== gateId) : [...prev, gateId],
+                  );
+                };
+
+                const altChoiceText =
+                  typeof activeGenreRec?.alternative_choice === 'string'
+                    ? activeGenreRec.alternative_choice
+                    : activeGenreRec?.alternative_choice?.summary ||
+                      activeGenreRec?.alternative_choice?.label ||
+                      '';
+                const examplesText = Array.isArray(activeGenreRec?.best_for_examples)
+                  ? activeGenreRec.best_for_examples.join(' · ')
+                  : String(activeGenreRec?.best_for_examples || '');
+
+                return (
+                  <section
+                    data-testid="wizard-hil-gates-section"
+                    className="rounded-xl bg-studio-surface/85 border border-studio-borderStrong p-3.5 space-y-3"
+                  >
+                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                      <div className="flex items-center gap-1.5 text-xs font-semibold text-studio-text">
+                        <ShieldCheck className="w-4 h-4 text-indigo-500" />
+                        <span>事前确认清单（题材推荐 · 创作闸口）</span>
+                      </div>
+                      <div className="flex items-center gap-2.5">
+                        {onOpenAiBridge && (
+                          <button
+                            type="button"
+                            data-testid="wizard-open-agent-template-btn"
+                            onClick={onOpenAiBridge}
+                            className="text-[11px] font-medium studio-emerald-text hover:underline"
+                          >
+                            复制 Agent 模板
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          data-testid="wizard-preflight-tweak-btn"
+                          onClick={() => setEasyAdvancedOpen(true)}
+                          className="text-[11px] font-medium studio-accent-text hover:underline"
+                        >
+                          调整模型 / LoRA / 画风
+                        </button>
+                      </div>
+                    </div>
+
+                    {/* R7 Consultative Genre -> Model / LoRA / Style Recommendation Chips */}
+                    {modeGenreRecs.length > 0 && (
+                      <div className="space-y-2">
+                        <div className="flex items-center justify-between gap-2 text-[11px]">
+                          <span className="font-semibold text-studio-secondary">
+                            按题材智能推荐（1 键匹配模型 · LoRA · 画风）
+                          </span>
+                          <span className="text-[10px] text-studio-muted">点击题材即可套用并查看效果示例</span>
+                        </div>
+                        <div data-testid="wizard-genre-reco-bar" className="flex flex-wrap gap-1.5">
+                          {modeGenreRecs.map((rec) => {
+                            const selected = activeGenreRec?.genre_id === rec.genre_id;
+                            return (
+                              <button
+                                key={rec.genre_id}
+                                type="button"
+                                data-testid={`wizard-genre-chip-${rec.genre_id}`}
+                                aria-pressed={selected}
+                                onClick={() => applyGenreRecommendation(rec)}
+                                className={`h-7 px-2.5 rounded-lg text-[11px] font-medium border transition ${
+                                  selected
+                                    ? 'studio-badge-indigo border-indigo-500/50 font-semibold'
+                                    : 'bg-studio-panel hover:bg-studio-hover border-studio-border text-studio-secondary hover:text-studio-text'
+                                }`}
+                              >
+                                {rec.label}
+                              </button>
+                            );
+                          })}
+                        </div>
+
+                        {activeGenreRec && (
+                          <div
+                            data-testid="wizard-genre-reco-card"
+                            className="rounded-lg bg-indigo-500/5 border border-indigo-500/25 p-2.5 space-y-1.5 text-[11px]"
+                          >
+                            <div className="flex items-center justify-between gap-2 flex-wrap">
+                              <span className="font-semibold text-studio-text">
+                                推荐理由 · {activeGenreRec.label}
+                              </span>
+                              <span className="text-[10px] font-mono studio-accent-text">
+                                {String(activeGenreRec.architecture).toUpperCase()} · {activeGenreRec.recommended_preset}
+                              </span>
+                            </div>
+                            <p className="text-studio-text leading-relaxed">
+                              <span className="font-semibold studio-accent-text">预期画面效果：</span>
+                              {activeGenreRec.expected_visual_effect}
+                            </p>
+                            {activeGenreRec.loras && activeGenreRec.loras.length > 0 && (
+                              <div className="space-y-0.5">
+                                <div className="text-[10.5px] font-semibold text-studio-secondary">
+                                  推荐 LoRA 与作用：
+                                </div>
+                                {activeGenreRec.loras.map((rl, idx) => {
+                                  const needle = String(rl.name || '').toLowerCase().replace(/\.safetensors$/i, '');
+                                  const installed =
+                                    rl.installed ??
+                                    availableLoras.some(
+                                      (al) =>
+                                        al.name.toLowerCase().includes(needle) ||
+                                        al.display_name.toLowerCase().includes(needle),
+                                    );
+                                  const w = rl.weight ?? rl.strength;
+                                  return (
+                                    <div key={`${rl.name}-${idx}`} className="flex items-center gap-1.5 flex-wrap text-[10.5px]">
+                                      <span className="px-1.5 py-0.5 rounded bg-studio-panel border border-studio-border font-mono text-studio-text">
+                                        {rl.name}
+                                        {typeof w === 'number' ? ` × ${w}` : ''}
+                                      </span>
+                                      {installed && (
+                                        <span className="px-1 py-0.2 rounded studio-badge-emerald text-[9.5px] font-semibold">
+                                          已装
+                                        </span>
+                                      )}
+                                      <span className="text-studio-secondary">{rl.reason || rl.role || ''}</span>
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            )}
+                            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1 text-[10.5px] text-studio-secondary pt-0.5 border-t border-indigo-500/15">
+                              {examplesText && (
+                                <span className="truncate" title={examplesText}>
+                                  <strong className="text-studio-text">适用示例：</strong>
+                                  {examplesText}
+                                </span>
+                              )}
+                              {altChoiceText && (
+                                <span className="truncate" title={altChoiceText}>
+                                  <strong className="text-studio-text">备选建议：</strong>
+                                  {altChoiceText}
+                                </span>
+                              )}
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    {/* Gate 1+2 Pre-Flight Summary Card */}
+                    <div
+                      data-testid="wizard-preflight-summary"
+                      className="rounded-lg bg-studio-panel border border-studio-border p-2.5 grid grid-cols-1 sm:grid-cols-2 gap-2 text-[11px]"
+                    >
+                      <div className="min-w-0">
+                        <div className="text-[10px] text-studio-muted">画风预设{mode === 'manga2manga' ? ' & 重绘模式' : ''}</div>
+                        <div className="font-semibold text-studio-text truncate" title={activeStyleLabel}>
+                          {activeStyleLabel}
+                          {mode === 'manga2manga' && activeRedrawMeta
+                            ? ` · ${activeRedrawMeta.title} (${redrawFidelity}%)`
+                            : ''}
+                        </div>
+                      </div>
+                      <div className="min-w-0">
+                        <div className="text-[10px] text-studio-muted">基模架构 & 主模型</div>
+                        <div className="font-mono font-semibold text-studio-text truncate" title={`${archDisplay} · ${shortModel}`}>
+                          {archDisplay} · {shortModel}
+                        </div>
+                      </div>
+                      <div className="min-w-0">
+                        <div className="text-[10px] text-studio-muted">LoRA 组合与权重</div>
+                        <div className="font-mono text-studio-secondary truncate">
+                          {activeLoras.length > 0
+                            ? activeLoras
+                                .map(
+                                  (l) =>
+                                    `${l.name.replace(/\\/g, '/').split('/').pop()?.replace(/\.safetensors$/i, '')}×${l.strength}`,
+                                )
+                                .join(' + ')
+                            : '默认内置配方（可点右上角挂载）'}
+                        </div>
+                      </div>
+                      <div className="min-w-0">
+                        <div className="text-[10px] text-studio-muted">商用字体套件</div>
+                        <div className="text-studio-secondary truncate" title={fontSummary}>
+                          {fontSummary}
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Execution Policy Mode Toggle */}
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                      <button
+                        type="button"
+                        data-testid="wizard-gate-mode-confirm"
+                        aria-pressed={!hilAutoApprove}
+                        onClick={() => setHilAutoApprove(false)}
+                        className={`px-3 py-2 rounded-lg border text-left transition ${
+                          !hilAutoApprove
+                            ? 'studio-badge-indigo ring-1 ring-indigo-500/40'
+                            : 'bg-studio-panel hover:bg-studio-hover border-studio-border text-studio-secondary'
+                        }`}
+                      >
+                        <div className="text-[11.5px] font-semibold leading-tight">
+                          关键节点暂停确认（推荐）
+                        </div>
+                        <div className="text-[10px] opacity-80 mt-0.5">
+                          在勾选节点暂停核对，确认满意后再继续烧卡
+                        </div>
+                      </button>
+                      <button
+                        type="button"
+                        data-testid="wizard-gate-mode-auto"
+                        aria-pressed={hilAutoApprove}
+                        onClick={() => setHilAutoApprove(true)}
+                        className={`px-3 py-2 rounded-lg border text-left transition ${
+                          hilAutoApprove
+                            ? 'studio-badge-emerald ring-1 ring-emerald-500/40'
+                            : 'bg-studio-panel hover:bg-studio-hover border-studio-border text-studio-secondary'
+                        }`}
+                      >
+                        <div className="text-[11.5px] font-semibold leading-tight">
+                          无需确认 · 全自动一键直出
+                        </div>
+                        <div className="text-[10px] opacity-80 mt-0.5">
+                          跳过中间人工暂停，直出 + 自动 90+ 质量闸口自愈
+                        </div>
+                      </button>
+                    </div>
+
+                    {/* Interactive Gate Checkboxes */}
+                    {!hilAutoApprove && (
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 pt-0.5">
+                        {PAUSABLE_GATE_IDS.map((gateId) => {
+                          const meta = WORKFLOW_GATE_META[gateId];
+                          const checked = pauseGates.includes(gateId);
+                          const isRedrawSkip = mode === 'manga2manga' && gateId === 'gate_5_storyboard';
+                          const pillText =
+                            gateId === 'gate_6_page1_anchor'
+                              ? effectivePagesCount >= 6
+                                ? '长篇推荐'
+                                : '≥6页自动勾选'
+                              : mode === 'novel2manga'
+                                ? gateId === 'gate_3_bible' || gateId === 'gate_4_references'
+                                  ? '必选推荐'
+                                  : '可选'
+                                : isRedrawSkip
+                                  ? '重绘可跳过'
+                                  : '重绘可选';
+                          return (
+                            <label
+                              key={gateId}
+                              className={`flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg border text-[11px] cursor-pointer transition ${
+                                checked
+                                  ? 'bg-indigo-500/10 border-indigo-500/50 text-studio-text'
+                                  : 'bg-studio-panel/70 border-studio-border text-studio-secondary hover:border-studio-borderStrong'
+                              } ${isRedrawSkip ? 'opacity-65' : ''}`}
+                            >
+                              <span className="flex items-center gap-1.5 min-w-0">
+                                <input
+                                  type="checkbox"
+                                  data-testid={`wizard-gate-checkbox-${gateId}`}
+                                  checked={checked}
+                                  onChange={() => toggleGate(gateId)}
+                                  className="w-3.5 h-3.5 accent-indigo-500 rounded shrink-0"
+                                />
+                                <span className="font-medium truncate">{meta?.shortLabel || gateId}</span>
+                              </span>
+                              <span className="text-[9.5px] px-1.5 py-0.5 rounded studio-badge-neutral shrink-0">
+                                {pillText}
+                              </span>
+                            </label>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </section>
+                );
+              })()}
 
               {isEasy && (
                 <button

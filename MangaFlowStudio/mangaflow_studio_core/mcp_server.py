@@ -19,6 +19,7 @@ from typing import Any
 from . import __version__
 from .commands import DaemonOrHeadlessClient, export_mcp_tools
 from .event_bus import probe_live_daemon
+from .workflow_protocol import build_workflow_guide
 
 SERVER_INFO = {
     "name": "mangaflow-studio",
@@ -26,7 +27,36 @@ SERVER_INFO = {
 }
 PROTOCOL_VERSION = "2024-11-05"
 
+MCP_INSTRUCTIONS = (
+    "MangaFlowStudio Human-in-the-Loop (HIL) & Consultative Recommendation Protocol (v2.1):\n"
+    "1. Before starting any novel-to-manga or comic-to-manga generation, read resource "
+    "`mangaflow://workflow/guide` (or call `workflow_guide`) and inspect local models/LoRAs via "
+    "`catalog_models` / `studio_doctor`.\n"
+    "2. DEFAULT POLICY (confirm_at_gates_unless_user_explicitly_opts_out): Always confirm with the user "
+    "at the 6 canonical gates — Gate 1 (scope/pages/reading format), Gate 2 (style preset/model/LoRAs), "
+    "Gate 3 (`gate_3_bible`), Gate 4 (`gate_4_references`), Gate 5 (`gate_5_storyboard`), and Gate 6 "
+    "(`gate_6_page1_anchor` for >=6 pages) — UNLESS the user explicitly opts out (e.g. '无需确认', "
+    "'不用确认', '全自动', '一键直出', 'auto_approve').\n"
+    "3. HARD CONSULTATIVE RULE (NEVER hand the user a blank form!): At every gate — especially Gate 1+2 — "
+    "proactively propose (A) a genre-matched recommended setup from `genre_recommendations` explaining "
+    "architecture/model, exact LoRAs & weights and what visual role each LoRA plays, plus expected visual "
+    "effect, (B) 1-2 concrete style alternatives, and (C) a filled-in confirmation card so the user can "
+    "approve in one reply (e.g. '按A开工' or '换B把水彩权重降到0.3').\n"
+    "4. Persist and synchronize gate state with `workflow_gate_status` / `workflow_gate_confirm` (or pass "
+    "`workflow_gates` to `project_create` / `novel_to_manga` / `comic_to_manga`), and release ComfyUI "
+    "VRAM via `vram_release` after delivering finished work."
+)
+
 MCP_RESOURCES = [
+    {
+        "uri": "mangaflow://workflow/guide",
+        "name": "MangaFlow HIL Workflow Guide, Genre Recommendations & Agent Template",
+        "description": (
+            "Canonical 6-gate Human-in-the-Loop protocol, bypass phrases, genre-to-model/LoRA/style "
+            "recommendations (enriched with local LoRAs), and ready-to-use consultative Chinese Agent prompt template."
+        ),
+        "mimeType": "application/json",
+    },
     {
         "uri": "mangaflow://projects",
         "name": "MangaFlow Projects",
@@ -71,6 +101,7 @@ class MangaFlowMCPServer:
                         "resources": {"subscribe": False, "listChanged": False},
                     },
                     "serverInfo": SERVER_INFO,
+                    "instructions": MCP_INSTRUCTIONS,
                 }
             elif method == "ping":
                 result = {}
@@ -95,7 +126,9 @@ class MangaFlowMCPServer:
                 result = {"resources": MCP_RESOURCES}
             elif method == "resources/read":
                 uri = str(params.get("uri") or "")
-                if uri == "mangaflow://projects":
+                if uri == "mangaflow://workflow/guide":
+                    data = build_workflow_guide()
+                elif uri == "mangaflow://projects":
                     data = await self.client.invoke("project_list", {})
                 elif uri == "mangaflow://catalog":
                     data = await self.client.invoke("catalog_models", {})

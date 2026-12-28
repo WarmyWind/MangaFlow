@@ -6,11 +6,13 @@ import {
   Radio,
   Search,
   ShieldCheck,
+  Sparkles,
   Terminal,
   X,
 } from 'lucide-react';
 import { studioApi } from '../api/client';
-import type { DaemonInfo, DesktopInfo } from '../types/studio';
+import { FALLBACK_WORKFLOW_GUIDE, requirementBadgeMeta } from '../utils/workflowGates';
+import type { DaemonInfo, DesktopInfo, WorkflowGuideResponse } from '../types/studio';
 
 interface AiBridgeModalProps {
   open: boolean;
@@ -119,6 +121,9 @@ const TOOL_META_ZH: Record<string, { cat: string; badge: string; zh: string }> =
   style_lock_update: { cat: '画风锁', badge: 'studio-badge-indigo', zh: '更新主画风锚点、场景连贯锚点、性别/画风护盾与 BiRefNet 防透明核心锁配置' },
   style_coherence_audit: { cat: '画风锁', badge: 'studio-badge-emerald', zh: '零本地显存执行全本画风一致性体检，定位异常漂移分格与人设参考图画风差异' },
   style_harmonize_pages: { cat: '画风锁', badge: 'studio-badge-cyan', zh: '对指定页执行可逆式 CIELAB 同场景色调微调，保护 L*<28 黑色手绘线条不被淡化' },
+  workflow_guide: { cat: '协议', badge: 'studio-badge-indigo', zh: '获取 6 大标准人工确认闸口规范与可直接复制给 Agent 的交互提示词模板' },
+  workflow_gate_status: { cat: '协议', badge: 'studio-badge-indigo', zh: '查询工程当前确认闸口开关、已确认节点与待审核等待节点' },
+  workflow_gate_confirm: { cat: '协议', badge: 'studio-badge-emerald', zh: '标记指定创作闸口已确认或切换全自动模式并推进下一阶段' },
 };
 
 export const AiBridgeModal: React.FC<AiBridgeModalProps> = ({
@@ -134,6 +139,8 @@ export const AiBridgeModal: React.FC<AiBridgeModalProps> = ({
   const [geminiSchema, setGeminiSchema] = useState<string>('');
   const [search, setSearch] = useState('');
   const [copied, setCopied] = useState<string>('');
+  const [workflowGuide, setWorkflowGuide] = useState<WorkflowGuideResponse>(FALLBACK_WORKFLOW_GUIDE);
+  const [guideModeTab, setGuideModeTab] = useState<'novel2manga' | 'manga2manga'>('novel2manga');
 
   useEffect(() => {
     if (!open) return;
@@ -142,6 +149,16 @@ export const AiBridgeModal: React.FC<AiBridgeModalProps> = ({
       setOpenaiSchema(JSON.stringify(res.openai || [], null, 2));
       setGeminiSchema(JSON.stringify(res.gemini || [], null, 2));
     });
+    void studioApi
+      .getWorkflowGuide({ mode: 'all', pages: 4 })
+      .then((guide) => {
+        if (guide && guide.agent_prompt_template_md) {
+          setWorkflowGuide(guide);
+        }
+      })
+      .catch(() => {
+        // fallback guide remains active if endpoint is not mounted yet
+      });
   }, [open]);
 
   if (!open) return null;
@@ -279,6 +296,140 @@ export const AiBridgeModal: React.FC<AiBridgeModalProps> = ({
                 </button>
               </div>
             </div>
+          </div>
+
+          {/* R7: Copyable Agent HIL Interactive Confirmation Template */}
+          <div
+            data-testid="agent-workflow-template-card"
+            className="rounded-xl bg-studio-surface border border-studio-borderStrong p-4 space-y-3"
+          >
+            <div className="flex items-start justify-between gap-3 flex-wrap">
+              <div className="space-y-0.5">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <Sparkles className="w-4 h-4 text-indigo-500 shrink-0" />
+                  <h3 className="text-xs font-bold text-studio-text">
+                    Agent 交互确认模板（HIL 创作闸口协议 v{workflowGuide.version || '2.1'}）
+                  </h3>
+                  <span className="px-2 py-0.5 rounded-full studio-badge-indigo text-[10px] font-semibold">
+                    默认先确认 · 说「无需确认」直出
+                  </span>
+                </div>
+                <p className="text-[11px] text-studio-secondary">
+                  将此模板粘贴给任意 AI Agent（Cursor / Claude / Antigravity），Agent 即自动掌握出图前必核对项与 6 大确认闸口，避免盲目烧卡返工。
+                </p>
+              </div>
+              <button
+                type="button"
+                data-testid="copy-agent-template-btn"
+                onClick={() => void copy('agent_template', workflowGuide.agent_prompt_template_md)}
+                className="h-8 px-3.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold flex items-center gap-1.5 shadow-sm shrink-0"
+              >
+                {copied === 'agent_template' ? (
+                  <Check className="w-3.5 h-3.5" />
+                ) : (
+                  <ClipboardCopy className="w-3.5 h-3.5" />
+                )}
+                <span>{copied === 'agent_template' ? '已复制给 Agent！' : '一键复制给 Agent'}</span>
+              </button>
+            </div>
+
+            {/* Workflow Mode Gate Matrix */}
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  data-testid="agent-guide-mode-novel"
+                  onClick={() => setGuideModeTab('novel2manga')}
+                  className={`h-7 px-2.5 rounded-md text-[11px] font-semibold border transition ${
+                    guideModeTab === 'novel2manga'
+                      ? 'studio-badge-indigo border-indigo-500/40'
+                      : 'bg-studio-panel border-studio-border text-studio-secondary hover:text-studio-text'
+                  }`}
+                >
+                  小说漫改闸口
+                </button>
+                <button
+                  type="button"
+                  data-testid="agent-guide-mode-redraw"
+                  onClick={() => setGuideModeTab('manga2manga')}
+                  className={`h-7 px-2.5 rounded-md text-[11px] font-semibold border transition ${
+                    guideModeTab === 'manga2manga'
+                      ? 'studio-badge-amber border-amber-500/40'
+                      : 'bg-studio-panel border-studio-border text-studio-secondary hover:text-studio-text'
+                  }`}
+                >
+                  漫画重绘闸口
+                </button>
+              </div>
+              <div className="flex items-center gap-1.5 flex-wrap text-[10.5px] text-studio-muted">
+                <span>MCP Resource:</span>
+                <code className="px-1.5 py-0.5 rounded bg-studio-panel border border-studio-border font-mono text-studio-text">
+                  mangaflow://workflow/guide
+                </code>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
+              {(workflowGuide.workflows?.[guideModeTab]?.gates || []).map((g) => {
+                const badge = requirementBadgeMeta(g.requirement);
+                return (
+                  <div
+                    key={g.id}
+                    className="rounded-lg bg-studio-panel border border-studio-border p-2.5 flex flex-col justify-between gap-1.5"
+                  >
+                    <div className="flex items-center justify-between gap-1.5">
+                      <span className="text-[10px] font-mono text-studio-muted truncate">{g.id}</span>
+                      <span className={`px-1.5 py-0.5 rounded text-[9.5px] font-semibold shrink-0 ${badge.className}`}>
+                        {badge.label}
+                      </span>
+                    </div>
+                    <div className="text-[11.5px] font-semibold text-studio-text leading-snug">{g.title}</div>
+                  </div>
+                );
+              })}
+            </div>
+
+            <div className="flex items-center gap-1.5 flex-wrap text-[10.5px] text-studio-secondary">
+              <span className="font-semibold text-studio-text">免确认跳过口令：</span>
+              {(workflowGuide.bypass_phrases || []).slice(0, 6).map((phrase) => (
+                <span key={phrase} className="px-1.5 py-0.5 rounded studio-badge-emerald font-mono text-[10px]">
+                  {phrase}
+                </span>
+              ))}
+            </div>
+
+            {Array.isArray(workflowGuide.genre_recommendations) && workflowGuide.genre_recommendations.length > 0 && (
+              <div data-testid="agent-genre-reco-summary" className="space-y-1.5">
+                <div className="text-[11px] font-semibold text-studio-text">
+                  内置题材 → 模型 / LoRA / 画风顾问速查（Agent 交互自动带示例推荐）：
+                </div>
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-1.5">
+                  {workflowGuide.genre_recommendations.map((rec) => (
+                    <div
+                      key={rec.genre_id}
+                      className="rounded-lg bg-studio-panel/80 border border-studio-border px-2.5 py-2 space-y-0.5 text-[10.5px]"
+                    >
+                      <div className="flex items-center justify-between gap-1.5">
+                        <span className="font-semibold text-studio-text truncate">{rec.label}</span>
+                        <span className="font-mono text-[9.5px] studio-accent-text shrink-0">
+                          {String(rec.architecture).toUpperCase()} · {rec.recommended_preset}
+                        </span>
+                      </div>
+                      <p className="text-studio-secondary line-clamp-2 leading-snug">
+                        {rec.expected_visual_effect}
+                      </p>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            <pre
+              data-testid="agent-template-preview"
+              className="max-h-44 overflow-y-auto studio-scroll p-3 rounded-lg studio-code-block text-[10.5px] font-mono whitespace-pre-wrap break-words leading-relaxed"
+            >
+              {workflowGuide.agent_prompt_template_md}
+            </pre>
           </div>
 
           {/* Balanced 2-Column MCP + CLI & Live Sync Explanation */}

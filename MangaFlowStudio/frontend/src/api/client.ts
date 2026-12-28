@@ -64,6 +64,8 @@ import type {
   ProjectSummary,
   ProjectTelemetryResponse,
   ProjectVisualQaReport,
+  ProjectWorkflowGatesResponse,
+  ProjectWorkflowGatesUpdateRequest,
   SceneBubble,
   SceneSticker,
   SetProjectLanguageResponse,
@@ -80,6 +82,7 @@ import type {
   VramPolicyResponse,
   VramReleaseResponse,
   VramStatusResponse,
+  WorkflowGuideResponse,
 } from '../types/studio';
 
 export class ApiError extends Error {
@@ -1121,6 +1124,26 @@ export const studioApi = {
     apiJson<CommercialPolishResponse>(
       `/api/workbench/projects/${encodeURIComponent(projectId)}/polish`,
       { method: 'POST', body: JSON.stringify(opts) },
+    ),
+
+  // R7: Human-in-the-Loop (HIL) Confirmation Gates & Agent Interactive Protocol
+  getWorkflowGuide: (params?: { mode?: 'all' | 'novel2manga' | 'manga2manga'; pages?: number }) => {
+    const qs = new URLSearchParams();
+    if (params?.mode) qs.set('mode', params.mode);
+    if (typeof params?.pages === 'number' && params.pages > 0) qs.set('pages', String(params.pages));
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return apiJson<WorkflowGuideResponse>(`/api/workbench/workflow/guide${suffix}`);
+  },
+
+  getProjectWorkflowGates: (projectId: string) =>
+    apiJson<ProjectWorkflowGatesResponse>(
+      `/api/workbench/projects/${encodeURIComponent(projectId)}/workflow/gates`,
+    ),
+
+  updateProjectWorkflowGates: (projectId: string, patch: ProjectWorkflowGatesUpdateRequest) =>
+    apiJson<ProjectWorkflowGatesResponse>(
+      `/api/workbench/projects/${encodeURIComponent(projectId)}/workflow/gates`,
+      { method: 'POST', body: JSON.stringify(patch) },
     ),
 };
 

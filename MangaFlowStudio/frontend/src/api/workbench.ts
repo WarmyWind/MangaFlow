@@ -4,9 +4,12 @@ import type {
   CommercialPolishResponse,
   HarmonizeSceneToneRequest,
   HarmonizeSceneToneResponse,
+  ProjectWorkflowGatesResponse,
+  ProjectWorkflowGatesUpdateRequest,
   StyleCoherenceAuditResponse,
   StyleLockResponse,
   StyleLockUpdateRequest,
+  WorkflowGuideResponse,
 } from '../types/studio';
 
 export const getStyleLock = (projectId: string): Promise<StyleLockResponse> =>
@@ -30,5 +33,19 @@ export const polishProject = (
   projectId: string,
   opts: CommercialPolishRequest = {},
 ): Promise<CommercialPolishResponse> => studioApi.polishProject(projectId, opts);
+
+export const getWorkflowGuide = (params?: {
+  mode?: 'all' | 'novel2manga' | 'manga2manga';
+  pages?: number;
+}): Promise<WorkflowGuideResponse> => studioApi.getWorkflowGuide(params);
+
+export const getProjectWorkflowGates = (
+  projectId: string,
+): Promise<ProjectWorkflowGatesResponse> => studioApi.getProjectWorkflowGates(projectId);
+
+export const updateProjectWorkflowGates = (
+  projectId: string,
+  patch: ProjectWorkflowGatesUpdateRequest,
+): Promise<ProjectWorkflowGatesResponse> => studioApi.updateProjectWorkflowGates(projectId, patch);
 
 export { studioApi };

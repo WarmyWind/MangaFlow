@@ -136,6 +136,11 @@ from .vram_manager import (
     release_vram,
     set_vram_policy,
 )
+from .workflow_protocol import (
+    build_workflow_guide,
+    load_project_workflow_gates,
+    update_project_workflow_gates,
+)
 
 ComfyArchitecture = Literal["anima", "moss_image", "sdxl", "flux", "custom"]
 
@@ -172,6 +177,10 @@ class ProjectCreateArgs(BaseModel):
     model: str = Field("", description="Default model/UNET filename")
     characters: list[dict[str, Any]] = Field(default_factory=list, description="Initial character bible list")
     locations: list[dict[str, Any]] = Field(default_factory=list, description="Initial location bible list")
+    workflow_gates: dict[str, Any] | None = Field(
+        None,
+        description="Optional HIL confirmation gate settings: {auto_approve: bool, pause_at_gates: string[]}. Omit for backward-compatible auto_approve=True.",
+    )
 
 
 class ProjectGetConfigArgs(BaseModel):
@@ -235,6 +244,10 @@ class NovelToMangaArgs(BaseModel):
     base_url: str = Field("", description="Optional external API base URL")
     api_key: str = Field("", description="Optional external API key")
     auto_visual_qa: bool = Field(False, description="Run deterministic 4-domain Visual QA automatically after each rendered panel")
+    workflow_gates: dict[str, Any] | None = Field(
+        None,
+        description="Optional HIL confirmation gate settings: {auto_approve: bool, pause_at_gates: string[]}. Omit for backward-compatible full auto-run.",
+    )
 
 
 class ComicToMangaArgs(BaseModel):
@@ -275,6 +288,10 @@ class ComicToMangaArgs(BaseModel):
     denoise: float = Field(0.65, ge=0.05, le=1.0)
     planner_mode: Literal["auto", "offline", "llm"] = Field("auto")
     auto_visual_qa: bool = Field(False, description="Run deterministic 4-domain Visual QA automatically after each rendered panel")
+    workflow_gates: dict[str, Any] | None = Field(
+        None,
+        description="Optional HIL confirmation gate settings: {auto_approve: bool, pause_at_gates: string[]}. Omit for backward-compatible full auto-run.",
+    )
 
 
 class JobStatusArgs(BaseModel):
@@ -1132,6 +1149,30 @@ class StyleHarmonizePagesArgs(BaseModel):
     recompose: bool = Field(True, description="Re-render composed page PNGs after harmonization or revert")
 
 
+class WorkflowGuideArgs(BaseModel):
+    mode: Literal["all", "novel2manga", "manga2manga"] = Field(
+        "all", description="Workflow mode to retrieve HIL confirmation gates, genre model/LoRA recommendations, and Agent prompt template for."
+    )
+    pages: int = Field(4, ge=1, le=100, description="Target page count (enables gate_6_page1_anchor recommendation automatically when pages >= 6).")
+
+
+class WorkflowGateStatusArgs(BaseModel):
+    project_id: str = Field(..., description="Project directory ID")
+
+
+class WorkflowGateConfirmArgs(BaseModel):
+    project_id: str = Field(..., description="Project directory ID")
+    auto_approve: bool | None = Field(None, description="Set True to bypass remaining confirmation gates, or False to pause at configured gates.")
+    pause_at_gates: list[str] | None = Field(
+        None,
+        description="Explicit list of pausable gate IDs: gate_3_bible, gate_4_references, gate_5_storyboard, gate_6_page1_anchor.",
+    )
+    confirm_gate: str | None = Field(None, description="Single canonical gate ID to mark as confirmed by the user.")
+    confirm_gates: list[str] | None = Field(None, description="Multiple canonical gate IDs to mark as confirmed.")
+    note: str | None = Field(None, description="Optional user confirmation note recorded with the confirmed gate(s).")
+    mode: Literal["novel2manga", "manga2manga"] | None = Field(None, description="Optional workflow mode override.")
+
+
 # ============================================================================
 # 2. Command Registry & Tool Schema Exporters (OpenAI / Gemini / MCP)
 # ============================================================================
@@ -1147,13 +1188,13 @@ class CommandSpec:
 COMMAND_SPECS: list[CommandSpec] = [
     CommandSpec("project_list", "List all MangaFlow manga projects with page/panel counts and export status.", ProjectListArgs, "project"),
     CommandSpec("project_open", "Inspect a project's full pages/panels/characters and open it on the live Desktop canvas.", ProjectOpenArgs, "project"),
-    CommandSpec("project_create", "Create a new persistent manga project with its own script, character/location bible, style, and default image engine config.", ProjectCreateArgs, "project"),
+    CommandSpec("project_create", "Create a new persistent manga project with its own script, character/location bible, style, and default image engine config. HIL Protocol: unless the user explicitly opts out ('无需确认'/'auto_approve'), first consult `workflow_guide` + `catalog_models` and confirm Gate 1+2 with a proactive genre-matched model/LoRA/style recommendation + alternatives before starting.", ProjectCreateArgs, "project"),
     CommandSpec("project_get_config", "Read a project's full persistent configuration (script, cursor progress, characters, locations, style, and generation defaults).", ProjectGetConfigArgs, "project"),
     CommandSpec("project_update_config", "Update and persist a project's script, characters, locations, style, or default image engine settings without regenerating existing pages.", ProjectUpdateConfigArgs, "project"),
-    CommandSpec("project_continue_pages", "Incrementally generate the next N pages of an existing project, reusing its saved script, character bible, reference sheets, style, and engine config.", ProjectContinuePagesArgs, "workflow"),
+    CommandSpec("project_continue_pages", "Incrementally generate or resume remaining pending pages of an existing project, reusing its saved script, character bible, reference sheets, style, and engine config. HIL Protocol: confirm pending storyboard/Page-1 gates via `workflow_gate_confirm` before resuming unless user opted out.", ProjectContinuePagesArgs, "workflow"),
     CommandSpec("page_regenerate", "Regenerate one or more specific pages of an existing project using saved project settings or temporary parameter overrides.", PageRegenerateArgs, "workflow"),
-    CommandSpec("novel_to_manga", "One-click generate a multi-page manga from a reference novel file or inline text using ComfyUI or External Image API.", NovelToMangaArgs, "workflow"),
-    CommandSpec("comic_to_manga", "One-click redraw, colorize, remaster, or restyle a reference comic (PDF/MOBI/CBZ/EPUB/images).", ComicToMangaArgs, "workflow"),
+    CommandSpec("novel_to_manga", "One-click generate a multi-page manga from a reference novel file or inline text using ComfyUI or External Image API. HIL Protocol: unless the user explicitly said '无需确认'/'全自动', first propose a concrete genre-matched preset/model/LoRA recommendation + alternatives (Gate 1+2) and pass `workflow_gates` if pausing at Bible/Refs/Storyboard/Page-1.", NovelToMangaArgs, "workflow"),
+    CommandSpec("comic_to_manga", "One-click redraw, colorize, remaster, or restyle a reference comic (PDF/MOBI/CBZ/EPUB/images). HIL Protocol: unless the user explicitly opted out ('无需确认'/'全自动'), first confirm page slice and recommend the best redraw mode + model/LoRA + expected visual result (Gate 1+2).", ComicToMangaArgs, "workflow"),
     CommandSpec("job_status", "Inspect live per-page & per-panel drawing progress for a generation job (or list recent jobs).", JobStatusArgs, "workflow"),
     CommandSpec("job_cancel", "Cancel a running manga generation job.", JobCancelArgs, "workflow"),
     CommandSpec("panel_get_params", "Read a panel's full generation parameters (provider, architecture, model, LoRAs & strengths, steps, CFG, sampler, scheduler, prompts, seed, references, history).", PanelGetParamsArgs, "panel"),
@@ -1179,7 +1220,7 @@ COMMAND_SPECS: list[CommandSpec] = [
     CommandSpec("catalog_models", "Discover live ComfyUI models/architectures/LoRAs/samplers/VRAM, External Image API models, and MangaFlow style presets.", CatalogModelsArgs, "observe"),
     CommandSpec("pipeline_status", "Inspect a project's complete 7-step decomposed pipeline status, editable snapshots, validation score, and artifacts.", PipelineStatusArgs, "pipeline"),
     CommandSpec("step_bible_extract", "Step 2A: Extract Characters & Locations Bible from source script without creating pages or rendering artwork.", StepBibleExtractArgs, "pipeline"),
-    CommandSpec("step_ref_generate", "Step 2B: Generate Character and/or Location reference sheets using project engine defaults or overrides.", StepRefGenerateArgs, "pipeline"),
+    CommandSpec("step_ref_generate", "Step 2B: Generate Character and/or Location reference sheets using project engine defaults or overrides. HIL Protocol: confirm Gate 3 (`gate_3_bible`) before generating references and show resulting reference sheets for Gate 4 (`gate_4_references`) approval unless user opted out.", StepRefGenerateArgs, "pipeline"),
     CommandSpec("step_adaptation_outline", "Step 2.5: Compute commercial manga page budget (300-450 chars/page) and structured multi-act Beat Sheet with rhythm templates, psychological breath slots, and time-skip transition bridges.", StepAdaptationOutlineArgs, "pipeline"),
     CommandSpec("step_storyboard_plan", "Step 3A: Plan multi-page storyboard & polygon layouts ONLY (zero image rendering) while preserving edited Character/Location Bible.", StepStoryboardPlanArgs, "pipeline"),
     CommandSpec("step_storyboard_update", "Step 3B: Switch a page's layout template or edit panel shot roles, beats, cast assignments, and dialogue bubbles.", StepStoryboardUpdateArgs, "pipeline"),
@@ -1244,6 +1285,9 @@ COMMAND_SPECS: list[CommandSpec] = [
     CommandSpec("style_lock_update", "Update and persist a project's Style Bible v2 settings or auto-pick the best flat-cel Master Style Anchor panel with live canvas sync.", StyleLockUpdateArgs, "project"),
     CommandSpec("style_coherence_audit", "Run a zero-VRAM forensic Style Coherence Audit across all project panels and reference sheets, returning coherence score (0..100), drift sigma outliers, stripped negative prompts, and translucency bleed flags.", StyleCoherenceAuditArgs, "observe"),
     CommandSpec("style_harmonize_pages", "Run reversible, ink-protected per-scene CIELAB tone harmonization across manga pages (preserving dark hand-drawn ink L*<28 and highlights L*>95 pixel-exact) or revert to original backups.", StyleHarmonizePagesArgs, "canvas"),
+    CommandSpec("workflow_guide", "Return the canonical MangaFlowStudio HIL Confirmation Gates guide, explicit bypass rules, genre-to-model/LoRA/style recommendation matrix (enriched with local ComfyUI LoRAs), and ready-to-use consultative Chinese Agent prompt template.", WorkflowGuideArgs, "observe"),
+    CommandSpec("workflow_gate_status", "Inspect a project's persisted Human-in-the-Loop (HIL) confirmation gate configuration, confirmed gates, pending gates, and currently paused awaiting gate.", WorkflowGateStatusArgs, "observe"),
+    CommandSpec("workflow_gate_confirm", "Confirm one or more HIL workflow gates (e.g. gate_3_bible, gate_4_references, gate_5_storyboard, gate_6_page1_anchor), update pause_at_gates, or toggle auto_approve with live Desktop sync.", WorkflowGateConfirmArgs, "workflow"),
 ]
 
 COMMAND_SPEC_MAP: dict[str, CommandSpec] = {c.name: c for c in COMMAND_SPECS}
@@ -3069,6 +3113,36 @@ class WorkbenchCommandBus:
                 "affected_pages": res.get("affected_pages", []),
                 "panels_processed": res.get("panels_processed", 0),
                 "reload_page": True,
+                "reload_project": True,
+            },
+            origin=origin,
+        )
+        return res
+
+    # ---- R7: Human-in-the-Loop (HIL) Confirmation Gates & Consultative Workflow Protocol ----
+
+    async def _cmd_workflow_guide(self, args: WorkflowGuideArgs, _origin: str) -> dict[str, Any]:
+        return await asyncio.to_thread(build_workflow_guide, mode=args.mode, pages=args.pages)
+
+    async def _cmd_workflow_gate_status(self, args: WorkflowGateStatusArgs, _origin: str) -> dict[str, Any]:
+        return await asyncio.to_thread(load_project_workflow_gates, self.projects_dir, args.project_id)
+
+    async def _cmd_workflow_gate_confirm(self, args: WorkflowGateConfirmArgs, origin: str) -> dict[str, Any]:
+        patch = {
+            k: v
+            for k, v in args.model_dump(mode="json").items()
+            if k != "project_id" and v is not None
+        }
+        res = await asyncio.to_thread(update_project_workflow_gates, self.projects_dir, args.project_id, patch)
+        await self.event_hub.broadcast(
+            "scene_patch",
+            {
+                "project_id": args.project_id,
+                "reason": "workflow_gates_updated",
+                "auto_approve": bool(res.get("auto_approve")),
+                "confirmed_gates": list(res.get("confirmed_gates") or []),
+                "pending_gates": list(res.get("pending_gates") or []),
+                "awaiting_gate": res.get("awaiting_gate"),
                 "reload_project": True,
             },
             origin=origin,

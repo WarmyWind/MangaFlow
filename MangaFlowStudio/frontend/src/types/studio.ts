@@ -672,7 +672,10 @@ export interface JobState {
   architecture?: string;
   model: string;
   style: string;
-  status: 'running' | 'done' | 'failed' | 'cancelled' | string;
+  status: 'running' | 'paused' | 'done' | 'failed' | 'cancelled' | string;
+  phase?: string;
+  awaiting_gate?: WorkflowGateId | null;
+  workflow_gates?: Partial<ProjectWorkflowGatesResponse> | null;
   cancel_requested?: boolean;
   stage: string;
   stage_label: string;
@@ -2275,6 +2278,105 @@ export interface CommercialPolishResponse {
   affected_pages?: number[];
   page_urls?: Record<number, string>;
   has_backup?: boolean;
+}
+
+// ============================================================================
+// R7 Contracts: Human-in-the-Loop (HIL) Workflow Confirmation Gates & Agent Guide
+// ============================================================================
+
+export type WorkflowGateId =
+  | 'gate_1_scope'
+  | 'gate_2_style_model_lora'
+  | 'gate_3_bible'
+  | 'gate_4_references'
+  | 'gate_5_storyboard'
+  | 'gate_6_page1_anchor'
+  | string;
+
+export interface WorkflowGateSpec {
+  id: WorkflowGateId;
+  title: string;
+  subtitle?: string;
+  description?: string;
+  requirement?: 'required' | 'recommended' | 'recommended_long' | 'optional' | 'skip' | string;
+  pause_after_stage?: string | null;
+  items_to_confirm?: string[];
+  default_paused?: boolean;
+}
+
+export interface WorkflowModeGuide {
+  label: string;
+  stages: ({ id: string; label: string } | string)[];
+  gates: WorkflowGateSpec[];
+}
+
+export interface GenreRecommendationLora {
+  name: string;
+  weight?: number;
+  strength?: number;
+  role?: string;
+  reason?: string;
+  installed?: boolean;
+}
+
+export interface GenreRecommendationItem {
+  genre_id: string;
+  label: string;
+  mode?: 'novel2manga' | 'manga2manga' | string;
+  recommended_preset: string;
+  style_preset?: string;
+  redraw_mode?: string;
+  architecture: ComfyArchitecture | string;
+  model: string;
+  loras: GenreRecommendationLora[];
+  expected_visual_effect: string;
+  best_for_examples: string[] | string;
+  alternative_choice?: string | { label?: string; preset?: string; summary?: string };
+  why_recommended?: string;
+}
+
+export interface WorkflowGuideResponse {
+  ok?: boolean;
+  version: string;
+  default_policy: string;
+  bypass_phrases: string[];
+  workflows: {
+    novel2manga: WorkflowModeGuide;
+    manga2manga: WorkflowModeGuide;
+    [key: string]: WorkflowModeGuide;
+  };
+  genre_recommendations?: GenreRecommendationItem[];
+  agent_prompt_template_md: string;
+}
+
+export interface WorkflowGatesConfig {
+  auto_approve: boolean;
+  pause_at_gates: WorkflowGateId[];
+  confirmed_gates?: WorkflowGateId[];
+  note?: string;
+}
+
+export interface ProjectWorkflowGatesResponse {
+  ok?: boolean;
+  project_id: string;
+  mode?: string;
+  auto_approve: boolean;
+  pause_at_gates: WorkflowGateId[];
+  confirmed_gates: WorkflowGateId[];
+  pending_gates: WorkflowGateId[];
+  next_gate: WorkflowGateId | null;
+  awaiting_gate: WorkflowGateId | null;
+  note?: string;
+  job?: JobState | null;
+}
+
+export interface ProjectWorkflowGatesUpdateRequest {
+  auto_approve?: boolean;
+  pause_at_gates?: WorkflowGateId[];
+  confirm_gate?: WorkflowGateId;
+  confirm_gates?: WorkflowGateId[];
+  note?: string;
+  mode?: string;
 }
 
 declare global {

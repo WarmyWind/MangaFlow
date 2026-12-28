@@ -44,6 +44,11 @@ from .style_lock import (
     harmonize_project_scene_tone,
     update_project_style_lock,
 )
+from .workflow_protocol import (
+    build_workflow_guide,
+    load_project_workflow_gates,
+    update_project_workflow_gates,
+)
 from .character_templates import (
     add_template_reference_image,
     apply_template_to_project,
@@ -3630,7 +3635,7 @@ async def wb_job_events_sse(request: web.Request) -> web.StreamResponse:
         await resp.write(chunk)
 
     await _send("snapshot", job)
-    if job["status"] in ("done", "failed", "cancelled"):
+    if job["status"] in ("done", "failed", "cancelled", "paused"):
         await resp.write_eof()
         return resp
 
@@ -3640,11 +3645,11 @@ async def wb_job_events_sse(request: web.Request) -> web.StreamResponse:
             try:
                 evt = await asyncio.wait_for(q.get(), timeout=15.0)
                 await _send(evt["event"], evt)
-                if evt["event"] in ("job_completed", "job_failed", "job_cancelled"):
+                if evt["event"] in ("job_completed", "job_failed", "job_cancelled", "workflow_gate_paused"):
                     break
             except asyncio.TimeoutError:
                 await resp.write(b": keepalive\n\n")
-                if job["status"] in ("done", "failed", "cancelled"):
+                if job["status"] in ("done", "failed", "cancelled", "paused"):
                     await _send("snapshot", job)
                     break
     except (ConnectionResetError, asyncio.CancelledError):
@@ -3656,6 +3661,57 @@ async def wb_job_events_sse(request: web.Request) -> web.StreamResponse:
     except Exception:
         pass
     return resp
+
+
+async def wb_workflow_guide(request: web.Request) -> web.Response:
+    """Return canonical HIL confirmation gates guide, genre model/LoRA recommendations, and Agent prompt template."""
+    mode = str(request.query.get("mode") or "all").strip().lower()
+    try:
+        pages = int(request.query.get("pages") or 4)
+    except ValueError:
+        return _json_error("pages must be an integer", status=400)
+    res = await asyncio.to_thread(build_workflow_guide, mode=mode, pages=pages)
+    return _no_cache_json(res)
+
+
+async def wb_project_workflow_gates_get(request: web.Request) -> web.Response:
+    """Return per-project persisted HIL confirmation gate status."""
+    pid = request.match_info["project_id"]
+    try:
+        res = await asyncio.to_thread(load_project_workflow_gates, request.app[KEY_PROJECTS_DIR], pid)
+        return _no_cache_json(res)
+    except FileNotFoundError as exc:
+        return _json_error(str(exc), status=404)
+    except (ValueError, KeyError) as exc:
+        return _json_error(str(exc), status=400)
+
+
+async def wb_project_workflow_gates_post(request: web.Request) -> web.Response:
+    """Update/confirm per-project HIL confirmation gates and broadcast live Desktop sync."""
+    _check_ipc_auth(request)
+    pid = request.match_info["project_id"]
+    payload = await _read_json_body(request, allow_empty=True)
+    try:
+        res = await asyncio.to_thread(update_project_workflow_gates, request.app[KEY_PROJECTS_DIR], pid, payload)
+        hub: WorkbenchEventHub = request.app[KEY_EVENT_HUB]
+        await hub.broadcast(
+            "scene_patch",
+            {
+                "project_id": pid,
+                "reason": "workflow_gates_updated",
+                "auto_approve": bool(res.get("auto_approve")),
+                "confirmed_gates": list(res.get("confirmed_gates") or []),
+                "pending_gates": list(res.get("pending_gates") or []),
+                "awaiting_gate": res.get("awaiting_gate"),
+                "reload_project": True,
+            },
+            origin="desktop",
+        )
+        return _no_cache_json(res)
+    except FileNotFoundError as exc:
+        return _json_error(str(exc), status=404)
+    except (ValueError, KeyError) as exc:
+        return _json_error(str(exc), status=400)
 
 
 # ============================================================================
@@ -3772,6 +3828,8 @@ def create_studio_app(
     app.router.add_get("/api/workbench/doctor", wb_studio_doctor)
     app.router.add_get("/api/workbench/pro-presets", wb_pro_presets_list)
     app.router.add_get("/api/workbench/redraw-modes", wb_redraw_modes_list)
+    app.router.add_get("/api/workbench/workflow/guide", wb_workflow_guide)
+    app.router.add_get("/api/workflow/guide", wb_workflow_guide)
     app.router.add_get("/api/workbench/bgm/catalog", wb_bgm_catalog)
     app.router.add_get("/api/workbench/bgm/preview/{preset_id}", wb_bgm_preview)
     app.router.add_get("/api/workbench/sfx/catalog", wb_sfx_catalog)
@@ -3882,6 +3940,10 @@ def create_studio_app(
     app.router.add_post("/api/workbench/projects/{project_id}/style", wb_project_style_update)
     app.router.add_get("/api/workbench/projects/{project_id}/style-lock", wb_project_style_lock_get)
     app.router.add_post("/api/workbench/projects/{project_id}/style-lock", wb_project_style_lock_post)
+    app.router.add_get("/api/workbench/projects/{project_id}/workflow/gates", wb_project_workflow_gates_get)
+    app.router.add_post("/api/workbench/projects/{project_id}/workflow/gates", wb_project_workflow_gates_post)
+    app.router.add_get("/api/projects/{project_id}/workflow/gates", wb_project_workflow_gates_get)
+    app.router.add_post("/api/projects/{project_id}/workflow/gates", wb_project_workflow_gates_post)
     app.router.add_post("/api/workbench/projects/{project_id}/style-coherence-audit", wb_project_style_coherence_audit)
     app.router.add_post("/api/workbench/projects/{project_id}/harmonize-scene-tone", wb_project_harmonize_scene_tone)
     app.router.add_post("/api/workbench/projects/{project_id}/polish", wb_project_polish)
