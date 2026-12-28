@@ -80,6 +80,12 @@ import type {
   VramStatusResponse,
 } from '../types/studio';
 
+export class ApiError extends Error {
+  constructor(message: string, readonly status: number, readonly code?: string) {
+    super(message);
+  }
+}
+
 async function apiJson<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
     ...init,
@@ -96,8 +102,8 @@ async function apiJson<T>(url: string, init?: RequestInit): Promise<T> {
     throw new Error(text || `HTTP ${res.status}`);
   }
   if (!res.ok) {
-    const errObj = data as { error?: string };
-    throw new Error(errObj?.error || `请求失败 (${res.status})`);
+    const errObj = data as { error?: string; code?: string };
+    throw new ApiError(errObj?.error || `请求失败 (${res.status})`, res.status, errObj?.code);
   }
   return data as T;
 }
@@ -374,13 +380,14 @@ export const studioApi = {
     projectId: string,
     pageNum: number,
     bubbles: SceneBubble[],
-    stickers?: SceneSticker[],
+    stickers: SceneSticker[],
+    baseRevision: number,
   ) =>
-    apiJson<{ ok: boolean; revision: number; bubbles_count: number; stickers_count?: number }>(
+    apiJson<{ ok: boolean; revision: number; bubbles: SceneBubble[]; stickers: SceneSticker[] }>(
       `/api/workbench/projects/${encodeURIComponent(projectId)}/pages/${pageNum}/scene`,
       {
         method: 'PUT',
-        body: JSON.stringify(stickers !== undefined ? { bubbles, stickers } : { bubbles }),
+        body: JSON.stringify({ bubbles, stickers, base_revision: baseRevision }),
       },
     ),
 
@@ -704,6 +711,7 @@ export const studioApi = {
   exportProjectFormats: (
     projectId: string,
     payload: {
+      allow_draft?: boolean;
       formats?: ('pdf' | 'webtoon' | 'cbz' | 'animatic_html')[];
       format?: 'pdf' | 'webtoon' | 'cbz' | 'animatic_html' | 'all';
       language?: string;

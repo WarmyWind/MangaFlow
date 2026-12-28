@@ -557,6 +557,7 @@ class PageComposeArgs(BaseModel):
 
 
 class PageExportPdfArgs(BaseModel):
+    allow_draft: bool = Field(False, description="Allow missing artwork in a separate draft export")
     project_id: str = Field(..., description="Project ID")
     language: Literal["zh", "en", "ja", "ko"] | None = Field(None, description="Optional target language edition to export")
 
@@ -742,6 +743,7 @@ class ProjectApplyProPresetArgs(BaseModel):
 
 
 class PageExportWebtoonArgs(BaseModel):
+    allow_draft: bool = Field(False, description="Allow missing artwork in a separate draft export")
     project_id: str = Field(..., description="Project ID")
     webtoon_width: int = Field(800, ge=320, le=2048, description="Mobile strip output width in pixels (default 800)")
     webtoon_gutter: int = Field(36, ge=0, le=200, description="Smooth vertical gutter pixels between pages (default 36)")
@@ -751,6 +753,7 @@ class PageExportWebtoonArgs(BaseModel):
 
 
 class PageExportCbzArgs(BaseModel):
+    allow_draft: bool = Field(False, description="Allow missing artwork in a separate draft export")
     project_id: str = Field(..., description="Project ID")
     recompose: bool = Field(True, description="Re-compose latest canvas bubbles before archiving to CBZ")
     language: Literal["zh", "en", "ja", "ko"] | None = Field(None, description="Optional target language edition to export")
@@ -887,6 +890,7 @@ class ProjectAnimaticTimelineArgs(BaseModel):
 
 
 class PageExportAnimaticHtmlArgs(BaseModel):
+    allow_draft: bool = Field(False, description="Allow missing artwork in a separate draft export")
     project_id: str = Field(..., description="Project ID")
     language: Literal["zh", "en", "ja", "ko"] | None = Field(None, description="Optional language edition for exported HTML5 player")
     aspect: Literal["16:9", "9:16"] = Field("16:9", description="Default stage aspect ratio ('16:9' cinema or '9:16' vertical)")
@@ -1514,6 +1518,9 @@ class WorkbenchCommandBus:
         return {"jobs": self.job_manager.list_jobs()[:20]}
 
     async def _cmd_job_cancel(self, args: JobCancelArgs, origin: str) -> dict[str, Any]:
+        existing = self.job_manager.get_job(args.job_id)
+        if existing and existing.get("status") != "running":
+            return {"job_id": args.job_id, "status": existing["status"]}
         ok = self.job_manager.cancel_job(args.job_id)
         if not ok:
             raise FileNotFoundError(f"Job '{args.job_id}' not found")
@@ -1979,22 +1986,10 @@ class WorkbenchCommandBus:
         return res
 
     async def _cmd_page_export_pdf(self, args: PageExportPdfArgs, origin: str) -> dict[str, Any]:
-        if args.language:
-            return await asyncio.to_thread(
-                export_project_publishing_suite,
-                self.projects_dir,
-                args.project_id,
-                formats=["pdf"],
-                language=args.language,
-                recompose=True,
-            )
-        res = await asyncio.to_thread(compose_project_artifacts, self.projects_dir, args.project_id)
-        pdir = _resolve_project_dir(self.projects_dir, args.project_id)
-        pdfs = sorted((pdir / "pages").glob("*.pdf")) if (pdir / "pages").is_dir() else []
-        return {
-            **res,
-            "pdf_path": str(pdfs[0]) if pdfs else None,
-        }
+        return await asyncio.to_thread(
+            export_project_publishing_suite, self.projects_dir, args.project_id,
+            formats=["pdf"], language=args.language, allow_draft=args.allow_draft,
+        )
 
     # ---- Observation & Catalog ----
 
@@ -2328,6 +2323,7 @@ class WorkbenchCommandBus:
             self.projects_dir,
             args.project_id,
             formats=["webtoon"],
+            allow_draft=args.allow_draft,
             webtoon_width=args.webtoon_width,
             webtoon_gutter=args.webtoon_gutter,
             webtoon_max_height=args.webtoon_max_height,
@@ -2353,6 +2349,7 @@ class WorkbenchCommandBus:
             self.projects_dir,
             args.project_id,
             formats=["cbz"],
+            allow_draft=args.allow_draft,
             recompose=args.recompose,
             language=args.language,
         )
@@ -2680,6 +2677,7 @@ class WorkbenchCommandBus:
             self.projects_dir,
             args.project_id,
             formats=["animatic_html"],
+            allow_draft=args.allow_draft,
             recompose=args.recompose,
             language=args.language,
             aspect=args.aspect,

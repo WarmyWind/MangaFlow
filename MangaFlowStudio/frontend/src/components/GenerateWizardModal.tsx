@@ -431,7 +431,7 @@ export const GenerateWizardModal: React.FC<GenerateWizardModalProps> = ({
         if (res) {
           setComicInfo(res);
           const sDef = res.suggested_range?.page_start ?? 1;
-          const eDef = res.suggested_range?.page_end ?? Math.min(Math.max(1, res.page_count || 1), 16);
+          const eDef = res.suggested_range?.page_end ?? Math.min(Math.max(1, res.page_count || 1), 4);
           setComicPageStart(sDef);
           setComicPageEnd(eDef);
           setThumbWindowStart(sDef);
@@ -454,7 +454,7 @@ export const GenerateWizardModal: React.FC<GenerateWizardModalProps> = ({
       const insp = res.inspection as ComicInspection;
       setComicInfo(insp);
       const sDef = insp.suggested_range?.page_start ?? 1;
-      const eDef = insp.suggested_range?.page_end ?? Math.min(Math.max(1, insp.page_count || 1), 16);
+      const eDef = insp.suggested_range?.page_end ?? Math.min(Math.max(1, insp.page_count || 1), 4);
       setComicPageStart(sDef);
       setComicPageEnd(eDef);
       setThumbWindowStart(sDef);
@@ -473,7 +473,7 @@ export const GenerateWizardModal: React.FC<GenerateWizardModalProps> = ({
       const insp = (await studioApi.inspectSource(src.path, 'comic')) as ComicInspection;
       setComicInfo(insp);
       const sDef = insp.suggested_range?.page_start ?? 1;
-      const eDef = insp.suggested_range?.page_end ?? Math.min(Math.max(1, insp.page_count || 1), 16);
+      const eDef = insp.suggested_range?.page_end ?? Math.min(Math.max(1, insp.page_count || 1), 4);
       setComicPageStart(sDef);
       setComicPageEnd(eDef);
       setThumbWindowStart(sDef);
@@ -1801,16 +1801,37 @@ export const GenerateWizardModal: React.FC<GenerateWizardModalProps> = ({
               {errorMsg}
             </div>
           )}
+          <div className="sticky bottom-0 pointer-events-none h-7 -mx-5 -mb-5 bg-gradient-to-t from-studio-panel via-studio-panel/80 to-transparent flex items-end justify-center pb-0.5">
+            <span className="text-[10px] text-studio-muted/85 tracking-wide">↓ 向下滚动查看更多引擎与重绘模式选项</span>
+          </div>
         </div>
 
         {/* Footer */}
         <div className="py-3 px-5 border-t border-studio-border flex flex-col sm:flex-row sm:items-center justify-between gap-3 shrink-0 bg-studio-panel">
           {mode === 'novel2manga' ? (
-            <StoryPreview story={storyText} source={storySource} pending={readingNovel} />
+            <div className="flex items-center gap-2.5 flex-wrap">
+              <StoryPreview story={storyText} source={storySource} pending={readingNovel} />
+              <span
+                data-testid="wizard-eta-badge"
+                className="px-2 py-0.5 rounded-full studio-badge-neutral text-[11px] font-mono tabular-nums"
+              >
+                预计约 {Math.max(1, Math.round(pages * 2.2))}–{Math.max(2, Math.round(pages * 3.5))} 分钟
+              </span>
+            </div>
           ) : (
-            <span className="text-[13px] text-studio-secondary">
-              {sourceCount ? `已选 ${sourceCount} 张源图 → ${targetPages} 页 · ${layoutMode === 'preserve' ? '保留原分格' : panelsPerPage + ' 格/页'}` : '选择素材后可预览拼页结果'}
-            </span>
+            <div className="flex items-center gap-2.5 flex-wrap">
+              <span className="text-[13px] text-studio-secondary">
+                {sourceCount ? `已选 ${sourceCount} 张源图 → ${targetPages} 页 · ${layoutMode === 'preserve' ? '保留原分格' : panelsPerPage + ' 格/页'}` : '选择素材后可预览拼页结果'}
+              </span>
+              {targetPages > 0 && (
+                <span
+                  data-testid="wizard-eta-badge"
+                  className="px-2 py-0.5 rounded-full studio-badge-amber text-[11px] font-mono tabular-nums"
+                >
+                  预计约 {Math.max(1, Math.round(targetPages * 2.0))}–{Math.max(2, Math.round(targetPages * 3.2))} 分钟
+                </span>
+              )}
+            </div>
           )}
           <div className="flex items-center gap-2 shrink-0 self-end sm:self-auto">
             <button

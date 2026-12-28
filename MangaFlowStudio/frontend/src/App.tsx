@@ -1,3 +1,4 @@
+import { SceneSaveQueue } from './utils/sceneSync';
 import { confirmLanguageUse } from './utils/languageQuality';
 import { isActiveGeneration } from './utils/formatters';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
@@ -336,7 +337,7 @@ const StudioWorkspace: React.FC = () => {
   const toastSeqRef = useRef(0);
 
   const canvasRef = useRef<MangaCanvasHandle>(null);
-  const syncTimerRef = useRef<number | null>(null);
+  const loadSequence = useRef(0);
   const activeProjectRef = useRef<ProjectDetail | null>(null);
   const currentPageRef = useRef<number>(1);
   const sceneRef = useRef<PageScene | null>(null);
@@ -441,36 +442,38 @@ const StudioWorkspace: React.FC = () => {
     };
   }, []);
 
-  // Debounced Human -> Daemon scene sync (persists both bubbles and stickers!)
+  const [saves] = useState(() => new SceneSaveQueue((saved) => {
+    const current = sceneRef.current;
+    if (!current || current.project_id !== saved.project_id || current.page !== saved.page) return;
+    const next = { ...current, revision: saved.revision, bubbles: saved.bubbles, stickers: saved.stickers };
+    sceneRef.current = next;
+    setScene(next);
+  }, (message) => pushToast(message, 'error')));
+
+  useEffect(() => {
+    const guard = (event: BeforeUnloadEvent) => {
+      if (!saves.dirty) return;
+      event.preventDefault();
+      event.returnValue = true;
+    };
+    window.addEventListener('beforeunload', guard);
+    return () => window.removeEventListener('beforeunload', guard);
+  }, [saves]);
+
   const scheduleSceneSync = useCallback(
-    (projectId: string, pageNum: number, nextBubbles: SceneBubble[], nextStickers?: SceneSticker[]) => {
-      if (syncTimerRef.current) window.clearTimeout(syncTimerRef.current);
-      const stickersPayload = nextStickers !== undefined ? nextStickers : sceneRef.current?.stickers;
-      syncTimerRef.current = window.setTimeout(() => {
-        syncTimerRef.current = null;
-        void studioApi.putPageScene(projectId, pageNum, nextBubbles, stickersPayload).catch(() => {
-          // silent background sync retry next edit
-        });
-      }, 280);
-    },
-    [],
+    (projectId: string, pageNum: number, bubbles: SceneBubble[], stickers?: SceneSticker[]) => {
+      const current = sceneRef.current;
+      if (!current || current.project_id !== projectId || current.page !== pageNum) return;
+      saves.schedule(current, { bubbles, stickers: stickers ?? current.stickers ?? [] });
+    }, [saves],
   );
 
-  // Immediately flush any pending debounced PUT /scene before server-side recomposing mutations (P1 race fix!)
-  const flushPendingSceneSync = useCallback(async (projectId: string, pageNum: number) => {
-    if (syncTimerRef.current) {
-      window.clearTimeout(syncTimerRef.current);
-      syncTimerRef.current = null;
-      const cur = sceneRef.current;
-      if (cur && cur.page === pageNum) {
-        try {
-          await studioApi.putPageScene(projectId, pageNum, cur.bubbles, cur.stickers);
-        } catch {
-          // non-fatal: server mutation will still proceed
-        }
-      }
-    }
-  }, []);
+  const flushPendingSceneSync = useCallback(
+    (_projectId?: string, _pageNum?: number) => saves.flush(), [saves],
+  );
+  const openExport = () => {
+    void saves.flush().then(() => setExportModalOpen(true)).catch(() => { /* keep editing */ });
+  };
 
   const pushHistoryEntry = useCallback(
     (
@@ -538,11 +541,21 @@ const StudioWorkspace: React.FC = () => {
   const loadPage = useCallback(
     async (projectId: string, pageNum: number) => {
       try {
+        const request = ++loadSequence.current;
+        await saves.flush();
+        if (request !== loadSequence.current) return;
         const res = await studioApi.getPageScene(projectId, pageNum);
+        if (request !== loadSequence.current || activeProjectRef.current?.id !== projectId) return;
+        if (saves.dirty) {
+          await saves.flush();
+          if (request !== loadSequence.current) return;
+          if (sceneRef.current?.project_id === projectId && sceneRef.current.page === pageNum) return;
+        }
         // P0 belt-and-suspenders: ALWAYS canonicalize scene.project_id to the live requested projectId
         // (protects copied/renamed project folders whose disk scene/page_XX.json held an older project_id)
         const canonicalScene: PageScene = { ...res.scene, project_id: projectId };
         setCurrentPage(pageNum);
+        sceneRef.current = canonicalScene;
         setScene(canonicalScene);
         setPanelImageOverrides({});
         setSelectedBubbleId(null);
@@ -616,7 +629,7 @@ const StudioWorkspace: React.FC = () => {
             project_id: projectId,
             page: pageNum,
             panels_audited: cachedPanelReports.length,
-            passed: cachedPanelReports.every((r) => r.passed) && cachedPanelReports.length === canonicalScene.panels.length,
+            passed: cachedPanelReports.length === canonicalScene.panels.length && cachedPanelReports.every((r) => r.passed) && cachedPanelReports.length === canonicalScene.panels.length,
             unverified_dimensions: [...new Set(cachedPanelReports.flatMap((r) => r.unverified_dimensions ?? []))],
             score: avg,
             average_score: avg,
@@ -664,8 +677,12 @@ const StudioWorkspace: React.FC = () => {
   const openProject = useCallback(
     async (projectId: string, pageNum = 1) => {
       try {
+        const request = ++loadSequence.current;
+        await saves.flush();
         const isSwitchingProject = activeProjectRef.current?.id !== projectId;
         const detail = await studioApi.getProjectDetail(projectId);
+        await saves.flush();
+        if (request !== loadSequence.current) return;
         activeProjectRef.current = detail;
         setActiveProject(detail);
         writeStoredNavState({ projectId: detail.id });
@@ -904,7 +921,10 @@ const StudioWorkspace: React.FC = () => {
       if (evt.type === 'bubble_added' && Number(data.page || curPage) === curPage && data.bubble) {
         const b = data.bubble as SceneBubble;
         const next = [...sc.bubbles.filter((x) => x.id !== b.id), b];
-        setScene({ ...sc, revision: Number(data.revision || sc.revision + 1), bubbles: next });
+        const updatedScene = { ...sc, revision: Number(data.revision || sc.revision + 1), bubbles: next };
+        sceneRef.current = updatedScene;
+        saves.syncRemote(updatedScene);
+        setScene(updatedScene);
         pushHistoryEntry(next, overridesRef.current, `AI 添加气泡「${b.text.slice(0, 8)}」`, 'ai');
         pushToast(`AI 已实时添加气泡：${b.text.slice(0, 14)}`, 'success');
       } else if (
@@ -914,7 +934,10 @@ const StudioWorkspace: React.FC = () => {
       ) {
         const b = data.bubble as SceneBubble;
         const next = sc.bubbles.map((x) => (x.id === b.id ? b : x));
-        setScene({ ...sc, revision: Number(data.revision || sc.revision + 1), bubbles: next });
+        const updatedScene = { ...sc, revision: Number(data.revision || sc.revision + 1), bubbles: next };
+        sceneRef.current = updatedScene;
+        saves.syncRemote(updatedScene);
+        setScene(updatedScene);
         pushHistoryEntry(
           next,
           overridesRef.current,
@@ -924,7 +947,10 @@ const StudioWorkspace: React.FC = () => {
       } else if (evt.type === 'bubble_deleted' && Number(data.page || curPage) === curPage) {
         const bid = String(data.bubble_id || '');
         const next = sc.bubbles.filter((x) => x.id !== bid);
-        setScene({ ...sc, revision: Number(data.revision || sc.revision + 1), bubbles: next });
+        const updatedScene = { ...sc, revision: Number(data.revision || sc.revision + 1), bubbles: next };
+        sceneRef.current = updatedScene;
+        saves.syncRemote(updatedScene);
+        setScene(updatedScene);
         if (selectedBubbleId === bid) setSelectedBubbleId(null);
         pushHistoryEntry(next, overridesRef.current, 'AI 删除气泡', 'ai');
       } else if (evt.type === 'panel_params_updated' && data.panel_id && data.generation_params) {
@@ -978,7 +1004,7 @@ const StudioWorkspace: React.FC = () => {
           (evt.origin === 'desktop' && data.reason === 'panel_bg_dedetail') ||
           ((waveAInFlightRef.current > 0 ||
             Date.now() < suppressWaveAWsUntilRef.current ||
-            syncTimerRef.current !== null) &&
+            saves.dirty) &&
             (data.reason === 'panel_fx_updated' ||
               data.reason === 'sticker_added' ||
               data.reason === 'sticker_deleted' ||
@@ -1840,7 +1866,7 @@ const StudioWorkspace: React.FC = () => {
     if (!activeProject || !scene || !canvasRef.current) return;
     setSavingPage(true);
     try {
-      await studioApi.putPageScene(activeProject.id, scene.page, scene.bubbles);
+      await saves.flush();
       const dataUrl = canvasRef.current.exportPagePngDataUrl();
       if (!dataUrl) throw new Error('画布尚未就绪');
       await studioApi.savePagePng(activeProject.id, scene.page, dataUrl);
@@ -1856,6 +1882,7 @@ const StudioWorkspace: React.FC = () => {
     if (!activeProject) return;
     setBusyAction('reletter');
     try {
+      await saves.flush();
       await studioApi.reletterProject(activeProject.id);
       await loadPage(activeProject.id, currentPage);
       pushToast('智能离线避脸重排嵌字完成', 'success');
@@ -1911,6 +1938,7 @@ const StudioWorkspace: React.FC = () => {
     if (!activeProject) return;
     setBusyAction('compose');
     try {
+      await saves.flush();
       const res = await studioApi.composeProject(activeProject.id);
       const updated = await studioApi.getProjectDetail(activeProject.id);
       setActiveProject(updated);
@@ -2194,12 +2222,7 @@ const StudioWorkspace: React.FC = () => {
     if (!proj || !sc) return;
     setSmartBubblesBusy(true);
     try {
-      // Flush any pending debounced bubble edits to disk first so smart-bubbles NEVER overwrites unsaved edits!
-      if (syncTimerRef.current) {
-        window.clearTimeout(syncTimerRef.current);
-        syncTimerRef.current = null;
-      }
-      await studioApi.putPageScene(proj.id, sc.page, sc.bubbles);
+      await saves.flush();
       const res = await studioApi.smartLayoutBubbles(proj.id, sc.page, { recompose: true });
       if (res.scene && Array.isArray(res.scene.bubbles)) {
         const canonicalNext: PageScene = { ...res.scene, project_id: proj.id };
@@ -2257,7 +2280,7 @@ const StudioWorkspace: React.FC = () => {
         try {
           await flushPendingSceneSync(proj.id, sc.page);
         } catch {
-          // non-fatal; still open modal
+          return;
         }
       }
       setLocalizationInitLang(lang || 'en');
@@ -2754,7 +2777,7 @@ const StudioWorkspace: React.FC = () => {
           setProgressTab('pages');
           setProgressOpen(true);
         }}
-        onOpenExportModal={() => setExportModalOpen(true)}
+        onOpenExportModal={openExport}
         onOpenReader={() => void handleOpenReader()}
         onOpenLocalization={() => void handleOpenLocalization('en')}
         onOpenAiBridge={() => setAiBridgeOpen(true)}
@@ -2764,6 +2787,12 @@ const StudioWorkspace: React.FC = () => {
         }}
         onOpenShortcuts={() => setShortcutsOpen(true)}
         onToggleTheme={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
+        onGoHome={() => {
+          setActiveProject(null);
+          setScene(null);
+          setSourceCompareOpen(false);
+          setWorkspaceMode('canvas');
+        }}
         onRefreshBackends={handleRefreshBackends}
         onToast={pushToast}
       />
@@ -2876,7 +2905,7 @@ const StudioWorkspace: React.FC = () => {
               setLastRepairByPanel((prev) => ({ ...prev, [cmp.panelId]: cmp }));
               setRepairComparison(cmp);
             }}
-            onOpenExportModal={() => setExportModalOpen(true)}
+            onOpenExportModal={openExport}
             onJobStarted={(jobId) => {
               void studioApi.getJob(jobId).then((job) => {
                 setActiveJob(job);
@@ -2964,7 +2993,7 @@ const StudioWorkspace: React.FC = () => {
                   onOpenReader={() => void handleOpenReader()}
                   onOpenFilmstripWall={() => setFilmstripOpen(true)}
                   onTogglePinboard={() => setPinboardOpen((v) => !v)}
-                  onOpenExportModal={() => setExportModalOpen(true)}
+                  onOpenExportModal={openExport}
                   onRepairFlaggedPanel={() => {
                     const firstDefPanel =
                       pageQaReports[currentPage]?.defects?.[0]?.panel_id ||
@@ -3156,13 +3185,13 @@ const StudioWorkspace: React.FC = () => {
                       </div>
                     )}
 
-                    {/* Project 2100 AI Director Liquid-Light Plasma Companion Orb (opens up-left inside viewport!) */}
+                    {/* Project 2100 AI Director Liquid-Light Plasma Companion Orb — docked cleanly bottom-left away from RightInspector */}
                     {!sourceCompareOpen && (
-                      <div className="absolute bottom-4 right-4 z-30">
+                      <div className="absolute bottom-[68px] left-4 z-30">
                         <AiDirectorOrb
                           busy={Boolean(busyAction || busyQaKey || activeJob?.status === 'running')}
                           theme={theme}
-                          placement="top-left"
+                          placement="top-right"
                           onAutoLiving={() => {
                             if (!activeProject) return;
                             void studioApi
@@ -3279,7 +3308,7 @@ const StudioWorkspace: React.FC = () => {
                   setRepairComparison(lastRepairByPanel[selectedPanelId]);
                 }
               }}
-              onOpenExportModal={() => setExportModalOpen(true)}
+              onOpenExportModal={openExport}
               onSelectPanel={(pid) => setSelectedPanelId(pid)}
               onSelectPage={(pg) => {
           if (activeProject) {
@@ -3366,6 +3395,17 @@ const StudioWorkspace: React.FC = () => {
                   setSelectedPanelId(pid);
                   setInspectorTab('params');
                 }
+              }}
+              onBatchSetBubbleOrientation={(orient) => {
+                if (!scene) return;
+                const nextBubbles = scene.bubbles.map((b) =>
+                  b.kind === 'sfx' || b.kind === 'title' ? b : { ...b, orientation: orient },
+                );
+                handleBubblesModified(nextBubbles, orient === 'vertical' ? '整页切换为竖排' : '整页切换为横排');
+                pushToast(
+                  orient === 'vertical' ? '已将本页全部对白切换为竖排' : '已将本页全部对白切换为横排',
+                  'success',
+                );
               }}
               onReloadCurrentPage={async () => {
                 if (!activeProject) return;
@@ -3641,7 +3681,7 @@ const StudioWorkspace: React.FC = () => {
             return !openNow;
           });
         }}
-        onOpenExportModal={() => setExportModalOpen(true)}
+        onOpenExportModal={openExport}
         onOpenLocalization={() => void handleOpenLocalization('en')}
         onRunPageQa={() => void handleRunPageQa()}
         onAutoPopulateLiving={() => {
@@ -3834,13 +3874,13 @@ const StudioWorkspace: React.FC = () => {
         theme={theme}
       />
 
-      {/* Project 2100 Dynamic Island Floating Status Pills — cleanly docked at top-[6px] VisionOS notch (NEVER overlaps manga page top edge!) */}
+      {/* Project 2100 Dynamic Island Floating Status Pills — docked cleanly at top-[54px] below TopBar (never covers TopBar buttons or manga page!) */}
       <div
         data-testid="studio-toast-stack"
         className={`fixed left-1/2 -translate-x-1/2 z-[85] flex flex-col items-center gap-1.5 pointer-events-none w-auto max-w-[490px] px-3 ${
           readerOpen
             ? 'top-[58px]'
-            : 'top-[6px]'
+            : 'top-[54px]'
         }`}
       >
         {(anyModalOpen || (selectedBubbleId && workspaceMode === 'canvas') ? toasts.slice(-1) : toasts).map((t) => (

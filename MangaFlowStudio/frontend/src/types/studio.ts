@@ -1326,6 +1326,7 @@ export interface DriftLintResponse {
 }
 
 export interface ProjectExportResponse {
+  draft?: boolean;
   ok: boolean;
   project_id: string;
   language?: string;

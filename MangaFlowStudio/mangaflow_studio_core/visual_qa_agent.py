@@ -24,6 +24,7 @@ Works in 3 seamless modes:
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import colorsys
 import io
@@ -55,8 +56,8 @@ from .project_service import (
     _file_url_for,
     _read_json,
     _resolve_project_dir,
-    _write_json,
     get_panel_generation_params,
+    get_project_io_lock,
     load_workbench_meta,
     resolve_project_asset,
     rollback_panel_version,
@@ -736,13 +737,62 @@ def measure_style_and_skin_consistency(
         }
 
     ref_stats = _extract_skin_stats(ref_img, (0.05, 0.05, 0.95, 0.65)) if ref_img is not None else {"valid": False}
+    # Non-human skin gate (e.g. purple Vaccine Man / green alien / mecha characters):
+    # If a canonical ref sheet is provided without an explicit human-face ROI and the ref sheet itself
+    # contains almost no warm human skin (< 4% area), skip warm-human-skin checks so background orange
+    # fireballs/sunset smoke are NEVER misclassified as "skin" (`opm_ch1_redraw_commercial` Vaccine Man FP!).
+    if ref_img is not None and bbox_norm is None and (not ref_stats.get("valid") or float(ref_stats.get("skin_ratio", 0.0)) < 0.04):
+        return {
+            "valid": False,
+            "skipped_reason": "non_human_or_no_ref_skin",
+            "skin_delta_e": 0.0,
+            "delta_L": 0.0,
+            "cel_flatness_score": 100.0,
+            "has_skin_tone_drift": False,
+            "has_style_realism_drift": False,
+        }
+
+    # Scene-ambient white-balance adaptation: when the panel has a clear non-skin environmental frame
+    # (e.g. fiery sunset sky / golden-hour rim light on `opm_ch1_redraw_commercial/p7_5`), gently adapt
+    # for ambient illumination cast before comparing against a studio-neutral white reference sheet.
+    amb_dl, amb_da, amb_db = 0.0, 0.0, 0.0
+    if ref_stats.get("valid"):
+        small_amb = panel_img.convert("RGB").resize((128, 96), Image.Resampling.BILINEAR)
+        a_arr = np.asarray(small_amb, dtype=np.uint8)
+        a_lab = _rgb_to_lab_np(a_arr)
+        border_mask = np.zeros((96, 128), dtype=bool)
+        border_mask[:18, :] = True
+        border_mask[:, :18] = True
+        border_mask[:, -18:] = True
+        r_a = a_arr[..., 0].astype(np.float32)
+        g_a = a_arr[..., 1].astype(np.float32)
+        b_a = a_arr[..., 2].astype(np.float32)
+        cm_a = np.maximum(np.maximum(r_a, g_a), b_a)
+        cn_a = np.minimum(np.minimum(r_a, g_a), b_a)
+        sat_a = np.where(cm_a > 1.0, (cm_a - cn_a) / np.maximum(cm_a, 1.0), 0.0)
+        skin_a = (
+            (r_a >= g_a - 4.0) & (g_a >= b_a - 2.0) & ((r_a - b_a) >= 8.0)
+            & (sat_a >= 0.05) & (sat_a <= 0.58) & (cm_a / 255.0 >= 0.30)
+        )
+        env_border = border_mask & (~skin_a)
+        if float(env_border.sum()) / float(max(1, border_mask.sum())) >= 0.35:
+            env_lab = a_lab[env_border]
+            env_l = float(np.median(env_lab[:, 0]))
+            env_a = float(np.median(env_lab[:, 1]))
+            env_b = float(np.median(env_lab[:, 2]))
+            # Only adapt when scene border exhibits a clear chromatic/ambient cast (sunset, night, neon)
+            if abs(env_a) >= 5.0 or abs(env_b) >= 10.0 or abs(env_l - 62.0) >= 16.0:
+                amb_dl = float(np.clip((env_l - 62.0) * 0.25, -7.5, 7.5))
+                amb_da = float(np.clip(env_a * 0.45, -8.0, 8.0))
+                amb_db = float(np.clip(env_b * 0.45, -10.0, 10.0))
+
     skin_delta_e = 0.0
     delta_L = 0.0
     has_skin_drift = False
     if ref_stats.get("valid"):
-        dL = float(cur_stats["L"]) - float(ref_stats["L"])
-        da = float(cur_stats["a"]) - float(ref_stats["a"])
-        db = float(cur_stats["b"]) - float(ref_stats["b"])
+        dL = (float(cur_stats["L"]) - amb_dl) - float(ref_stats["L"])
+        da = (float(cur_stats["a"]) - amb_da) - float(ref_stats["a"])
+        db = (float(cur_stats["b"]) - amb_db) - float(ref_stats["b"])
         skin_delta_e = float(np.sqrt(dL * dL + da * da + db * db))
         delta_L = dL
         # Catch pronounced dark/tan/olive skin drift vs canonical fair 2D reference sheet!
@@ -779,6 +829,8 @@ def measure_style_and_skin_consistency(
 def measure_cross_panel_scene_drift(
     prev_img: Image.Image,
     cur_img: Image.Image,
+    *,
+    monochrome: bool = False,
 ) -> dict[str, Any]:
     """Compare ambient border/background luminance & warm-cool color temperature across adjacent same-location panels.
 
@@ -808,7 +860,9 @@ def measure_cross_panel_scene_drift(
     dv = abs(cv - pv)
     dw = abs(cw - pw)
     ds = abs(cs - ps)
-    has_drift = (dv >= 0.28) or (dw >= 0.28 and dv >= 0.14)
+    # Monochrome B&W manga legitimately alternates heavy-black ink panels and bright white-sky cuts
+    # within the same scene; require a larger luminance delta and ignore color warmth on B&W pages.
+    has_drift = (dv >= 0.44) if monochrome else ((dv >= 0.28) or (dw >= 0.28 and dv >= 0.14))
     return {
         "prev_env_luminance": round(pv, 3),
         "cur_env_luminance": round(cv, 3),
@@ -1107,10 +1161,13 @@ def measure_panel_signal(rgb: np.ndarray, gray: np.ndarray) -> dict[str, Any]:
     }
 
 
-def _source_comparison(
-    pdir: Path, page: dict[str, Any], panel: dict[str, Any], image: Image.Image,
-) -> dict[str, Any]:
-    """Compare aligned crops only. An unregistered full page cannot stand in for one of its panels."""
+def resolve_panel_source_image(
+    pdir: Path, page: dict[str, Any], panel: dict[str, Any],
+) -> tuple[Image.Image | None, str, str]:
+    """Load the registered source crop (or full page) for a `manga2manga` panel.
+
+    Returns `(image_or_none, kind_or_empty, error_status_or_empty)`.
+    """
     crop = panel.get("source_crop")
     raw = panel.get("redraw_source_path") or panel.get("source_panel_path") or panel.get("source_crop_path")
     if not raw:
@@ -1119,7 +1176,7 @@ def _source_comparison(
         elif isinstance(crop, (str, Path)):
             raw = crop
     pid = str(panel.get("id") or "")
-    path = resolve_project_asset(pdir, raw, [pdir / "source_crops" / f"{pid}.png"])
+    path = resolve_project_asset(pdir, raw, [pdir / "source_crops" / f"{pid}_clean.png", pdir / "source_crops" / f"{pid}.png"])
     # resolve_project_asset can heal a missing source by basename to the render itself.
     render = resolve_project_asset(pdir, panel.get("image_path"), [pdir / "panels" / f"{pid}.png"])
     if path == render:
@@ -1130,16 +1187,16 @@ def _source_comparison(
         original = panel.get("source_page_path") or page.get("source_manga_page_path") or page.get("source_page_path")
         path = resolve_project_asset(pdir, original)
         if path is None or path == render:
-            return {"source_status": "missing" if raw or original else "absent"}
+            return None, "", ("missing" if raw or original else "absent")
         box = panel.get("source_bbox") or (crop.get("bbox") if isinstance(crop, dict) else crop)
         if not isinstance(box, (list, tuple)) or len(box) != 4:
             if len(page.get("panels") or []) != 1:
-                return {"source_status": "unregistered_page"}
+                return None, "", "unregistered_page"
             box = None
             kind = "page"
     src = load_qa_image(path)
     if src is None:
-        return {"source_status": "unreadable"}
+        return None, "", "unreadable"
     if box is not None:
         try:
             coords = [float(x) for x in box]
@@ -1147,11 +1204,20 @@ def _source_comparison(
                 coords = [v * d for v, d in zip(coords, src.size * 2)]
             x0, y0, x1, y1 = map(round, coords)
             if not (0 <= x0 < x1 <= src.width and 0 <= y0 < y1 <= src.height):
-                return {"source_status": "invalid_crop"}
+                return None, "", "invalid_crop"
             src = src.crop((x0, y0, x1, y1))
         except (ValueError, TypeError, OverflowError):
-            return {"source_status": "invalid_crop"}
+            return None, "", "invalid_crop"
+    return src, kind, ""
 
+
+def _source_comparison(
+    pdir: Path, page: dict[str, Any], panel: dict[str, Any], image: Image.Image,
+) -> dict[str, Any]:
+    """Compare aligned crops only. An unregistered full page cannot stand in for one of its panels."""
+    src, kind, err = resolve_panel_source_image(pdir, page, panel)
+    if src is None:
+        return {"source_status": err or "absent"}
     return compare_source_structure(src, image, panel, kind)
 
 
@@ -1166,8 +1232,35 @@ def compare_source_structure(
     luma = normalized_correlation(a, b)
     grad = normalized_correlation(_sobel(a), _sobel(b))
     corr = 0.35 * luma + 0.65 * grad
-    # A page-level cover illustration or a deliberately recomposed page is not pixel registered.
-    illustrative = kind == "page" and (panel.get("role") == "cover" or panel.get("redraw_layout_mode") == "recompose")
+
+    # An uncleaned raw full-page scan (`kind == "page"`, no cleaned crop bound) covered in giant speech bubbles
+    # and scanlation stamps cannot be strictly pixel-correlated against a clean unlettered full-page splash
+    # (`opm_ch1_redraw_commercial` p11_1/p12_1). Check non-bubble interior correlation and treat heavily lettered
+    # raw full pages without an explicit preserve crop as reference-only!
+    raw_page_heavily_lettered = False
+    if kind == "page":
+        src_small = src.copy()
+        src_small.thumbnail((512, 512), Image.Resampling.LANCZOS)
+        src_g = np.asarray(src_small.convert("L"))
+        if _lettering_score(src_g)[0] >= 0.75:
+            raw_page_heavily_lettered = True
+        # Also evaluate masked correlation excluding white speech-bubble interiors & outer page margin
+        art_mask = np.zeros_like(a, dtype=bool)
+        art_mask[4:-4, 4:-4] = (a[4:-4, 4:-4] < 232.0)
+        if float(art_mask.mean()) >= 0.30:
+            m_luma = normalized_correlation(a[art_mask], b[art_mask])
+            sa, sb_e = _sobel(a), _sobel(b)
+            m_grad = normalized_correlation(sa[art_mask], sb_e[art_mask])
+            m_corr = 0.35 * m_luma + 0.65 * m_grad
+            if m_corr > corr:
+                luma, grad, corr = m_luma, m_grad, m_corr
+
+    # A page-level cover illustration, recomposed page, or raw lettered full-page scan with no crop is not pixel registered.
+    illustrative = kind == "page" and (
+        panel.get("role") == "cover"
+        or panel.get("redraw_layout_mode") == "recompose"
+        or (raw_page_heavily_lettered and not panel.get("redraw_layout_mode"))
+    )
     strict = kind == "crop" and panel.get("redraw_layout_mode") != "recompose"
     stretch = (src.width / src.height) / (image.width / image.height)
     mismatch = not illustrative and grad < 0.43 and luma < 0.80 and corr < (0.53 if strict else 0.24)
@@ -1236,13 +1329,76 @@ def _stroke_counts(ink: np.ndarray) -> np.ndarray:
     return (ink[:, 1:] & ~ink[:, :-1]).sum(axis=1) + ink[:, 0]
 
 
-def _lettering_score(gray: np.ndarray) -> tuple[float, str]:
-    """Seek repeated short strokes on bright paper, not arbitrary high-frequency texture."""
+def _bright_glyph_components(mask: np.ndarray) -> list[tuple[int, int, int, int, int]]:
+    """Fast scanline 4-connected components for small bright glyph strokes on dark backgrounds."""
+    rows, xs = np.nonzero(np.diff(np.pad(mask, ((0, 0), (1, 1))), axis=1))
+    if len(xs) > 24000:
+        return []
+    parent: list[int] = []
+    boxes: list[list[int]] = []
+
+    def root(i: int) -> int:
+        while i != parent[i]:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    last_y = -2
+    prev: list[tuple[int, int, int]] = []
+    current: list[tuple[int, int, int]] = []
+    for y, left, right in zip(rows[::2].tolist(), xs[::2].tolist(), xs[1::2].tolist()):
+        if y != last_y:
+            prev, current = current if y == last_y + 1 else [], []
+            last_y, cursor = y, 0
+        while cursor < len(prev) and prev[cursor][1] <= left:
+            cursor += 1
+        label = None
+        j = cursor
+        while j < len(prev) and prev[j][0] < right:
+            other = root(prev[j][2])
+            if label is None:
+                label = other
+            elif label != other:
+                parent[other] = label
+                a, b = boxes[label], boxes[other]
+                a[0], a[1], a[2] = min(a[0], b[0]), min(a[1], b[1]), max(a[2], b[2])
+                a[4] += b[4]
+            j += 1
+        if label is None:
+            label = len(parent)
+            parent.append(label)
+            boxes.append([left, y, right, y + 1, 0])
+        bb = boxes[label]
+        bb[0], bb[2], bb[3] = min(bb[0], left), max(bb[2], right), y + 1
+        bb[4] += right - left
+        current.append((left, right, label))
+    return [tuple(b) for i, b in enumerate(boxes) if parent[i] == i]
+
+
+def _lettering_score_detailed(
+    gray: np.ndarray,
+    rgb: np.ndarray | None = None,
+    *,
+    monochrome: bool = False,
+) -> tuple[float, str, list[float] | None]:
+    """Detect AI-baked text/bubbles/SFX across ALL 3 regimes and return `(score, clue, bbox_norm)`:
+      A) Enclosed light speech bubbles / caption boxes with repeated dense ink strokes.
+      B) Horizontal top/bottom dark-on-light baked text rows (rejecting B&W castle spires/hatching
+         that touch the inner third boundary or have sparse non-glyph ink density).
+      C) Razor-sharp white-on-dark baked katakana / SFX / dark caption boxes (`weiwei_moss/p2_4`,
+         `opm_v3/p2_1`), gated cleanly against glowing lamps & B&W black-hair highlights.
+    """
     h, w = gray.shape
     if min(h, w) < 20:
-        return 0.0, ""
-    best, clue = 0.0, ""
-    # Enclosed paper islands. Only count ink bracketed by paper in BOTH directions.
+        return 0.0, "", None
+    best, clue, best_bbox = 0.0, "", None
+
+    def _upd(sc: float, cl: str, bx: list[float]) -> None:
+        nonlocal best, clue, best_bbox
+        if sc > best:
+            best, clue, best_bbox = sc, cl, [round(max(0.0, min(1.0, v)), 4) for v in bx]
+
+    # Pass A: Enclosed paper islands (speech bubbles / caption boxes). Only count ink bracketed by paper in BOTH directions.
     for threshold in (232, 199):
         paper = gray >= threshold
         if paper.mean() < 0.003:
@@ -1272,58 +1428,196 @@ def _lettering_score(gray: np.ndarray) -> tuple[float, str]:
             compact = centered and area >= width * height * 0.54 and 0.09 <= patch.mean() <= 0.58
             bright = threshold == 232 and (region > 239).mean() >= 0.27
             if (compact or clipped) and runs >= 3 and (bright or (runs >= 7 and m.mean() >= 0.76)):
-                best, clue = max(best, min(0.99, 0.76 + runs / 100)), "浅色封闭区内有重复密集墨迹"
-    # Wide cover type or repeated rows of pseudo-characters on a light background.
-    for band in (gray[:h//3], gray[-h//3:]):
-        for part in (band, band[:, :w//3], band[:, -w//3:]):
+                _upd(min(0.99, 0.76 + runs / 100), "浅色封闭区内有重复密集墨迹", [x / w, y / h, r / w, b / h])
+
+    # Pass B: Wide cover type or repeated rows of dark-on-light pseudo-characters near top/bottom edges.
+    # Rejects B&W architecture/spires/hatching that bleed into the panel interior (`touches_inner`)
+    # or exhibit sparse thin non-glyph ink density (`block.mean() < 0.155`).
+    for bname, y0, y1 in (("top", 0, h // 3), ("bot", h - h // 3, h)):
+        band = gray[y0:y1]
+        band_h = band.shape[0]
+        for x0, x1 in ((0, w), (0, w // 3), (w - w // 3, w)):
+            part = band[:, x0:x1]
             ink = part < 140
             runs = _stroke_counts(ink)
             dense = (runs >= max(5, part.shape[1] // 45)) & ((part > 214).mean(1) > 0.46)
             for top, bottom in _spans(dense):
-                if bottom - top < max(6, h * 0.024):
+                bh = bottom - top
+                if bh < max(6, h * 0.024):
+                    continue
+                # Interior architecture/hatching continuing across the 1/3 interior cut is NOT an edge text band!
+                touches_inner = (bname == "top" and bottom >= band_h - 2) or (bname == "bot" and top <= 2)
+                if touches_inner:
                     continue
                 block = ink[top:bottom]
                 columns = block.any(0)
-                if columns.mean() < 0.25 or block.mean() < 0.055:
+                min_ink_fill = 0.18 if (bh > h * 0.08 or monochrome) else 0.155
+                if columns.mean() < 0.25 or block.mean() < min_ink_fill:
                     continue
                 if float((part[top:bottom] < 90).mean()) < 0.025:
                     continue
                 col_spans = _spans(columns)
+                # Require real multi-glyph column structure (rejects 1 giant solid building/collar slab + 1-2px noise flecks!)
+                big_spans = [e - s for s, e in col_spans if (e - s) >= 3]
+                if len(big_spans) < 2:
+                    continue
+                if max(big_spans) / float(max(1, sum(big_spans))) > 0.72:
+                    continue
+                cx0 = x0 + col_spans[0][0]
+                cx1 = x0 + col_spans[-1][1]
+                # Verify bright paper backdrop INSIDE the active ink cluster itself (not empty sky outside it!)
+                sub_cluster = part[top:bottom, col_spans[0][0]:col_spans[-1][1]]
+                if float((sub_cluster > 232).mean()) < 0.40:
+                    continue
+                # Real horizontal lettering sits isolated by at least one quiet bright margin above or below
+                top_strip = gray[max(0, y0 + top - 4):y0 + top, cx0:cx1]
+                bot_strip = gray[y0 + bottom:min(h, y0 + bottom + 4), cx0:cx1]
+                above_ink = float((top_strip < 140).mean()) if top_strip.size else 0.0
+                below_ink = float((bot_strip < 140).mean()) if bot_strip.size else 0.0
+                if min(above_ink, below_ink) > (0.15 if monochrome else 0.24):
+                    continue
                 if (len(col_spans) >= 3 and float(_stroke_counts(block.T).mean()) >= 0.85
                         and (part[top:bottom] > 232).mean() >= 0.44
-                        and (runs[top:bottom].mean() >= 12 or (len(col_spans) >= 5 and runs[top:bottom].mean() >= 8) or block.mean() >= 0.16)):
-                    best, clue = max(best, 0.90), "画面上下缘有成排高对比字形笔画"
-    return round(best, 3), clue
+                        and (runs[top:bottom].mean() >= 12 or (len(col_spans) >= 5 and runs[top:bottom].mean() >= 8) or block.mean() >= 0.18)):
+                    _upd(0.90, "画面上下缘有成排高对比字形笔画", [cx0 / w, (y0 + top) / h, cx1 / w, (y0 + bottom) / h])
+
+    # Pass C: Razor-sharp white-on-dark baked text / katakana SFX / dark caption boxes (`weiwei_moss/p2_4`, `opm_v3/p2_1`).
+    # Skipped on pure B&W monochrome manga where crisp white hair highlights inside black ink share identical geometry;
+    # requires clean sharp dark surround (rejects glowing lamps/windows/monitors with midtone bloom halos!).
+    is_color_panel = not monochrome
+    if rgb is not None and is_color_panel:
+        chroma = rgb.max(axis=2).astype(np.int16) - rgb.min(axis=2).astype(np.int16)
+        if float(chroma.mean()) < 5.0:
+            is_color_panel = False
+        bright = (gray >= 230) & (chroma <= 32)
+    else:
+        bright = gray >= 232
+    if is_color_panel and float((gray < 95).mean()) >= 0.08:
+        for bname, y0, y1 in (("top", 0, int(h * 0.36)), ("bot", int(h * 0.64), h)):
+            sub_b = bright[y0:y1]
+            sub_g = gray[y0:y1]
+            sh, sw = sub_g.shape
+            if sh < 12 or sw < 20 or float(sub_b.mean()) < 0.001:
+                continue
+            glyphs: list[tuple[int, int, int, int, int, int, int]] = []
+            for gx, gy, gr, gb, area in _bright_glyph_components(sub_b):
+                bw_c, bh_c = gr - gx, gb - gy
+                # Require legible glyph dimensions (rejects 6x6 raindrop/button/rubble specks!)
+                if not (max(8, int(h * 0.016)) <= bh_c <= h * 0.18 and 3 <= bw_c <= w * 0.16):
+                    continue
+                if not (18 <= area <= h * w * 0.03):
+                    continue
+                fill = area / float(bw_c * bh_c)
+                if not (0.10 <= fill <= 0.76):
+                    continue
+                rx0, ry0 = max(0, gx - 4), max(0, gy - 4)
+                rx1, ry1 = min(sw, gr + 4), min(sh, gb + 4)
+                patch_g = sub_g[ry0:ry1, rx0:rx1]
+                patch_b = sub_b[ry0:ry1, rx0:rx1]
+                ring = patch_g[~patch_b]
+                if ring.size < 16:
+                    continue
+                # Real white-on-dark text sits on a uniformly dark sky/box (`ring_med <= 62`, `ring_std <= 56`),
+                # unlike white water splashes / rubble / specular highlights on noisy textures (`ring_std ~ 65..86`).
+                if (
+                    float((ring < 95).mean()) >= 0.62
+                    and float(np.median(ring)) <= 62.0
+                    and float(np.std(ring)) <= 56.0
+                ):
+                    glyphs.append((gx, gy + y0, gr, gb + y0, bw_c, bh_c, area))
+            used = [False] * len(glyphs)
+            for i in range(len(glyphs)):
+                if used[i]:
+                    continue
+                cluster = [i]
+                used[i] = True
+                queue = [i]
+                while queue:
+                    ci = queue.pop()
+                    cx0, cy0, cx1, cy1, _, _, _ = glyphs[ci]
+                    ccx, ccy = (cx0 + cx1) * 0.5, (cy0 + cy1) * 0.5
+                    for j in range(len(glyphs)):
+                        if used[j]:
+                            continue
+                        gx0, gy0, gx1, gy1, _, _, _ = glyphs[j]
+                        gcx, gcy = (gx0 + gx1) * 0.5, (gy0 + gy1) * 0.5
+                        if abs(gcx - ccx) <= max(28.0, w * 0.14) and abs(gcy - ccy) <= max(22.0, h * 0.12):
+                            used[j] = True
+                            cluster.append(j)
+                            queue.append(j)
+                if len(cluster) >= 4:
+                    c_x0 = min(glyphs[k][0] for k in cluster)
+                    c_y0 = min(glyphs[k][1] for k in cluster)
+                    c_x1 = max(glyphs[k][2] for k in cluster)
+                    c_y1 = max(glyphs[k][3] for k in cluster)
+                    # Reject bright hair/object clusters continuing into the interior across the 36%/64% border
+                    if (bname == "top" and c_y1 >= y1 - 2) or (bname == "bot" and c_y0 <= y0 + 2):
+                        continue
+                    if (c_x1 - c_x0) >= max(36, w * 0.08):
+                        _upd(0.88, "暗背景上检测到高对比白色烤字或拟声词", [c_x0 / w, c_y0 / h, c_x1 / w, c_y1 / h])
+
+    return round(best, 3), clue, best_bbox
 
 
-def _corner_score(rgb: np.ndarray) -> tuple[float, str]:
-    """Require separated, thin strokes of one dominant primary, not a solid patch of colour."""
+def _lettering_score(gray: np.ndarray) -> tuple[float, str]:
+    """Backward-compatible wrapper returning `(score, clue)`."""
+    sc, cl, _bbox = _lettering_score_detailed(gray)
+    return sc, cl
+
+
+def _corner_score_detailed(rgb: np.ndarray) -> tuple[float, str, list[float] | None]:
+    """Require 2D-isolated, thin strokes of one dominant primary (rejecting continuous red sleeves/speedlines)."""
     h, w = rgb.shape[:2]
     if min(h, w) < 20:
-        return 0.0, ""
-    for y, v in ((0, "上"), (h - h//4, "下")):
-        for x, u in ((0, "左"), (w - w//3, "右")):
-            patch = rgb[y:y+h//4, x:x+w//3].astype(np.int16)
+        return 0.0, "", None
+    for y, v in ((0, "上"), (h - h // 4, "下")):
+        for x, u in ((0, "左"), (w - w // 3, "右")):
+            patch = rgb[y:y + h // 4, x:x + w // 3].astype(np.int16)
+            ph, pw = patch.shape[:2]
             for i in range(3):
                 channel = patch[..., i]
-                gap = channel - np.maximum(patch[..., (i+1) % 3], patch[..., (i+2) % 3])
+                gap = channel - np.maximum(patch[..., (i + 1) % 3], patch[..., (i + 2) % 3])
                 colored = (channel > 110) & (gap > 86) & (gap > 0.44 * channel)
                 if colored.sum() < 15 or ((gap[colored] >= 150).mean() < 0.28 and (gap[colored] > 0.8 * channel[colored]).mean() < 0.5):
                     continue
                 for top, bottom in _spans(colored.any(1)):
-                    # A saturated region continuing into the panel is typically scenery.
-                    if (y and top == 0) or (not y and bottom == len(colored)):
+                    # Reject saturated artwork continuing vertically OR horizontally into panel interior!
+                    if (y and top == 0) or (not y and bottom == ph):
                         continue
-                    block = colored[top:bottom]
-                    cols = np.flatnonzero(block.any(0))
-                    block = block[:, cols[0]:cols[-1]+1]
+                    block_row = colored[top:bottom]
+                    cols = np.flatnonzero(block_row.any(0))
+                    if len(cols) == 0:
+                        continue
+                    if (x == 0 and cols[-1] >= pw - 2) or (x > 0 and cols[0] <= 1):
+                        continue
+                    block = block_row[:, cols[0]:cols[-1] + 1]
                     bh, bw = block.shape
                     if not 4 <= bh <= h * 0.16 or bw < max(12, bh * 1.8) or not 0.06 < block.mean() < 0.62:
                         continue
+                    # Reject fiery/saturated action bursts where surrounding non-colored pixels are themselves vivid chroma!
+                    sub_rgb = patch[top:bottom, cols[0]:cols[-1] + 1]
+                    bg_px = sub_rgb[~block]
+                    if len(bg_px) >= 12:
+                        bg_sat = float(np.mean(bg_px.max(axis=1) - bg_px.min(axis=1)))
+                        bg_luma = float(np.mean(bg_px))
+                        if bg_sat > 42.0 and bg_luma > 60.0:
+                            continue
                     strokes = _stroke_counts(block)
                     if (strokes >= 4).sum() >= max(3, bh * 0.3) and block.sum() / strokes.sum() < max(5, bh * 0.28):
-                        return 0.94, u + v
-    return 0.0, ""
+                        bbox = [
+                            round(max(0.0, (x + int(cols[0]) - 4) / float(w)), 4),
+                            round(max(0.0, (y + int(top) - 4) / float(h)), 4),
+                            round(min(1.0, (x + int(cols[-1]) + 5) / float(w)), 4),
+                            round(min(1.0, (y + int(bottom) + 4) / float(h)), 4),
+                        ]
+                        return 0.94, u + v, bbox
+    return 0.0, "", None
+
+
+def _corner_score(rgb: np.ndarray) -> tuple[float, str]:
+    """Backward-compatible wrapper returning `(score, corner_label)`."""
+    sc, corner, _bbox = _corner_score_detailed(rgb)
+    return sc, corner
 
 
 def measure_panel_quality(
@@ -1343,15 +1637,17 @@ def measure_panel_quality(
     defects: list[dict[str, Any]] = []
 
     def record(code: str, keys: tuple[str, ...], detail: str, priority: str = "",
-               prompt: str = "", negative: str = "") -> None:
+               prompt: str = "", negative: str = "", bbox_norm: list[float] | None = None,
+               repair_strategy: str = "full_panel_rerender") -> None:
         checks.append({"code": code, "status": "fail" if priority else "pass", "detail": detail,
                        "metrics": {k: metrics[k] for k in keys}})
         if priority:
             defect = _normalize_defect({
                 "defect_type": code, "severity": "high", "description": detail,
-                "repair_strategy": "full_panel_rerender", "repair_prompt": prompt, "repair_negative": negative,
+                "bbox_norm": bbox_norm,
+                "repair_strategy": repair_strategy, "repair_prompt": prompt, "repair_negative": negative,
             })
-            defect.update(priority=priority, repair_action="full_rerender", negative_additions=negative)
+            defect.update(priority=priority, repair_action=("localized_inpaint" if repair_strategy == "localized_inpaint" else "full_rerender"), negative_additions=negative)
             defects.append(defect)
 
     result = {"metrics": metrics, "checks": checks, "defects": defects}
@@ -1405,16 +1701,26 @@ def measure_panel_quality(
             checks.append({"code": "source_structure_mismatch", "status": "skipped",
                            "detail": "缺少可配准的有效源图，请核对原页及裁切坐标。", "metrics": {"source_status": metrics["source_status"]}})
     if not composed_page:
-        score, clue = _lettering_score(gray)
+        score, clue, text_bbox = _lettering_score_detailed(gray, rgb, monochrome=mono)
         metrics["baked_text_score"] = score
+        metrics["baked_text_bbox_norm"] = text_bbox
+        # Route compact localized text clusters (<18% panel area) to localized_inpaint; larger to full rerender
+        t_area = (
+            max(0.0, text_bbox[2] - text_bbox[0]) * max(0.0, text_bbox[3] - text_bbox[1])
+            if text_bbox is not None
+            else 1.0
+        )
+        t_strat = "localized_inpaint" if (text_bbox is not None and 0.002 <= t_area <= 0.18) else "full_panel_rerender"
         record("ai_baked_text_or_bubble", ("baked_text_score",),
                clue + "，疑似烤字或伪气泡，请清除原生文字，改用独立排字层。" if score else "未检出成簇烤字或伪气泡。",
-               "P1" if score else "", "Unlettered clean illustration, continuous background behind the subject.", _TEXT_NEGATIVE)
-    score, corner = _corner_score(rgb)
-    metrics.update(watermark_score=score, watermark_corner=corner)
+               "P1" if score else "", "Unlettered clean illustration, continuous background behind the subject.", _TEXT_NEGATIVE,
+               bbox_norm=text_bbox, repair_strategy=t_strat)
+    score, corner, wm_bbox = _corner_score_detailed(rgb)
+    metrics.update(watermark_score=score, watermark_corner=corner, watermark_bbox_norm=wm_bbox)
     record("corner_watermark_artifact", ("watermark_score", "watermark_corner"),
            f"{corner}角检测到高饱和彩色笔画簇，疑似水印，请清除角标并补绘背景。" if score else "未检出边角彩字水印。",
-           "P1" if score else "", "Clean uninterrupted background to all four corners.", _TEXT_NEGATIVE)
+           "P1" if score else "", "Clean uninterrupted background to all four corners.", _TEXT_NEGATIVE,
+           bbox_norm=wm_bbox, repair_strategy=("localized_inpaint" if wm_bbox is not None else "full_panel_rerender"))
     return result
 
 
@@ -1478,11 +1784,21 @@ async def inspect_panel_visual_consistency(
     metrics: dict[str, Any] = {"deterministic_checks": {}}
     inspector_mode = "deterministic_full_scope"
 
-    img = load_qa_image(panel_path)
-    iw, ih = img.size if img is not None else (0, 0)
+    def artwork_version(path: Path) -> tuple[Path, int, int, int]:
+        info = path.stat()
+        return path, info.st_mtime_ns, info.st_size, info.st_ino
+
+    inspected_version = artwork_version(panel_path)
     page = next(pg for pg in manifest["pages"] if int(pg.get("page") or 1) == pg_num)
-    quality = measure_panel_quality(img, manifest=manifest, panel=pnl, page=page, pdir=pdir,
-                                    composed_page=panel_path.parent == pdir / "pages")
+
+    def measure_artwork():
+        image = load_qa_image(panel_path)
+        quality = measure_panel_quality(image, manifest=manifest, panel=pnl, page=page, pdir=pdir,
+                                        composed_page=panel_path.parent == pdir / "pages")
+        return image, quality
+
+    img, quality = await asyncio.to_thread(measure_artwork)
+    iw, ih = img.size if img is not None else (0, 0)
     metrics.update(quality["metrics"])
     checks = quality["checks"]
     for check in checks:
@@ -1893,11 +2209,15 @@ async def inspect_panel_visual_consistency(
                         )
                     )
 
-            # Male Gender Presentation Drift check (catches feminizing prompt leaks / square-jaw negative bugs like p2_3!)
+            # Male Gender Presentation Drift check (catches active feminizing prompt leaks on solo male panels!
+            # Only flags legacy `square jaw` negative strings when the active project has NO Style Lock gender shield,
+            # because `apply_unified_consistency_guards` strips them automatically at render time.)
             ch_entry = cmap_ss.get(cid)
             if ch_entry and is_male_character(ch_entry):
                 has_fem_leak = len(rubric) == 1 and bool(re.search(r"delicate\s+pointed\s+chin|stylized\s+anime\s+lips|glossy\s+pink\s+lips|rosy\s+blush", pnl_prompt_all, re.I))
-                has_neg_jaw_block = bool(re.search(r"\bsquare\s+jaw\b|\bblocky\s+chin\b", pnl_neg_all, re.I))
+                wb_sb = (load_workbench_meta(pdir).get("style_bible") or {}) if pdir.is_dir() else {}
+                gender_shield_active = bool(wb_sb.get("enforce_gender_shields", False)) and bool(wb_sb.get("master_style_anchor_path"))
+                has_neg_jaw_block = (not gender_shield_active) and bool(re.search(r"\bsquare\s+jaw\b|\bblocky\s+chin\b", pnl_neg_all, re.I))
                 if has_fem_leak or has_neg_jaw_block:
                     metrics["deterministic_checks"][f"gender_presentation_{cid}"] = {
                         "has_feminizing_prompt_leak": has_fem_leak,
@@ -1972,7 +2292,7 @@ async def inspect_panel_visual_consistency(
         prev_panel_path = resolve_project_asset(pdir, prev_pnl.get("image_path"), [pdir / "panels" / f"{prev_pid}.png"])
         raw_prev = load_qa_image(prev_panel_path) if prev_panel_path is not None else None
         if raw_prev is not None:
-            smet = measure_cross_panel_scene_drift(raw_prev, img)
+            smet = measure_cross_panel_scene_drift(raw_prev, img, monochrome=bool(metrics["monochrome_expected"]))
             metrics["deterministic_checks"][f"scene_continuity_{prev_pid}_to_{panel_id}"] = smet
             if smet["has_scene_drift"]:
                 loc_label = scene_rubric.get("location_name") or scene_rubric.get("location_id") or "同一场景"
@@ -2106,15 +2426,19 @@ async def inspect_panel_visual_consistency(
     if unverified:
         feedback += "未测维度建议人工抽检，包括" + "、".join(unverified) + "。"
 
+    persisted = False
     if persist_qa and not region_only:
-        pnl["qa_score"] = final_score
-        pnl["qa_feedback"] = feedback
-        _write_json(mpath, manifest)
-        try:
-            save_workbench_panel_params(
-                pdir,
-                panel_id,
-                {
+        def commit_qa() -> bool:
+            # A VLM call can take minutes. Only update the inspected artwork, never its stale book snapshot.
+            with get_project_io_lock(pdir.name):
+                latest = _read_json(mpath)
+                current = _find_panel_by_id(latest, panel_id) if latest else None
+                if not current:
+                    return False
+                art = resolve_project_asset(pdir, current.get("image_path"), [pdir / "panels" / f"{panel_id}.png"])
+                if not art or artwork_version(art) != inspected_version:
+                    return False
+                save_workbench_panel_params(pdir, panel_id, {
                     "qa_score": final_score,
                     "qa_feedback": feedback,
                     "qa_domain_scores": domain_scores,
@@ -2122,10 +2446,13 @@ async def inspect_panel_visual_consistency(
                     "qa_checks": checks,
                     "qa_unverified_dimensions": unverified,
                     "qa_metrics": {k: v for k, v in metrics.items() if k != "deterministic_checks"},
-                },
-            )
-        except Exception:
-            pass
+                })
+                return True
+
+        persisted = await asyncio.to_thread(commit_qa)
+        if not persisted:
+            passed = False
+            feedback = "质检期间分格已更换，旧结果未写入，请重新检查。"
 
     return {
         "project_id": project_id,
@@ -2133,6 +2460,7 @@ async def inspect_panel_visual_consistency(
         "page": pg_num,
         "audit_scope": audit_scope,
         "inspector_mode": inspector_mode,
+        "qa_persisted": persisted,
         "unverified_dimensions": unverified,
         "passed": passed,
         "score": final_score,
@@ -2163,6 +2491,7 @@ async def inspect_page_visual_consistency(
     panel_body_zones: dict[str, dict[str, dict[str, list[float]]]] | None = None,
     audit_scope: Literal["full", "face", "body", "scene"] = "full",
     persist_qa: bool = True,
+    style_audit: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Audit EVERY rendered panel on a page across all 4 visual domains (including cross-panel scene continuity!)."""
     pdir = _resolve_project_dir(projects_dir, project_id)
@@ -2195,6 +2524,62 @@ async def inspect_page_visual_consistency(
         for d in rep["defects"]:
             all_defects.append({"panel_id": pid, **d})
 
+    # Style Lock is a separate zero-VRAM audit, but its P0 drift must affect page health.
+    # Otherwise a page can report 100 while one panel is visibly rendered in another medium.
+    try:
+        from .style_lock import audit_project_style_coherence
+
+        eff_style_audit = (
+            style_audit
+            if isinstance(style_audit, dict)
+            else await asyncio.to_thread(audit_project_style_coherence, projects_dir, project_id)
+        )
+        by_id = {str(r.get("panel_id")): r for r in panel_reports}
+        for outlier in eff_style_audit.get("outliers") or []:
+            pid = str(outlier.get("panel_id") or "")
+            drift = float(outlier.get("drift_sigma") or 0.0)
+            flags = [str(f) for f in (outlier.get("flags") or [])]
+            if not pid or pid not in by_id or not (drift >= 2.8 or (outlier.get("severity") == "P0" and flags)):
+                continue
+            report = by_id[pid]
+            if any(d.get("defect_type") == "style_drift" for d in report.get("defects") or []):
+                continue
+            severity = "high" if drift >= 2.8 or outlier.get("severity") == "P0" else "medium"
+            defect = _normalize_defect(
+                {
+                    "domain": "artifact_hygiene",
+                    "defect_type": "style_drift",
+                    "severity": severity,
+                    "description": (
+                        f"画风离群，Style Lock 检测 drift_sigma={drift:.2f}（{', '.join(flags[:3]) or '风格指纹偏离'}）。"
+                        "该格出现写实度、平涂度或线稿完成度跳变，需按全书主画风重绘。"
+                    ),
+                    "repair_strategy": "full_panel_rerender",
+                    "repair_prompt": "Match the project's Master Style Anchor exactly with consistent 2D anime lineart, shading and color finish.",
+                    "repair_negative": "photorealistic, 3d render, realistic skin pores, mismatched rendering medium, rough sketch",
+                }
+            )
+            report.setdefault("defects", []).append(defect)
+            report["score"] = max(0, int(report.get("score") or 0) - (28 if severity == "high" else 15))
+            report["passed"] = False
+            report.setdefault("domain_scores", {})["artifact_hygiene"] = max(
+                0, int(report.get("domain_scores", {}).get("artifact_hygiene", 100)) - (28 if severity == "high" else 15)
+            )
+            report.setdefault("checks", []).append(
+                {
+                    "code": "style_drift",
+                    "status": "fail",
+                    "detail": defect["description"],
+                    "metrics": {"drift_sigma": drift, "flags": flags},
+                }
+            )
+            report["summary"] = f"{defect['description']} {report.get('summary') or ''}".strip()
+            all_defects.append({"panel_id": pid, **defect})
+    except (FileNotFoundError, OSError, ValueError, KeyError, TypeError):
+        # A style audit is supplementary. A missing style anchor or an unreadable optional
+        # asset must not prevent the regular page QA from returning its deterministic result.
+        pass
+
     avg_score = int(round(sum(r["score"] for r in panel_reports) / max(1, len(panel_reports))))
     domain_keys = ("face_head", "body_cybernetics", "costume_props", "scene_environment", "artifact_hygiene", "scene_lighting")
     agg_domain_scores: dict[str, int] = {}
@@ -2205,10 +2590,14 @@ async def inspect_page_visual_consistency(
             )
         else:
             agg_domain_scores[dk] = 0
-    passed = bool(panel_reports) and all(r["passed"] for r in panel_reports)
+    planned = len(pg_dict.get("panels") or [])
+    complete = planned > 0 and len(panel_reports) == planned
+    passed = complete and all(r["passed"] for r in panel_reports)
     unverified = _unverified_union(panel_reports)
     if not panel_reports:
         page_summary = f"第 {int(page)} 页暂无已绘制分格，完成生图后可一键运行全页四维质检。"
+    elif not complete:
+        page_summary = f"第 {int(page)} 页仅完成 {len(panel_reports)}/{planned} 格，已测均分 {avg_score} 分，仍有分格待绘制。"
     elif passed and not all_defects:
         page_summary = f"第 {int(page)} 页已测基础项通过（已检 {len(panel_reports)} 格，均分 {avg_score} 分）。"
     else:
@@ -2224,10 +2613,12 @@ async def inspect_page_visual_consistency(
         "unverified_dimensions": unverified,
         "audit_scope": audit_scope,
         "panels_audited": len(panel_reports),
+        "total_panels": planned,
+        "complete": complete,
         "passed": passed,
         "score": avg_score,
         "average_score": avg_score,
-        "health_level": _health_level_for_score(avg_score) if panel_reports else "pending",
+        "health_level": _health_level_for_score(avg_score) if complete else "pending",
         "checks": [{"panel_id": r["panel_id"], **c} for r in panel_reports for c in r["checks"]]
                   or [{"code": "rendered_panels", "status": "skipped", "detail": page_summary}],
         "domain_scores": agg_domain_scores,
@@ -2640,10 +3031,12 @@ async def inspect_project_visual_consistency(
     audit_scope: Literal["full", "face", "body", "scene"] = "full",
     persist_qa: bool = True,
     pages: list[int] | None = None,
+    style_audit: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Whole-Book 4-Domain Visual QA Overview across ALL rendered pages of a project.
 
     Powering the Full-Book Storyboard Filmstrip Wall & 1-click "Jump to Next Flagged Panel".
+    Caches a single `audit_project_style_coherence()` pass so multi-page books run in O(P) time.
     """
     pdir = _resolve_project_dir(projects_dir, project_id)
     manifest = _read_json(pdir / "manifest.json")
@@ -2653,6 +3046,15 @@ async def inspect_project_visual_consistency(
     raw_pages = sorted(manifest.get("pages") or [], key=lambda p: int(p.get("page") or 0))
     page_filter = {int(p) for p in pages} if pages else None
     domain_keys = ("face_head", "body_cybernetics", "costume_props", "scene_environment", "artifact_hygiene", "scene_lighting")
+
+    cached_style_audit: dict[str, Any] | None = style_audit
+    if cached_style_audit is None:
+        try:
+            from .style_lock import audit_project_style_coherence
+
+            cached_style_audit = await asyncio.to_thread(audit_project_style_coherence, projects_dir, project_id)
+        except (FileNotFoundError, OSError, ValueError, KeyError, TypeError):
+            cached_style_audit = None
 
     pages_out: list[dict[str, Any]] = []
     flagged_panels: list[dict[str, Any]] = []
@@ -2689,6 +3091,7 @@ async def inspect_project_visual_consistency(
                 vlm_config=vlm_config,
                 audit_scope=audit_scope,
                 persist_qa=persist_qa,
+                style_audit=cached_style_audit,
             )
             pg_score = int(pg_rep["score"])
             pg_domains = dict(pg_rep["domain_scores"])
@@ -2718,7 +3121,7 @@ async def inspect_project_visual_consistency(
                     "rendered_count": len(rendered_panels),
                     "score": pg_score,
                     "unverified_dimensions": pg_rep["unverified_dimensions"],
-                    "health_level": _health_level_for_score(pg_score),
+                    "health_level": pg_rep["health_level"],
                     "domain_scores": pg_domains,
                     "defects_count": int(pg_rep.get("total_defects") or 0),
                     "page_image_url": page_img_url,
@@ -2752,9 +3155,14 @@ async def inspect_project_visual_consistency(
         else:
             agg_domains[dk] = 0
 
-    passed = (len(flagged_panels) == 0) and avg_score >= 82
+    planned = sum(pg["panels_count"] for pg in pages_out)
+    rendered = sum(pg["rendered_count"] for pg in pages_out)
+    complete = bool(pages_out) and all(pg["rendered_count"] == pg["panels_count"] > 0 for pg in pages_out)
+    passed = complete and not flagged_panels and avg_score >= 82
     if not audited_scores:
         summary = f"全书共 {len(raw_pages)} 页，目前尚无已绘制分格，完成生图后即可运行全书四维视觉质检。"
+    elif not complete:
+        summary = f"所选页面仅完成 {rendered}/{planned} 格，已测均分 {avg_score} 分，{len(flagged_panels)} 格待精修。请补齐缺图后复检。"
     elif not flagged_panels:
         summary = f"全书已测基础项通过（已检查 {len(audited_scores)}/{len(raw_pages)} 页，全书均分 {avg_score} 分，0 格待精修）。"
     else:
@@ -2771,12 +3179,16 @@ async def inspect_project_visual_consistency(
         "audit_scope": audit_scope,
         "unverified_dimensions": unverified,
         "pages_audited": len(audited_scores),
+        "panels_audited": rendered,
+        "total_panels": planned,
+        "complete": complete,
+        "coverage": round(rendered / planned, 4) if planned else 0.0,
         "total_pages": len(raw_pages),
         "average_score": avg_score,
         "score": avg_score,
-        "health_level": _health_level_for_score(avg_score) if audited_scores else "pending",
+        "health_level": _health_level_for_score(avg_score) if complete else "pending",
         "checks": [{"code": "page_visual_consistency", "page": pg["page"],
-                    "status": ("skipped" if not pg["rendered_count"] else "fail" if pg["flagged_panel_ids"] else "pass"),
+                    "status": ("skipped" if not pg["rendered_count"] else "fail" if pg["flagged_panel_ids"] or pg["rendered_count"] < pg["panels_count"] else "pass"),
                     "metrics": {"rendered_count": pg["rendered_count"], "score": pg["score"]}} for pg in pages_out]
                   or [{"code": "rendered_pages", "status": "skipped", "detail": summary}],
         "passed": passed,
@@ -2934,4 +3346,616 @@ async def repair_page_defects(
         "results": results,
         "summary": summary,
         "elapsed_s": round(time.monotonic() - t0, 2),
+    }
+
+
+# ============================================================================
+# Unified Defect-to-Repair Evaluation & Auto-Healing Contracts (Phase 2)
+# ============================================================================
+
+def _route_panel_repair(
+    defects: list[dict[str, Any]],
+    *,
+    p0_flags: list[str],
+    p1_flags: list[str],
+    metrics: dict[str, Any],
+    anchor_path: str = "",
+    prev_panel_path: str = "",
+    is_redraw: bool = False,
+    monochrome: bool = False,
+) -> tuple[str, bool, dict[str, Any], dict[str, Any]]:
+    """Derive `(repair_route, polish_only_sufficient, prompt_patch, conditioning_overrides)` from panel defects."""
+    codes = {str(d.get("defect_type") or "") for d in defects} | set(p0_flags) | set(p1_flags)
+    pos_add: list[str] = []
+    neg_add: list[str] = []
+    inpaint_bbox: list[float] | None = None
+    denoise_delta = 0.0
+    rec_denoise: float | None = None
+    use_anchor = bool(anchor_path)
+    use_scene_chain = False
+    moss_commercial_redraw = False
+    force_mono = bool(monochrome and "monochrome_color_bleed" in codes)
+
+    for d in defects:
+        rp = str(d.get("repair_prompt") or "").strip()
+        rn = str(d.get("repair_negative") or "").strip()
+        if rp and rp not in pos_add:
+            pos_add.append(rp)
+        for tok in rn.split(","):
+            t = tok.strip()
+            if t and t not in neg_add:
+                neg_add.append(t)
+
+    if not codes:
+        return "none", False, {"positive_additions": [], "negative_additions": [], "strip_positive_regex": []}, {
+            "use_style_anchor": use_anchor,
+            "style_anchor_path": anchor_path,
+            "use_scene_chain": False,
+            "scene_chain_path": "",
+            "denoise_delta": 0.0,
+            "recommended_denoise": None,
+            "moss_commercial_redraw": False,
+            "seed_strategy": "keep",
+            "inpaint_bbox_norm": None,
+            "force_monochrome": False,
+        }
+
+    # Defects that require GPU regeneration (cannot be cured by 0-VRAM polish alone)
+    hard_regen_codes = {
+        "blank_or_low_entropy_panel",
+        "source_structure_mismatch",
+        "source_aspect_drift",
+        "foreground_translucency_bleed",
+        "translucency_bleed_risk",
+        "style_drift",
+        "style_realism_drift",
+        "airbrush_otome_drift",
+        "gender_presentation_drift",
+        "skin_tone_drift",
+    }
+
+    # Check if ONLY polish-curable tonal/color-bleed issues exist
+    hw = float(metrics.get("highlight_wash") or 0.0)
+    delta_lum = float(metrics.get("delta_luminance") or 0.0)
+    severe_wash = ("highlight_washout" in codes) and (hw > 0.34 or float(metrics.get("flat_cel") or 0.0) > 0.72)
+    severe_scene = ("scene_palette_drift" in codes) and (delta_lum >= 0.32)
+
+    if "blank_or_low_entropy_panel" in codes:
+        pos_add.append("complete detailed 2D anime manga scene with crisp contours and full background")
+        neg_add.extend(["blank panel", "empty white canvas", "solid color", "overexposed"])
+        route = "full_panel_rerender"
+        polish_only = False
+    elif "source_structure_mismatch" in codes:
+        denoise_delta = -0.10
+        rec_denoise = 0.62
+        pos_add.append("strictly preserve source layout, character silhouette, camera angle and object placement")
+        neg_add.extend(["unrelated subject", "changed composition", "hallucinated extra characters"])
+        route = "full_panel_rerender"
+        polish_only = False
+    elif ("ai_baked_text_or_bubble" in codes or "corner_watermark_artifact" in codes) and not (codes & hard_regen_codes) and not severe_wash:
+        # Prefer surgical localized inpaint when baked text / watermark is compact (<18% area) with an exact bbox
+        inpaint_def = next(
+            (
+                d for d in defects
+                if d.get("defect_type") in ("ai_baked_text_or_bubble", "corner_watermark_artifact")
+                and d.get("repair_strategy") == "localized_inpaint"
+                and isinstance(d.get("bbox_norm"), list)
+                and len(d["bbox_norm"]) == 4
+            ),
+            None,
+        )
+        neg_add.extend(["speech bubble", "katakana", "kanji", "japanese text", "caption box", "sound effect text", "watermark"])
+        if inpaint_def is not None:
+            inpaint_bbox = list(inpaint_def["bbox_norm"])
+            rec_denoise = 0.80
+            route = "localized_inpaint"
+        else:
+            moss_commercial_redraw = bool(is_redraw)
+            rec_denoise = 0.78 if is_redraw else None
+            route = "full_panel_rerender"
+        polish_only = False
+    elif (codes & hard_regen_codes) or severe_wash or severe_scene or ("ai_baked_text_or_bubble" in codes):
+        if severe_wash:
+            pos_add.append("balanced commercial tonal depth, rich shaded background, grounded ink blacks")
+            neg_add.extend(["uncolored white paper", "overexposed washout", "unfinished sketch"])
+        if severe_scene or "same_scene_lighting_jump" in codes:
+            use_scene_chain = bool(prev_panel_path)
+            pos_add.append("match exact ambient lighting, time of day, and background palette of previous same-scene panel")
+            neg_add.extend(["sudden lighting jump", "different time of day", "mismatched background lighting"])
+        if "ai_baked_text_or_bubble" in codes:
+            moss_commercial_redraw = bool(is_redraw)
+            neg_add.extend(["speech bubble", "katakana", "kanji", "caption box", "sound effect text", "watermark"])
+        route = "full_panel_rerender"
+        polish_only = False
+    else:
+        # Only mild highlight_washout (<=0.34), mild scene tone jump, monochrome_color_bleed, or minor P1 tone drift!
+        route = "polish_only"
+        polish_only = True
+
+    dedup_pos = list(dict.fromkeys(x for x in pos_add if x))
+    dedup_neg = list(dict.fromkeys(x for x in neg_add if x))
+    prompt_patch = {
+        "positive_additions": dedup_pos,
+        "negative_additions": dedup_neg,
+        "strip_positive_regex": [],
+    }
+    cond_overrides = {
+        "use_style_anchor": use_anchor,
+        "style_anchor_path": anchor_path,
+        "use_scene_chain": use_scene_chain,
+        "scene_chain_path": prev_panel_path if use_scene_chain else "",
+        "denoise_delta": round(denoise_delta, 3),
+        "recommended_denoise": rec_denoise,
+        "moss_commercial_redraw": moss_commercial_redraw,
+        "seed_strategy": "keep" if route == "polish_only" else "offset_new",
+        "inpaint_bbox_norm": inpaint_bbox,
+        "force_monochrome": force_mono,
+    }
+    return route, polish_only, prompt_patch, cond_overrides
+
+
+def evaluate_panel_candidate(
+    image: Image.Image,
+    *,
+    pdir: Path,
+    manifest: dict[str, Any],
+    page: dict[str, Any],
+    panel: dict[str, Any],
+    anchor_signature: dict[str, float] | None = None,
+    prev_panel_image: Image.Image | None = None,
+) -> dict[str, Any]:
+    """Pure 0-VRAM in-memory panel evaluator for zero-regression best-of-attempts auto-repair.
+
+    Evaluates a candidate `PIL.Image` BEFORE committing it to disk using the exact same
+    Visual QA + Style Lock formulas used by project audits.
+    """
+    from .style_lock import (
+        _FEATURE_FLOORS,
+        _fp_val,
+        compute_image_style_fingerprint,
+        is_male_character,
+        load_project_style_bible,
+        measure_foreground_translucency_bleed,
+    )
+
+    rgb_im = image.convert("RGB")
+    mono = expects_monochrome(manifest, panel, page)
+    quality = measure_panel_quality(rgb_im, manifest=manifest, page=page, panel=panel, pdir=pdir)
+    defects: list[dict[str, Any]] = [dict(d) for d in quality["defects"]]
+    metrics: dict[str, Any] = dict(quality["metrics"])
+
+    fp = compute_image_style_fingerprint(rgb_im) if not metrics.get("low_information") else {}
+    metrics.update(fp)
+
+    trans = (
+        measure_foreground_translucency_bleed(rgb_im)
+        if not metrics.get("low_information") and not mono
+        else {"translucency_score": 0.0, "has_translucency_bleed": False}
+    )
+    metrics["translucency_score"] = float(trans.get("translucency_score") or 0.0)
+
+    p0_flags: list[str] = [d["defect_type"] for d in defects if d.get("priority") == "P0"]
+    p1_flags: list[str] = [d["defect_type"] for d in defects if d.get("priority") != "P0"]
+
+    if trans.get("has_translucency_bleed"):
+        p0_flags.append("translucency_bleed_risk")
+        d_tr = _normalize_defect({
+            "domain": "artifact_hygiene",
+            "defect_type": "foreground_translucency_bleed",
+            "severity": "high",
+            "description": f"前景角色检测到逆光半透明/背景穿透风险（{trans['translucency_score']:.2f}）。",
+            "repair_strategy": "full_panel_rerender",
+            "repair_prompt": "100% solid opaque physical anime character with crisp dark outlines.",
+            "repair_negative": "translucent body, ghostly figure, background bleeding through hair",
+        })
+        d_tr["priority"] = "P0"
+        defects.append(d_tr)
+
+    # Compare against anchor_signature (or project style_bible signature)
+    eff_anchor_sig = anchor_signature
+    sb = load_project_style_bible(pdir, manifest) if pdir.is_dir() else {}
+    if not eff_anchor_sig and isinstance(sb.get("style_signature"), dict) and sb["style_signature"]:
+        eff_anchor_sig = sb["style_signature"]
+
+    drift_sigma = 0.0
+    if fp and eff_anchor_sig:
+        z_vals = []
+        for k, floor in _FEATURE_FLOORS.items():
+            a_val = _fp_val(eff_anchor_sig, k, _fp_val(fp, k))
+            p_val = _fp_val(fp, k, a_val)
+            z_k = (p_val - a_val) / max(floor, abs(a_val) * 0.22)
+            if k == "highlight_wash" and z_k > 1.2:
+                has_crisp_ink = _fp_val(fp, "ink_p95_norm") >= max(16.0, _fp_val(eff_anchor_sig, "ink_p95_norm", 20.0) * 0.78)
+                if mono or (has_crisp_ink and float(fp.get("highlight_wash", 0.0)) < 0.42):
+                    z_k *= 0.45
+            z_vals.append(z_k)
+        drift_sigma = round(float(np.sqrt(np.mean(np.square(z_vals)))), 2)
+
+        # Check style-specific flags relative to anchor
+        anc_air = _fp_val(eff_anchor_sig, "airbrush", fp["airbrush"])
+        anc_ink = _fp_val(eff_anchor_sig, "ink_p95_norm", fp["ink_p95_norm"])
+        anc_hw = _fp_val(eff_anchor_sig, "highlight_wash", 0.05)
+        if not mono and fp["airbrush"] > max(0.24, anc_air + 0.14) and (fp["ink_p95_norm"] < anc_ink * 0.84 or fp["flat_cel"] < _fp_val(eff_anchor_sig, "flat_cel", 0.5) - 0.14):
+            cmap = {str(c.get("id") or ""): c for c in (manifest.get("characters") or []) if isinstance(c, dict)}
+            has_male = any(is_male_character(cmap.get(str(cid))) for cid in (panel.get("character_ids") or []))
+            if has_male and (drift_sigma >= 1.40 or fp["ink_p95_norm"] < anc_ink * 0.78):
+                p0_flags.append("airbrush_otome_drift")
+            else:
+                p1_flags.append("airbrush_otome_drift")
+        if not mono and fp["highlight_wash"] > max(0.32, anc_hw + 0.18):
+            hw_crisp = fp["highlight_wash"] < 0.42 and fp["ink_p95_norm"] >= max(18.0, anc_ink * 0.80) and fp["ink_line_density"] >= 0.26
+            if not hw_crisp:
+                (p0_flags if fp["highlight_wash"] > 0.35 else p1_flags).append("highlight_washout")
+        if drift_sigma >= 1.95:
+            p0_flags.append("style_signature_drift")
+        elif drift_sigma >= 1.35 and not p0_flags and not p1_flags:
+            p1_flags.append("style_signature_drift")
+
+    # Cross-panel scene continuity when previous same-location image is supplied
+    if prev_panel_image is not None and not metrics.get("low_information"):
+        smet = measure_cross_panel_scene_drift(prev_panel_image, rgb_im, monochrome=mono)
+        metrics.update(smet)
+        if smet["has_scene_drift"]:
+            d_sc = _normalize_defect({
+                "domain": "scene_environment",
+                "defect_type": "scene_palette_drift",
+                "severity": "high",
+                "description": f"同场景相邻分格光影与色温跳变明显（亮度差 {smet['delta_luminance']:.2f}、色温差 {smet['delta_warmth']:.2f}）。",
+                "repair_strategy": "full_panel_rerender",
+                "repair_prompt": str(panel.get("scene_environment_lock") or ""),
+                "repair_negative": "different room, sudden time-of-day lighting jump, mismatched background palette",
+                "recommended_denoise": 0.82,
+            })
+            d_sc["priority"] = "P0" if smet["delta_luminance"] >= 0.36 else "P1"
+            defects.append(d_sc)
+            (p0_flags if d_sc["priority"] == "P0" else p1_flags).append("scene_palette_drift")
+
+    # Add style_drift VQA defect if drift_sigma >= 1.95 or P0 style flags exist (mirroring page QA!)
+    p0_flags = list(dict.fromkeys(p0_flags))
+    p1_flags = [f for f in dict.fromkeys(p1_flags) if f not in p0_flags]
+    if (drift_sigma >= 1.95 or any(f in ("airbrush_otome_drift", "style_signature_drift") for f in p0_flags)) and not any(
+        d.get("defect_type") == "style_drift" for d in defects
+    ):
+        d_st = _normalize_defect({
+            "domain": "artifact_hygiene",
+            "defect_type": "style_drift",
+            "severity": "high",
+            "description": f"候选图画风偏离锚点（drift_sigma={drift_sigma:.2f}）。",
+            "repair_strategy": "full_panel_rerender",
+            "repair_prompt": "Match the project's Master Style Anchor exactly with consistent 2D anime lineart, cel shading and color finish.",
+            "repair_negative": "photorealistic, 3d render, mismatched rendering medium, rough sketch",
+        })
+        d_st["priority"] = "P0"
+        defects.append(d_st)
+
+    # Compute exact deterministic VQA score matching `inspect_panel_visual_consistency`
+    penalty = sum(26 if d["severity"] == "high" else (14 if d["severity"] == "medium" else 5) for d in defects)
+    ceiling = 100
+    if metrics.get("source_status") in ("missing", "unreadable", "invalid_crop", "low_information"):
+        ceiling = min(ceiling, 88)
+    defect_codes = {d["defect_type"] for d in defects}
+    if "source_structure_mismatch" in defect_codes:
+        ceiling = min(ceiling, 48)
+    if "blank_or_low_entropy_panel" in defect_codes:
+        ceiling = 10
+    vqa_score = min(ceiling, max(0, 100 - penalty))
+    passed = (vqa_score >= 82) and not any(d["severity"] == "high" for d in defects) and not p0_flags
+
+    style_panel_score = max(0.0, min(100.0, 100.0 - max(0.0, drift_sigma - 0.50) * 28.0))
+    composite_score = round(
+        max(0.0, min(100.0, 0.60 * vqa_score + 0.40 * style_panel_score - 18.0 * len(p0_flags) - 6.0 * len(p1_flags))),
+        2,
+    )
+
+    is_redraw = str(manifest.get("mode") or "").lower() == "manga2manga" or bool(panel.get("redraw_source_path"))
+    anchor_rel = str(sb.get("master_style_anchor_path") or "")
+    repair_route, polish_only, prompt_patch, cond_overrides = _route_panel_repair(
+        defects,
+        p0_flags=p0_flags,
+        p1_flags=p1_flags,
+        metrics=metrics,
+        anchor_path=anchor_rel,
+        is_redraw=is_redraw,
+        monochrome=mono,
+    )
+    for d in defects:
+        d.setdefault("priority", "P0" if d.get("severity") == "high" else ("P1" if d.get("severity") == "medium" else "P2"))
+        d["conditioning_overrides"] = dict(cond_overrides)
+
+    return {
+        "vqa_score": int(vqa_score),
+        "passed": bool(passed),
+        "composite_score": composite_score,
+        "drift_sigma": drift_sigma,
+        "p0_flags": p0_flags,
+        "p1_flags": p1_flags,
+        "polish_only_sufficient": bool(polish_only),
+        "repair_route": repair_route,
+        "prompt_patch": prompt_patch,
+        "conditioning_overrides": cond_overrides,
+        "defects": defects,
+        "metrics": metrics,
+    }
+
+
+def diagnose_project_for_repair(
+    projects_dir: Path,
+    project_id: str,
+    *,
+    target_score: float = 90.0,
+) -> dict[str, Any]:
+    """Pure synchronous, O(P), 0-VRAM whole-project QA + Style Lock diagnostic & auto-repair planner.
+
+    Safe to call from synchronous tests, `asyncio.to_thread`, OR directly inside a running asyncio loop.
+    Returns exact structured per-panel repair plans for `job_manager._run_auto_quality_gate`.
+    """
+    from .style_lock import audit_project_style_coherence
+
+    pdir = _resolve_project_dir(projects_dir, project_id)
+    manifest = _read_json(pdir / "manifest.json")
+    if not isinstance(manifest, dict):
+        raise FileNotFoundError(f"manifest.json not found in {project_id}")
+
+    style_audit = audit_project_style_coherence(projects_dir, project_id)
+    style_score = float(style_audit.get("coherence_score") or 0.0)
+    anchor_path = str(style_audit.get("anchor_path") or "")
+    anchor_panel_id = Path(anchor_path).stem if anchor_path.startswith("panels/") else ""
+
+    outliers_by_id: dict[str, dict[str, Any]] = {
+        str(o.get("panel_id") or ""): o for o in (style_audit.get("outliers") or []) if o.get("panel_id")
+    }
+    is_redraw = str(manifest.get("mode") or "").lower() == "manga2manga"
+
+    pages_out: list[dict[str, Any]] = []
+    flagged_panels: list[dict[str, Any]] = []
+    panel_plans: list[dict[str, Any]] = []
+    page_scores: list[int] = []
+    total_planned = 0
+    total_rendered = 0
+    prev_diegetic_panel: dict[str, Any] | None = None
+    prev_diegetic_img: Image.Image | None = None
+    prev_diegetic_rel = ""
+
+    for pg in sorted(manifest.get("pages") or [], key=lambda x: int(x.get("page") or 0)):
+        pg_num = int(pg.get("page") or 1)
+        panels = sorted(pg.get("panels") or [], key=lambda x: int(x.get("index_in_page") or 0))
+        total_planned += len(panels)
+        pg_panel_scores: list[int] = []
+        pg_flagged_ids: list[str] = []
+
+        for pnl in panels:
+            pid = str(pnl.get("id") or "")
+            if not pid:
+                continue
+            art_p = resolve_project_asset(pdir, pnl.get("image_path"), [pdir / "panels" / f"{pid}.png"])
+            if art_p is None or not art_p.is_file():
+                continue
+            total_rendered += 1
+            im = load_qa_image(art_p)
+            mono = expects_monochrome(manifest, pnl, pg)
+            scene_rubric = build_scene_visual_rubric(manifest, pnl, prev_diegetic_panel)
+            use_prev_im = prev_diegetic_img if (scene_rubric.get("enforce_cross_panel_scene_match") and prev_diegetic_img is not None) else None
+
+            if im is None:
+                qual = measure_panel_quality(None, manifest=manifest, page=pg, panel=pnl, pdir=pdir)
+                defects = list(qual["defects"])
+                metrics = dict(qual["metrics"])
+                vqa_score = 0
+                drift_sigma = 0.0
+                intra_jump = 0.0
+                p0_flags = ["blank_or_low_entropy_panel"]
+                p1_flags: list[str] = []
+            else:
+                eval_res = evaluate_panel_candidate(
+                    im,
+                    pdir=pdir,
+                    manifest=manifest,
+                    page=pg,
+                    panel=pnl,
+                    anchor_signature=None,
+                    prev_panel_image=use_prev_im,
+                )
+                defects = list(eval_res["defects"])
+                metrics = dict(eval_res["metrics"])
+                vqa_score = int(eval_res["vqa_score"])
+                drift_sigma = float(eval_res["drift_sigma"])
+                p0_flags = list(eval_res["p0_flags"])
+                p1_flags = list(eval_res["p1_flags"])
+                intra_jump = 0.0
+
+            # Merge exact book-level Style Lock outlier verdict (matches `inspect_page_visual_consistency` 1:1!)
+            out_rec = outliers_by_id.get(pid)
+            if out_rec is not None:
+                drift_sigma = float(out_rec.get("drift_sigma") or drift_sigma)
+                intra_jump = float(out_rec.get("intra_page_jump") or 0.0)
+                o_flags = [str(f) for f in (out_rec.get("flags") or [])]
+                if out_rec.get("severity") == "P0":
+                    for f in o_flags:
+                        if f not in p0_flags:
+                            p0_flags.append(f)
+                    if (drift_sigma >= 2.8 or o_flags) and not any(d.get("defect_type") == "style_drift" for d in defects):
+                        d_st = _normalize_defect({
+                            "domain": "artifact_hygiene",
+                            "defect_type": "style_drift",
+                            "severity": "high",
+                            "description": f"画风离群，Style Lock 检测 drift_sigma={drift_sigma:.2f}（{', '.join(o_flags[:3]) or '风格指纹偏离'}）。",
+                            "repair_strategy": "full_panel_rerender",
+                            "repair_prompt": "Match the project's Master Style Anchor exactly with consistent 2D anime lineart, cel shading and color finish.",
+                            "repair_negative": "photorealistic, 3d render, mismatched rendering medium, rough sketch",
+                        })
+                        d_st["priority"] = "P0"
+                        defects.append(d_st)
+                        vqa_score = max(0, vqa_score - 28)
+                else:
+                    for f in o_flags:
+                        if f not in p0_flags and f not in p1_flags:
+                            p1_flags.append(f)
+
+            p0_flags = list(dict.fromkeys(p0_flags))
+            p1_flags = [f for f in dict.fromkeys(p1_flags) if f not in p0_flags]
+            pg_panel_scores.append(vqa_score)
+
+            needs_repair = bool(p0_flags or p1_flags or defects or vqa_score < target_score)
+            if needs_repair:
+                if vqa_score < 82 or defects or p0_flags:
+                    pg_flagged_ids.append(pid)
+                    flagged_panels.append({
+                        "page": pg_num,
+                        "panel_id": pid,
+                        "score": vqa_score,
+                        "defects_count": len(defects),
+                    })
+                route, polish_only, prompt_patch, cond_overrides = _route_panel_repair(
+                    defects,
+                    p0_flags=p0_flags,
+                    p1_flags=p1_flags,
+                    metrics=metrics,
+                    anchor_path=anchor_path,
+                    prev_panel_path=prev_diegetic_rel if scene_rubric.get("enforce_cross_panel_scene_match") else "",
+                    is_redraw=is_redraw or bool(pnl.get("redraw_source_path")),
+                    monochrome=mono,
+                )
+                prio = "P0" if p0_flags else ("P1" if (p1_flags or vqa_score < target_score) else "P2")
+                panel_plans.append({
+                    "panel_id": pid,
+                    "page": pg_num,
+                    "needs_repair": True,
+                    "priority": prio,
+                    "vqa_score": vqa_score,
+                    "drift_sigma": round(drift_sigma, 2),
+                    "intra_page_jump": round(intra_jump, 2),
+                    "repair_route": route,
+                    "polish_only_sufficient": bool(polish_only),
+                    "p0_flags": p0_flags,
+                    "p1_flags": p1_flags,
+                    "defects": defects,
+                    "prompt_patch": prompt_patch,
+                    "conditioning_overrides": cond_overrides,
+                    "acceptance_criteria": {
+                        "min_vqa_score": int(target_score),
+                        "max_drift_sigma": 1.35,
+                        "forbidden_defects": [
+                            "ai_baked_text_or_bubble",
+                            "highlight_washout",
+                            "source_structure_mismatch",
+                            "blank_or_low_entropy_panel",
+                            "corner_watermark_artifact",
+                        ],
+                    },
+                })
+
+            if not _is_non_diegetic_cutaway(pnl) and im is not None:
+                prev_diegetic_panel = pnl
+                prev_diegetic_img = im
+                try:
+                    prev_diegetic_rel = str(art_p.resolve().relative_to(pdir.resolve())).replace("\\", "/")
+                except Exception:
+                    prev_diegetic_rel = f"panels/{pid}.png"
+
+        if pg_panel_scores:
+            pg_avg = int(round(sum(pg_panel_scores) / len(pg_panel_scores)))
+            page_scores.append(pg_avg)
+            pages_out.append({
+                "page": pg_num,
+                "panels_count": len(panels),
+                "rendered_count": len(pg_panel_scores),
+                "score": pg_avg,
+                "flagged_panel_ids": pg_flagged_ids,
+            })
+
+    vqa_score_total = int(round(sum(page_scores) / len(page_scores))) if page_scores else 0
+    summary_sl = style_audit.get("summary") or {}
+    p0_count = int(summary_sl.get("p0_count") or 0)
+    p1_count = int(summary_sl.get("p1_count") or 0)
+    panel_plans.sort(
+        key=lambda x: (
+            0 if x["priority"] == "P0" else (1 if x["priority"] == "P1" else 2),
+            x["vqa_score"],
+            -x["drift_sigma"],
+            -x["intra_page_jump"],
+        )
+    )
+
+    # When VQA is already >= target_score and P0 == 0, but book Style Lock Coherence is still below
+    # `target_score` (e.g. Anima B&W `r4_final_menglong` at SL 88.9 with P1 `intra_page_style_jump`),
+    # promote the top P1 style-outlier panel(s) from `polish_only` -> `full_panel_rerender` so
+    # `job_manager._run_auto_quality_gate` actively heals Style Lock to 90+ instead of idling!
+    if style_score < target_score and panel_plans and not any(not p["polish_only_sufficient"] for p in panel_plans):
+        style_p1_codes = {"intra_page_style_jump", "style_signature_drift", "heavy_ink_outlier", "airbrush_otome_drift"}
+        style_cands = [
+            p for p in panel_plans
+            if (set(p.get("p1_flags") or []) & style_p1_codes)
+        ]
+        style_cands.sort(key=lambda x: (-(float(x["drift_sigma"]) + float(x["intra_page_jump"]) * 0.5), x["panel_id"]))
+        for p_plan in style_cands[:2]:
+            pg_obj = next((pg for pg in (manifest.get("pages") or []) if int(pg.get("page") or 0) == int(p_plan["page"])), None)
+            pnl_obj = next((pn for pn in ((pg_obj or {}).get("panels") or []) if str(pn.get("id") or "") == str(p_plan["panel_id"])), None)
+            is_mono_p = expects_monochrome(manifest, pnl_obj or {}, pg_obj)
+            p_plan["repair_route"] = "full_panel_rerender"
+            p_plan["polish_only_sufficient"] = False
+            pp = p_plan.setdefault("prompt_patch", {"positive_additions": [], "negative_additions": [], "strip_positive_regex": []})
+            pos_line = (
+                "consistent black ink lineart weight, matching screentone density and tonal contrast with sibling panels on the same page"
+                if is_mono_p
+                else "match the project Master Style Anchor 2D cel shading, lineart thickness and tonal harmony with sibling panels"
+            )
+            neg_toks = (
+                ["mismatched lineart thickness", "inconsistent screentone density", "sudden style jump"]
+                if is_mono_p
+                else ["mismatched rendering medium", "inconsistent shading style", "sudden style jump"]
+            )
+            if pos_line not in pp.setdefault("positive_additions", []):
+                pp["positive_additions"].append(pos_line)
+            for nt in neg_toks:
+                if nt not in pp.setdefault("negative_additions", []):
+                    pp["negative_additions"].append(nt)
+            co = p_plan.setdefault("conditioning_overrides", {})
+            co["seed_strategy"] = "offset_new"
+            if anchor_path:
+                co["use_style_anchor"] = True
+                co["style_anchor_path"] = anchor_path
+
+    ready = bool(
+        total_rendered > 0
+        and total_rendered == total_planned
+        and vqa_score_total >= target_score
+        and style_score >= target_score
+        and p0_count == 0
+        and not flagged_panels
+    )
+
+    rec_actions: list[str] = []
+    if not anchor_path:
+        rec_actions.append("pin_style_anchor")
+    if any(not p["polish_only_sufficient"] for p in panel_plans):
+        rec_actions.append("repair_panels")
+    if panel_plans or style_score < target_score:
+        rec_actions.append("commercial_polish")
+        rec_actions.append("recompose")
+
+    vqa_report = {
+        "project_id": project_id,
+        "score": vqa_score_total,
+        "average_score": vqa_score_total,
+        "passed": ready and not flagged_panels,
+        "panels_audited": total_rendered,
+        "total_panels": total_planned,
+        "flagged_panels_count": len(flagged_panels),
+        "flagged_panels": flagged_panels,
+        "pages": pages_out,
+    }
+    return {
+        "project_id": project_id,
+        "target_score": float(target_score),
+        "vqa_score": vqa_score_total,
+        "style_coherence_score": style_score,
+        "ready_for_release": ready,
+        "anchor_panel_id": anchor_panel_id,
+        "anchor_path": anchor_path,
+        "p0_count": p0_count,
+        "p1_count": p1_count,
+        "recommended_project_actions": rec_actions,
+        "panel_plans": panel_plans,
+        "vqa_report": vqa_report,
+        "style_audit": style_audit,
     }

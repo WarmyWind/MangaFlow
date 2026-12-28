@@ -27,15 +27,15 @@ from .lettering_export import (
 )
 
 _PROJECT_IO_LOCKS_GUARD = threading.Lock()
-_PROJECT_IO_LOCKS: dict[str, threading.Lock] = {}
+_PROJECT_IO_LOCKS: dict[str, threading.RLock] = {}
 
 
-def get_project_io_lock(project_id: str) -> threading.Lock:
+def get_project_io_lock(project_id: str) -> threading.RLock:
     """Return a per-project lock serializing image postprocess & PDF compose/export safely."""
     with _PROJECT_IO_LOCKS_GUARD:
         lock = _PROJECT_IO_LOCKS.get(project_id)
         if lock is None:
-            lock = threading.Lock()
+            lock = threading.RLock()
             _PROJECT_IO_LOCKS[project_id] = lock
         return lock
 
@@ -259,6 +259,13 @@ def save_workbench_panel_params(
     *,
     replace: bool = False,
 ) -> dict[str, Any]:
+    with get_project_io_lock(project_dir.name):
+        return _save_panel_params_locked(project_dir, panel_id, params, replace=replace)
+
+
+def _save_panel_params_locked(
+    project_dir: Path, panel_id: str, params: dict[str, Any], *, replace: bool,
+) -> dict[str, Any]:
     meta = load_workbench_meta(project_dir)
     panels = meta.setdefault("panels", {})
     prev = {} if replace else (panels.get(panel_id) or {})
@@ -283,6 +290,10 @@ def save_workbench_panel_params(
             for pnl in pg.get("panels") or []:
                 if pnl.get("id") != panel_id:
                     continue
+                for key in ("qa_score", "qa_feedback"):
+                    if key in params:
+                        pnl[key] = params[key]
+                        dirty = True
                 if "prompt_natural" in params and params["prompt_natural"] is not None:
                     pnl["prompt_natural"] = str(params["prompt_natural"])
                     dirty = True
@@ -833,6 +844,15 @@ def extract_panel_generation_params(
         "aspect_ratio": panel_data.get("aspect_ratio") or "1:1",
         "denoise": denoise,
         "redraw_mode": saved.get("redraw_mode") or panel_data.get("redraw_mode") or "auto",
+        "redraw_mode_id": str(m_meta.get("redraw_mode_id") or m_meta.get("redraw_mode") or ""),
+        "scene_environment_lock": str(
+            panel_data.get("scene_environment_lock")
+            or (
+                f"{loc.get('time_of_day', '')} {loc.get('lighting', '')}".strip()
+                if isinstance(loc, dict) and loc.get("lighting")
+                else ""
+            )
+        ),
         "prompt_natural": saved.get("prompt_natural") or active_extra.get("prompt_natural") or panel_data.get("prompt_natural") or active_v.get("prompt") or "",
         "prompt_danbooru": saved.get("prompt_danbooru") or active_extra.get("prompt_danbooru") or panel_data.get("prompt_danbooru") or active_v.get("prompt") or "",
         "negative_prompt": saved.get("negative_prompt") or active_extra.get("negative_prompt") or panel_data.get("negative_prompt") or "",
@@ -1797,27 +1817,23 @@ def compose_project_artifacts(projects_dir: Path, project_id: str) -> dict[str, 
     """Re-compose WYSIWYG pages (vertical CJK + kinsoku + directional tails), R2L PDF, and `*_desu.zip`."""
     pdir = _resolve_project_dir(projects_dir, project_id)
     from mangaflow.core.config import MangaFlowConfig
-    from mangaflow.pipeline.runner import MangaPipelineRunner
+    from mangaflow.postprocess.desu_bridge import export_desu_project
 
-    with get_project_io_lock(project_id):
-        # Snapshot active provider/model/arch BEFORE runner init so export NEVER clobbers ComfyUI metadata (QA-V2-R1-12)
-        raw_manifest = _read_json(pdir / "manifest.json") or {}
-        raw_meta = raw_manifest.get("metadata") if isinstance(raw_manifest.get("metadata"), dict) else {}
-        wb_defaults = load_workbench_meta(pdir).get("defaults") or {}
-        saved_provider = raw_meta.get("active_image_provider") or wb_defaults.get("provider")
-        saved_model = raw_meta.get("active_image_model") or wb_defaults.get("model")
-        saved_arch = raw_meta.get("active_comfy_architecture") or wb_defaults.get("architecture")
-
+    with get_project_io_lock(pdir.name):
         cfg = MangaFlowConfig()
-        runner = MangaPipelineRunner(cfg, pdir, create_dirs=False)
         manifest = load_normalized_manifest(pdir)
+        wb = load_workbench_meta(pdir)
+        defaults = wb.get("defaults") or {}
+        for key, source in (("active_image_provider", "provider"), ("active_image_model", "model"),
+                            ("active_comfy_architecture", "architecture")):
+            if not manifest.metadata.get(key) and defaults.get(source):
+                manifest.metadata[key] = defaults[source]
         # Heal any relocated panel image paths before composing
         for pg in manifest.pages:
             for pnl in pg.panels:
                 resolved = resolve_project_asset(pdir, pnl.image_path, [pdir / "panels" / f"{pnl.id}.png"])
                 if resolved is not None:
                     pnl.image_path = str(resolved)
-        runner.compose_and_export(manifest)
 
         # Render crisp WYSIWYG composed pages directly from canonical `scene/page_XX.json` (commercial CJK lettering & tails!)
         from .scene_store import load_page_scene
@@ -1841,22 +1857,32 @@ def compose_project_artifacts(projects_dir: Path, project_id: str) -> dict[str, 
             pg.composed_image_path = str(out_png)
             rendered_page_paths.append(out_png)
 
-        if rendered_page_paths:
-            pdf_target = (
-                Path(manifest.output_pdf)
-                if manifest.output_pdf
-                else (pages_dir / f"{project_id}.pdf")
+        if not rendered_page_paths:
+            raise ValueError("项目还没有页面，请先规划分镜。")
+        pdf_target = pages_dir / f"{pdir.name}.pdf"
+        export_pages_to_pdf(rendered_page_paths, pdf_target, style=style_dict, title=manifest.title,
+                            language=wb.get("active_language") or manifest.language)
+        manifest.output_pdf = str(pdf_target)
+        # Build the editable archive from the same final page previews, without a second compositor.
+        if cfg.desu.auto_export_project:
+            manifest.desu_project_zip = export_desu_project(
+                manifest, pdir / "export" / f"{pdir.name}_desu.zip", config=cfg,
+                embed_reference_sheets=cfg.desu.embed_reference_sheets,
             )
-            export_pages_to_pdf(rendered_page_paths, pdf_target)
-            manifest.output_pdf = str(pdf_target)
-
-        if saved_provider:
-            manifest.metadata["active_image_provider"] = str(saved_provider)
-        if saved_model:
-            manifest.metadata["active_image_model"] = str(saved_model)
-        if saved_arch:
-            manifest.metadata["active_comfy_architecture"] = str(saved_arch)
-        runner.save_manifest(manifest)
+        # Preserve extra scene/language fields absent from the engine's Pydantic model.
+        latest = _read_json(pdir / "manifest.json")
+        if not isinstance(latest, dict):
+            raise ValueError("合页时项目清单不可读，请恢复后重试。")
+        latest["output_pdf"] = manifest.output_pdf
+        latest["desu_project_zip"] = manifest.desu_project_zip
+        latest.setdefault("metadata", {}).update({k: v for k, v in manifest.metadata.items()
+                                                  if k.startswith("active_") and k not in (latest.get("metadata") or {})})
+        outputs = {pg.page: pg.composed_image_path for pg in manifest.pages}
+        for pg in latest.get("pages") or []:
+            number = int(pg.get("page") or 0)
+            if number in outputs:
+                pg["composed_image_path"] = outputs[number]
+        _write_json(pdir / "manifest.json", latest)
 
         desu_rel = None
         if manifest.desu_project_zip and Path(manifest.desu_project_zip).is_file():
@@ -1873,6 +1899,44 @@ def compose_project_artifacts(projects_dir: Path, project_id: str) -> dict[str, 
         }
 
 
+def inspect_publish_artwork(pdir: Path, manifest: dict[str, Any]) -> dict[str, Any]:
+    """Check for missing or undecodable panel files before producing a release."""
+    missing: list[str] = []
+    invalid: list[str] = []
+    empty: list[int] = []
+    total = 0
+    for page in manifest.get("pages") or []:
+        panels = page.get("panels") or []
+        if not panels:
+            empty.append(int(page.get("page") or 0))
+        for panel in panels:
+            total += 1
+            pid = str(panel.get("id") or "?")
+            path = resolve_project_asset(pdir, panel.get("image_path"), [pdir / "panels" / f"{pid}.png"])
+            if path is None:
+                missing.append(pid)
+                continue
+            try:
+                with Image.open(path) as image:
+                    image.load()
+            except (OSError, ValueError, Image.DecompressionBombError):
+                invalid.append(pid)
+    return {
+        "complete": bool(total) and not (empty or missing or invalid),
+        "total_panels": total, "rendered_panels": total - len(missing) - len(invalid),
+        "missing_panels": missing, "invalid_panels": invalid, "empty_pages": empty,
+    }
+
+
+class IncompleteArtwork(ValueError):
+    def __init__(self, report: dict[str, Any]):
+        self.report = report
+        ids = report["missing_panels"] + report["invalid_panels"]
+        items = ", ".join(ids[:8] + [f"第 {n} 页" for n in report["empty_pages"][:4]])
+        super().__init__(f"分格完成 {report['rendered_panels']}/{report['total_panels']}，"
+                         f"缺图或图片损坏（{items}）。请补齐后发布，或明确选择导出草稿。")
+
+
 def export_project_publishing_suite(
     projects_dir: Path,
     project_id: str,
@@ -1882,6 +1946,7 @@ def export_project_publishing_suite(
     webtoon_gutter: int = 36,
     webtoon_max_height: int = 16000,
     recompose: bool = True,
+    allow_draft: bool = False,
     language: str | None = None,
     aspect: str = "16:9",
     bgm_preset: str | None = None,
@@ -1914,14 +1979,23 @@ def export_project_publishing_suite(
             )
         req_formats = list(dict.fromkeys(raw_formats))
 
+    if not manifest.get("pages"):
+        raise ValueError("项目还没有页面，请先规划分镜。")
+    artwork = inspect_publish_artwork(pdir, manifest)
+    draft = not artwork["complete"]
+    if draft and not allow_draft:
+        raise IncompleteArtwork(artwork)
+
     wb_meta = load_workbench_meta(pdir)
     active_lang = str(wb_meta.get("active_language") or manifest.get("language") or "zh")
     if active_lang not in ("zh", "en", "ja", "ko"):
         active_lang = "zh"
     explicit_lang = normalize_lang_code(language) if (language and str(language).strip()) else None
     export_lang = explicit_lang or active_lang
-    use_localized_temp = explicit_lang is not None and explicit_lang != active_lang
-    file_suffix = f"_{export_lang}" if (explicit_lang is not None and explicit_lang != "zh") else ""
+    use_localized_temp = draft or export_lang != active_lang
+    file_suffix = f"_{export_lang}" if explicit_lang or export_lang != "zh" else ""
+    if draft:
+        file_suffix += "_draft"
 
     pages_dir = pdir / "pages"
     pages_dir.mkdir(parents=True, exist_ok=True)
@@ -1948,7 +2022,7 @@ def export_project_publishing_suite(
             for pg in pages_meta:
                 pg_num = int(pg.get("page") or 1)
                 scene = load_page_scene(projects_dir, project_id, pg_num, refresh_panels=True)
-                loc_scene = build_localized_scene_view(scene, export_lang, style)
+                loc_scene = build_localized_scene_view(scene, export_lang, style) if export_lang != active_lang else scene
                 loc_img = render_scene_page_image(pdir, pg, loc_scene, style, resolve_project_asset)
                 out_loc_png = tmp_lang_dir / f"page_{pg_num:02d}.png"
                 atomic_save_image(loc_img, out_loc_png, fmt="PNG")
@@ -1969,14 +2043,21 @@ def export_project_publishing_suite(
 
         pdf_path: Path | None = None
         pdf_url: str | None = None
-        if "pdf" in req_formats and file_suffix:
-            out_pdf = export_dir / f"{project_id}{file_suffix}.pdf"
-            pdf_path = export_pages_to_pdf(page_paths, out_pdf)
+        if "pdf" in req_formats:
+            if use_localized_temp:
+                pdf_path = export_pages_to_pdf(
+                    page_paths, export_dir / f"{project_id}{file_suffix}.pdf", style=style,
+                    title=str(fresh_manifest.get("title") or project_id), language=export_lang,
+                )
+            else:
+                pdf_path = pages_dir / f"{pdir.name}.pdf"
+                if file_suffix:
+                    edition = export_dir / f"{project_id}{file_suffix}.pdf"
+                    atomic_write_bytes(edition, pdf_path.read_bytes())
+                    pdf_path = edition
             pdf_url = _file_url_for(pdir, pdf_path)
-        else:
-            pdf_files = sorted(pages_dir.glob("*.pdf"))
-            pdf_path = pdf_files[0] if pdf_files else None
-            pdf_url = composed_res.get("pdf_url") or (_file_url_for(pdir, pdf_path) if pdf_path else None)
+            if not pdf_url:
+                raise ValueError("未生成所选语言的 PDF，请重新合页。")
 
         desu_zip = composed_res.get("desu_zip")
         zips = list(pdir.rglob("*_desu.zip"))
@@ -2060,6 +2141,8 @@ def export_project_publishing_suite(
         "language": export_lang,
         "pages": len(page_paths),
         "formats_exported": req_formats,
+        "draft": draft,
+        "artwork": artwork,
         "pdf_url": pdf_url,
         "pdf_path": str(pdf_path) if pdf_path else None,
         "webtoon_url": webtoon_urls[0] if webtoon_urls else None,
@@ -2670,7 +2753,12 @@ def _normalize_generation_defaults(raw: dict[str, Any], manifest: dict[str, Any]
             if raw.get("bg_dedetail_prompt") is not None
             else DEFAULT_BG_DEDETAIL_SETTINGS["bg_dedetail_prompt"]
         ),
-        "auto_visual_qa": bool(raw.get("auto_visual_qa", False)),
+        "auto_visual_qa": bool(raw.get("auto_visual_qa", True)),
+        "auto_quality_gate": bool(raw.get("auto_quality_gate", True)),
+        "max_repair_retries": max(
+            0,
+            min(3, int(raw.get("max_repair_retries") if raw.get("max_repair_retries") is not None else 2)),
+        ),
     }
 
 

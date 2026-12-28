@@ -165,6 +165,7 @@ interface RightInspectorProps {
   onOpenLocalizationModal?: (targetLang?: 'zh' | 'en' | 'ja' | 'ko') => void;
   onJumpToPagePanel?: (page: number, panelId: string) => void;
   onReloadCurrentPage?: () => Promise<void> | void;
+  onBatchSetBubbleOrientation?: (orientation: 'vertical' | 'horizontal') => void;
   onToast?: (msg: string, kind?: 'info' | 'success' | 'error') => void;
 }
 
@@ -336,6 +337,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
   onOpenLocalizationModal,
   onJumpToPagePanel,
   onReloadCurrentPage,
+  onBatchSetBubbleOrientation,
   onToast,
 }) => {
   const activePanel =
@@ -595,7 +597,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
             {
               id: 'pages',
               testId: 'inspector-tab-pages',
-              label: isEasy ? '页面角色' : '页面设定',
+              label: isEasy ? '页面与版式' : '页面设定',
               icon: <Layers className="w-3.5 h-3.5 shrink-0" />,
             },
           ]}
@@ -636,11 +638,13 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                           </option>
                         ))}
                       </select>
-                      <span className="text-[10.5px] font-mono text-studio-muted shrink-0">
-                        {draft.width}×{draft.height}
-                      </span>
+                      {!isEasy && (
+                        <span className="text-[10.5px] font-mono text-studio-muted shrink-0">
+                          {draft.width}×{draft.height}
+                        </span>
+                      )}
                     </div>
-                    {draft.beat_summary && (
+                    {draft.beat_summary && (!isEasy || /[\u4e00-\u9fff]/.test(draft.beat_summary)) && (
                       <p className="text-[10.5px] text-studio-muted truncate mt-1">{draft.beat_summary}</p>
                     )}
                     {styleBible && (
@@ -729,6 +733,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                     project={project}
                     activePanel={activePanel}
                     currentPage={currentPage}
+                    isEasy={isEasy}
                     styleBible={styleBible}
                     onStyleBibleChange={setStyleBible}
                     onJumpToPanel={(pg, pid) => {
@@ -1895,6 +1900,43 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                     <Sparkles className="w-3 h-3" />
                   )}
                   <span>应用到全项目并重排合页</span>
+                </button>
+              </div>
+            </div>
+
+            {/* Page-Wide Lettering Quick Actions (Vertical/Horizontal + Smart Face-Avoid Reletter) */}
+            <div className="rounded-xl bg-studio-surface/75 border border-studio-border p-2.5 space-y-2">
+              <div className="text-[11px] font-semibold text-studio-secondary">整页排版快捷操作</div>
+              <div className="grid grid-cols-3 gap-1.5">
+                <button
+                  type="button"
+                  data-testid="batch-bubbles-vertical-btn"
+                  disabled={!scene || !onBatchSetBubbleOrientation}
+                  onClick={() => onBatchSetBubbleOrientation && onBatchSetBubbleOrientation('vertical')}
+                  title="将当前页全部对白/旁白切换为日漫传统竖排"
+                  className="h-8 px-1.5 rounded-lg bg-studio-panel hover:bg-studio-hover border border-studio-border text-[11px] font-medium text-studio-text disabled:opacity-40 transition whitespace-nowrap"
+                >
+                  整页竖排
+                </button>
+                <button
+                  type="button"
+                  data-testid="batch-bubbles-horizontal-btn"
+                  disabled={!scene || !onBatchSetBubbleOrientation}
+                  onClick={() => onBatchSetBubbleOrientation && onBatchSetBubbleOrientation('horizontal')}
+                  title="将当前页全部对白/旁白切换为条漫横排"
+                  className="h-8 px-1.5 rounded-lg bg-studio-panel hover:bg-studio-hover border border-studio-border text-[11px] font-medium text-studio-text disabled:opacity-40 transition whitespace-nowrap"
+                >
+                  整页横排
+                </button>
+                <button
+                  type="button"
+                  data-testid="smart-reletter-quick-btn"
+                  disabled={!scene || isBusy}
+                  onClick={() => void onReletter()}
+                  title="一键避脸避主体智能重排当前页全部气泡"
+                  className="h-8 px-1.5 rounded-lg studio-soft-indigo-btn text-[11px] font-semibold disabled:opacity-40 transition whitespace-nowrap"
+                >
+                  避脸重排
                 </button>
               </div>
             </div>

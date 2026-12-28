@@ -81,6 +81,7 @@ interface TopBarProps {
   onOpenCommandPalette?: () => void;
   onOpenShortcuts: () => void;
   onToggleTheme: () => void;
+  onGoHome?: () => void;
   onRefreshBackends?: () => Promise<void> | void;
   onToast?: (msg: string, kind?: 'info' | 'success' | 'error') => void;
 }
@@ -114,6 +115,7 @@ export const TopBar: React.FC<TopBarProps> = ({
   onOpenCommandPalette,
   onOpenShortcuts,
   onToggleTheme,
+  onGoHome,
   onRefreshBackends,
   onToast,
 }) => {
@@ -291,7 +293,18 @@ export const TopBar: React.FC<TopBarProps> = ({
     <header className="h-12 min-h-[48px] shrink-0 flex items-center justify-between gap-1.5 px-2.5 xl:px-3 spatial-glass border-b border-studio-border z-[45]">
       {/* Left: Brand + Project Switcher + Easy/Pro Mode + Workspace Mode */}
       <div className="flex items-center gap-1.5 min-w-0">
-        <div className="flex items-center gap-2 shrink-0 pr-0.5">
+        <button
+          type="button"
+          data-testid="brand-launchpad-btn"
+          onClick={() => {
+            if (onGoHome) {
+              playGlassTick(1.06);
+              onGoHome();
+            }
+          }}
+          title={activeProject ? '返回 2100 启动台（工程总览）' : 'MangaFlowStudio 2100 启动台'}
+          className="flex items-center gap-2 shrink-0 pr-1 py-0.5 rounded-lg hover:bg-studio-surface/80 transition text-left cursor-pointer"
+        >
           <div className="w-7 h-7 rounded-lg bg-gradient-to-br from-indigo-500 to-violet-600 flex items-center justify-center shadow-sm">
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none">
               <rect x="3" y="3" width="8" height="7" rx="1.5" fill="white" />
@@ -305,10 +318,10 @@ export const TopBar: React.FC<TopBarProps> = ({
               MangaFlowStudio
             </span>
             <span className="text-[10px] text-studio-muted mt-0.5">
-              {isDesktop ? '桌面专业版' : daemon?.mode === 'desktop' ? '本地创作引擎' : 'AI 商业漫改工作台'}
+              {activeProject ? '点击返回启动台' : isDesktop ? '桌面专业版' : daemon?.mode === 'desktop' ? '本地创作引擎' : 'AI 商业漫改工作台'}
             </span>
           </div>
-        </div>
+        </button>
 
         <div className="h-5 w-px bg-studio-border shrink-0" />
 
@@ -500,11 +513,11 @@ export const TopBar: React.FC<TopBarProps> = ({
           type="button"
           data-testid="char-templates-btn"
           onClick={onOpenCharacterTemplates}
-          title="打开全局人设模板库（含抗漂移体检、参考图与跨项目一键复用）"
+          title="打开跨项目全局人设模板库（含抗漂移体检、参考图与跨项目一键复用）"
           className="h-8 px-2 rounded-md bg-studio-surface hover:bg-studio-hover border border-studio-border flex items-center gap-1 text-[11.5px] font-medium text-studio-secondary hover:text-studio-text whitespace-nowrap transition shrink-0"
         >
           <BookMarked className="w-3.5 h-3.5 studio-accent-text" />
-          <span className="hidden 2xl:inline">人设模板</span>
+          <span className="hidden 2xl:inline">模板库</span>
           <span className="2xl:hidden">模板</span>
         </button>
 

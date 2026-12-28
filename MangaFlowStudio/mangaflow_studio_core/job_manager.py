@@ -23,7 +23,11 @@ from .offline_planner import (
 )
 from .panel_ops import (
     _ensure_baseline_v1_archived,
+    _sparse_manga_source,
     bind_panel_source,
+    build_defect_repair_overrides,
+    composite_masked_inpaint,
+    crop_for_masked_inpaint,
     normalize_panel_output,
     pick_moss_panel_size,
     record_panel_render,
@@ -31,6 +35,7 @@ from .panel_ops import (
     run_comfyui_generation,
     run_external_api_generation,
 )
+from .pro_presets import resolve_comic_redraw_loras
 from .project_service import (
     DEFAULT_ANIMA_MODEL,
     DEFAULT_BG_DEDETAIL_SETTINGS,
@@ -89,6 +94,382 @@ def _bind_render_panel(
     )
 
 
+def _resolve_scene_environment_lock(manifest: Any, pnl: Any) -> str:
+    """Resolve continuous scene lighting/environment lock from panel or canonical LocationBible."""
+    explicit = str(getattr(pnl, "scene_environment_lock", "") or "").strip()
+    if explicit:
+        return explicit
+    loc_id = str(getattr(pnl, "location_id", "") or "").strip()
+    if not loc_id:
+        return ""
+    for loc in (getattr(manifest, "locations", None) or []):
+        if str(getattr(loc, "id", "") or "").strip() == loc_id:
+            parts = [
+                str(getattr(loc, "time_of_day", "") or "").strip(),
+                str(getattr(loc, "lighting", "") or "").strip(),
+            ]
+            lock = ", ".join(p for p in parts if p)
+            if not lock:
+                lock = str(getattr(loc, "architecture_and_props", "") or "").strip()[:120]
+            return lock
+    return ""
+
+
+def _safe_ensure_style_anchor(
+    projects_dir: Path,
+    project_id: str,
+    *,
+    prefer_low_cast: bool = True,
+    refresh_if_better: bool = False,
+) -> dict[str, Any]:
+    """Pin or refresh the project Master Style Anchor using the shared style_lock contract."""
+    from .style_lock import ensure_project_style_anchor
+
+    try:
+        return ensure_project_style_anchor(
+            projects_dir,
+            project_id,
+            prefer_low_cast=prefer_low_cast,
+            refresh_if_better=refresh_if_better,
+        )
+    except TypeError:
+        return ensure_project_style_anchor(projects_dir, project_id)
+
+
+def _safe_polish_project_panels(
+    projects_dir: Path,
+    project_id: str,
+    *,
+    pages: list[int] | None = None,
+    panel_ids: list[str] | None = None,
+    harmonize_strength: float | None = None,
+    revert: bool = False,
+    recompose: bool = False,
+) -> dict[str, Any]:
+    """Invoke shared zero-VRAM `commercial_polish.polish_project_panels` when installed."""
+    try:
+        from .commercial_polish import polish_project_panels
+    except Exception:
+        return {"ok": True, "panels_processed": 0, "actions": [], "skipped": []}
+    try:
+        return polish_project_panels(
+            projects_dir,
+            project_id,
+            pages=pages,
+            panel_ids=panel_ids,
+            harmonize_strength=harmonize_strength,
+            revert=revert,
+            recompose=recompose,
+        )
+    except TypeError:
+        return polish_project_panels(
+            projects_dir,
+            project_id,
+            pages=pages,
+            panel_ids=panel_ids,
+            harmonize_strength=harmonize_strength,
+            recompose=recompose,
+        )
+
+
+def _safe_evaluate_panel_candidate(
+    image: Image.Image,
+    *,
+    pdir: Path,
+    manifest: dict[str, Any],
+    page: dict[str, Any],
+    panel: dict[str, Any],
+    anchor_signature: dict[str, float] | None = None,
+    prev_panel_image: Image.Image | None = None,
+) -> dict[str, Any]:
+    """In-memory candidate scorer backed by shared `visual_qa_agent.evaluate_panel_candidate`."""
+    from . import visual_qa_agent as vqa
+
+    fn = getattr(vqa, "evaluate_panel_candidate", None)
+    if callable(fn):
+        return fn(
+            image,
+            pdir=pdir,
+            manifest=manifest,
+            page=page,
+            panel=panel,
+            anchor_signature=anchor_signature,
+            prev_panel_image=prev_panel_image,
+        )
+    # Lightweight deterministic fallback before peer lands `evaluate_panel_candidate`
+    mq = vqa.measure_panel_quality(image, manifest=manifest, panel=panel, page=page, pdir=pdir)
+    defects = list(mq.get("defects") or [])
+    p0_types = {
+        "ai_baked_text_or_bubble", "corner_watermark_artifact", "blank_or_low_entropy_panel",
+        "monochrome_color_bleed", "source_structure_mismatch", "clone_defect",
+    }
+    p0_flags = sorted({str(d.get("defect_type") or "") for d in defects if str(d.get("defect_type") or "") in p0_types})
+    p1_flags = sorted({str(d.get("defect_type") or "") for d in defects if str(d.get("defect_type") or "") not in p0_types})
+    score = float(mq.get("score") if mq.get("score") is not None else 100.0)
+    drift_sigma = 0.0
+    if anchor_signature:
+        try:
+            from .style_lock import compute_style_fingerprint, fingerprint_distance
+
+            fp = compute_style_fingerprint(image)
+            drift_sigma = float(fingerprint_distance(fp, anchor_signature))
+        except Exception:
+            drift_sigma = 0.0
+    return {
+        "vqa_score": score,
+        "passed": bool(score >= 85.0 and not p0_flags),
+        "composite_score": round(max(0.0, score - max(0.0, drift_sigma - 1.5) * 4.0), 2),
+        "drift_sigma": round(drift_sigma, 3),
+        "p0_flags": p0_flags,
+        "p1_flags": p1_flags,
+        "polish_only_sufficient": bool(not p0_flags and set(p1_flags).issubset({"highlight_washout", "style_drift"})),
+        "repair_route": "full_panel_rerender" if (p0_flags or score < 90.0) else ("polish_only" if p1_flags else "none"),
+        "defects": defects,
+        "metrics": mq.get("metrics") or {},
+    }
+
+
+def _safe_diagnose_project(
+    projects_dir: Path,
+    project_id: str,
+    *,
+    target_score: float = 90.0,
+) -> dict[str, Any]:
+    """Full-project 0-VRAM quality & style diagnosis backed by shared `visual_qa_agent.diagnose_project_for_repair`."""
+    from . import visual_qa_agent as vqa
+
+    fn = getattr(vqa, "diagnose_project_for_repair", None)
+    if callable(fn):
+        return fn(projects_dir, project_id, target_score=target_score)
+
+    # Fallback synthesis over existing deterministic project VQA + Style Lock audit
+    from .style_lock import audit_project_style_coherence
+
+    pdir = _resolve_project_dir(projects_dir, project_id)
+    manifest = _read_json(pdir / "manifest.json") or {}
+    style_audit = audit_project_style_coherence(projects_dir, project_id)
+    style_score = float(style_audit.get("coherence_score") if style_audit.get("coherence_score") is not None else 100.0)
+    style_by_pid = {
+        str(x.get("panel_id") or ""): x
+        for x in (style_audit.get("panels") or [])
+        if isinstance(x, dict)
+    }
+    anchor_sig = (style_audit.get("style_bible") or {}).get("style_signature")
+    plans: list[dict[str, Any]] = []
+    scores: list[float] = []
+    p0_total = 0
+    p1_total = 0
+    for pg in (manifest.get("pages") or []):
+        for pnl in (pg.get("panels") or []):
+            pid = str(pnl.get("id") or "")
+            img_p = resolve_project_asset(pdir, pnl.get("image_path"), [pdir / "panels" / f"{pid}.png"])
+            if img_p is None or not img_p.is_file():
+                continue
+            im = vqa.load_qa_image(img_p)
+            if im is None:
+                continue
+            ev = _safe_evaluate_panel_candidate(
+                im, pdir=pdir, manifest=manifest, page=pg, panel=pnl, anchor_signature=anchor_sig,
+            )
+            st_row = style_by_pid.get(pid) or {}
+            drift_s = float(st_row.get("drift_sigma") if st_row.get("drift_sigma") is not None else ev.get("drift_sigma") or 0.0)
+            ev["drift_sigma"] = drift_s
+            src_cmp = vqa._source_comparison(pdir, pg, pnl, im)
+            if src_cmp.get("source_mismatch"):
+                ev["p0_flags"] = sorted(set(ev.get("p0_flags") or []) | {"source_structure_mismatch"})
+                ev["defects"] = list(ev.get("defects") or []) + [{"defect_type": "source_structure_mismatch", "severity": "high"}]
+                ev["vqa_score"] = min(float(ev.get("vqa_score") or 100.0), 62.0)
+                ev["repair_route"] = "full_panel_rerender"
+            if drift_s >= 2.2:
+                ev["p1_flags"] = sorted(set(ev.get("p1_flags") or []) | {"style_drift"})
+            p0_total += len(ev.get("p0_flags") or [])
+            p1_total += len(ev.get("p1_flags") or [])
+            scores.append(float(ev.get("vqa_score") or 100.0))
+            plans.append({
+                "panel_id": pid,
+                "page": int(pg.get("page") or 1),
+                "vqa_score": float(ev.get("vqa_score") or 100.0),
+                "drift_sigma": drift_s,
+                "p0_flags": list(ev.get("p0_flags") or []),
+                "p1_flags": list(ev.get("p1_flags") or []),
+                "polish_only_sufficient": bool(ev.get("polish_only_sufficient")),
+                "repair_route": str(ev.get("repair_route") or "none"),
+                "defects": list(ev.get("defects") or []),
+                "metrics": {**(ev.get("metrics") or {}), **src_cmp},
+            })
+    avg_vqa = round(sum(scores) / len(scores), 2) if scores else 100.0
+    ready = bool(avg_vqa >= target_score and style_score >= target_score and p0_total == 0)
+    return {
+        "vqa_score": avg_vqa,
+        "style_coherence_score": style_score,
+        "ready_for_release": ready,
+        "anchor_panel_id": str(style_audit.get("anchor_panel_id") or ""),
+        "p0_count": p0_total,
+        "p1_count": p1_total,
+        "panel_plans": plans,
+        "vqa_report": {"average_score": avg_vqa, "panels_audited": len(scores)},
+        "style_audit": style_audit,
+    }
+
+
+def _candidate_rank(ev: dict[str, Any]) -> tuple[int, int, int, float, float]:
+    """Deterministic zero-regression rank key (higher is strictly better)."""
+    p0_n = len(ev.get("p0_flags") or [])
+    p1_n = len(ev.get("p1_flags") or [])
+    passed = 1 if bool(ev.get("passed")) else 0
+    comp = float(ev.get("composite_score") if ev.get("composite_score") is not None else ev.get("vqa_score") or 0.0)
+    drift = float(ev.get("drift_sigma") or 0.0)
+    return (-p0_n, passed, -p1_n, round(comp, 3), -round(drift, 3))
+
+
+def _is_strict_repair_improvement(
+    base_ev: dict[str, Any],
+    cand_ev: dict[str, Any],
+    *,
+    used_inpaint: bool = False,
+    target_defects: set[str] | None = None,
+    base_project_sl: float | None = None,
+    cand_project_sl: float | None = None,
+    base_page_jump: float | None = None,
+    cand_page_jump: float | None = None,
+) -> bool:
+    """Enforce zero-regression strict improvement before committing any quality-gate repair candidate.
+
+    Never commits on a score tie (`74 == 74`) or cosmetic drift jitter when defects remain unresolved.
+    When `vqa >= 90` and `p0 == 0` but project `style_coherence_score < 90.0`, accepts strict
+    style-coherence improvement (`cand_drift < base_drift - 0.15`, OR `cand_page_jump < base_page_jump - 0.15`,
+    OR `cand_project_sl > base_project_sl + 0.5`) without regressing VQA or P0.
+    """
+    base_p0 = len(base_ev.get("p0_flags") or [])
+    cand_p0 = len(cand_ev.get("p0_flags") or [])
+    base_vqa = float(base_ev.get("vqa_score") or 0.0)
+    cand_vqa = float(cand_ev.get("vqa_score") or 0.0)
+    base_passed = bool(base_ev.get("passed"))
+    cand_passed = bool(cand_ev.get("passed"))
+    base_drift = float(base_ev.get("drift_sigma") or 0.0)
+    cand_drift = float(cand_ev.get("drift_sigma") or 0.0)
+
+    # Strict non-regression invariants
+    if cand_p0 > base_p0:
+        return False
+    if cand_vqa < base_vqa:
+        return False
+    if base_passed and not cand_passed:
+        return False
+
+    def _high_defect_count(ev: dict[str, Any]) -> int:
+        return sum(
+            1
+            for d in (ev.get("defects") or [])
+            if isinstance(d, dict) and str(d.get("severity") or "").lower() == "high"
+        )
+
+    def _defect_types(ev: dict[str, Any]) -> set[str]:
+        out: set[str] = set()
+        for d in (ev.get("defects") or []):
+            if isinstance(d, dict):
+                dt = str(d.get("defect_type") or d.get("type") or "").strip().lower()
+                if dt:
+                    out.add(dt)
+        for f in (ev.get("p0_flags") or []) + (ev.get("p1_flags") or []):
+            if str(f).strip():
+                out.add(str(f).strip().lower())
+        return out
+
+    if used_inpaint:
+        # Localized inpaint MUST strictly raise VQA AND clear all targeted localized defects!
+        if cand_vqa <= base_vqa:
+            return False
+        if target_defects:
+            cand_types = _defect_types(cand_ev)
+            if target_defects & cand_types:
+                return False
+        return True
+
+    if cand_p0 < base_p0:
+        return True
+    if cand_vqa > base_vqa:
+        return True
+    base_high = _high_defect_count(base_ev)
+    cand_high = _high_defect_count(cand_ev)
+    if cand_vqa == base_vqa and cand_high < base_high and cand_drift < base_drift - 0.15:
+        return True
+    if cand_vqa == base_vqa and base_p0 == cand_p0 == 0:
+        if cand_project_sl is not None and base_project_sl is not None and cand_project_sl > base_project_sl + 0.5:
+            return True
+        if cand_drift < base_drift - 0.15:
+            return True
+        if base_page_jump is not None and cand_page_jump is not None and cand_page_jump < base_page_jump - 0.15:
+            return True
+    return False
+
+
+def _make_bbox_mask_bytes(img_size: tuple[int, int], bbox_norm: list[float], *, pad_frac: float = 0.04) -> bytes:
+    """Create a white-on-black PNG inpaint mask covering `bbox_norm` expanded by `pad_frac`."""
+    from PIL import ImageDraw
+
+    w, h = img_size
+    x0, y0, x1, y1 = [max(0.0, min(1.0, float(v))) for v in bbox_norm[:4]]
+    x0, x1 = min(x0, x1), max(x0, x1)
+    y0, y1 = min(y0, y1), max(y0, y1)
+    px0 = max(0, int(round((x0 - pad_frac) * w)))
+    py0 = max(0, int(round((y0 - pad_frac) * h)))
+    px1 = min(w, int(round((x1 + pad_frac) * w)))
+    py1 = min(h, int(round((y1 + pad_frac) * h)))
+    mask = Image.new("L", (w, h), 0)
+    ImageDraw.Draw(mask).rectangle((px0, py0, max(px0 + 4, px1), max(py0 + 4, py1)), fill=255)
+    buf = io.BytesIO()
+    mask.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def _is_faithful_sparse_redraw_panel(
+    work_dir: Path,
+    manifest_dict: dict[str, Any],
+    pnl_dict: dict[str, Any],
+    plan: dict[str, Any],
+) -> bool:
+    """Protect minimalist/white-space manga2manga panels whose sparse output faithfully reproduces a sparse source."""
+    if str(manifest_dict.get("mode") or "") != "manga2manga":
+        return False
+    dtypes = {
+        str(d.get("defect_type") or d.get("type") or "").strip().lower()
+        for d in (plan.get("defects") or [])
+        if isinstance(d, dict)
+    } | {str(f).strip().lower() for f in (plan.get("p0_flags") or [])} | {
+        str(f).strip().lower() for f in (plan.get("p1_flags") or [])
+    }
+    dtypes.discard("")
+    if not dtypes:
+        return False
+    allowed_sparse = {
+        "blank_or_low_entropy_panel",
+        "highlight_washout",
+        "translucency_bleed_risk",
+        "foreground_translucency_bleed",
+    }
+    if float(plan.get("drift_sigma") or 0.0) < 1.5:
+        allowed_sparse.add("style_drift")
+    if not dtypes.issubset(allowed_sparse):
+        return False
+    src_raw = pnl_dict.get("redraw_source_path") or pnl_dict.get("source_panel_path")
+    src_path = resolve_project_asset(work_dir, src_raw, [work_dir / "source_crops" / f"{pnl_dict.get('id')}.png"])
+    if src_path is None or not src_path.is_file() or not _sparse_manga_source(str(src_path)):
+        return False
+    metrics = plan.get("metrics") if isinstance(plan.get("metrics"), dict) else {}
+    src_corr = metrics.get("source_corr")
+    if src_corr is None:
+        pid = str(pnl_dict.get("id") or "")
+        ren_path = resolve_project_asset(work_dir, pnl_dict.get("image_path"), [work_dir / "panels" / f"{pid}.png"])
+        if ren_path is not None and ren_path.is_file():
+            try:
+                with Image.open(src_path) as sim, Image.open(ren_path) as rim:
+                    src_corr = compare_source_structure(sim.convert("RGB"), rim.convert("RGB"), pnl_dict).get("source_corr")
+            except Exception:
+                src_corr = None
+    return src_corr is not None and float(src_corr) >= 0.85
+
+
 class WorkbenchJobManager:
     """Tracks one-click manga generation jobs and streams live per-page progress over SSE."""
 
@@ -124,8 +505,20 @@ class WorkbenchJobManager:
             return png, seed
 
         original = await generate(params)
+        rm_id = str(params.get("redraw_mode_id") or "").lower().strip()
+        rm_val = str(params.get("redraw_mode") or "").lower().strip()
+        is_commercial_sketch_redraw = (
+            not bool(params.get("monochrome"))
+            and (rm_id == "webcomic_to_anime_color" or rm_val in ("remaster", "artist_style"))
+        )
         if not (moss and source and params.get("_moss_source_edit") and layout != "recompose"):
             return original
+
+        def _mean_chroma(png: bytes) -> float:
+            import numpy as np
+            with Image.open(io.BytesIO(png)) as im:
+                arr = np.asarray(im.convert("RGB"), dtype=np.float32)
+            return float(np.mean(arr.max(axis=2) - arr.min(axis=2)))
 
         def measure(png: bytes) -> dict[str, Any]:
             output = normalize_panel_output(png, params["monochrome"])
@@ -134,16 +527,27 @@ class WorkbenchJobManager:
 
         try:
             first = measure(original[0])
+            corr_threshold = 0.35 if is_commercial_sketch_redraw else 0.45
             if (first.get("source_status") != "compared" or not first.get("source_mismatch")
-                    or first["source_corr"] >= 0.45 or self.jobs[job_id].get("cancel_requested")):
+                    or first["source_corr"] >= corr_threshold or self.jobs[job_id].get("cancel_requested")):
                 return original
             score = first["source_corr"]
-            self._log(job_id, f"{pid} source_structure_mismatch，source_corr={score:.4f}，尝试一次 VAEEncode 重绘（denoise=0.72）")
-            retry = {**params, "seed": original[1], "denoise": 0.72, "_moss_structure_retry": True}
+            orig_chroma = _mean_chroma(original[0])
+            retry_denoise = 0.80 if is_commercial_sketch_redraw else 0.72
+            self._log(job_id, f"{pid} source_structure_mismatch，source_corr={score:.4f}，尝试一次 VAEEncode 重绘（denoise={retry_denoise:.2f}）")
+            retry = {**params, "seed": original[1], "denoise": retry_denoise, "_moss_structure_retry": True}
             candidate = await generate(retry)
             new_score = measure(candidate[0])["source_corr"]
-            improved = new_score > score
-            self._log(job_id, f"{pid} source_corr {score:.4f} → {new_score:.4f}，保留{'重试版' if improved else '首版'}")
+            cand_chroma = _mean_chroma(candidate[0])
+            major_structure_rescue = (score < 0.25 and new_score >= 0.50)
+            chroma_floor = 4.5 if major_structure_rescue else 12.0
+            grayscale_collapse = (not bool(params.get("monochrome"))) and cand_chroma < chroma_floor and orig_chroma >= 14.0
+            verbatim_copy = (not major_structure_rescue) and new_score > 0.975 and orig_chroma >= 14.0 and cand_chroma < orig_chroma * 0.5
+            improved = (new_score > score) and not grayscale_collapse and not verbatim_copy
+            self._log(
+                job_id,
+                f"{pid} source_corr {score:.4f} → {new_score:.4f} (chroma {orig_chroma:.1f}→{cand_chroma:.1f})，保留{'重试版' if improved else '首版'}",
+            )
             if improved:
                 params["denoise"] = retry["denoise"]
                 return candidate
@@ -153,6 +557,20 @@ class WorkbenchJobManager:
 
     def shutdown(self) -> None:
         self.vram_scheduler.cancel()
+
+    def _track_task(self, job_id: str, task: asyncio.Task[Any]) -> None:
+        self._tasks[job_id] = task
+
+        def finished(_task: asyncio.Task[Any]) -> None:
+            self._tasks.pop(job_id, None)
+            # Keep recent job snapshots for reconnects. Never evict an active job or SSE stream.
+            ended = [key for key, job in self.jobs.items()
+                     if job["status"] != "running" and key not in self._tasks]
+            for key in ended[:-100]:
+                if not self._subscribers.get(key):
+                    self.jobs.pop(key, None)
+
+        task.add_done_callback(finished)
 
     def _has_active_comfy_jobs(self) -> bool:
         return any(
@@ -177,6 +595,8 @@ class WorkbenchJobManager:
         subs = self._subscribers.get(job_id)
         if subs and q in subs:
             subs.remove(q)
+            if not subs:
+                self._subscribers.pop(job_id, None)
 
     def _emit(self, job_id: str, event_type: str, data: dict[str, Any]) -> None:
         job = self.jobs.get(job_id)
@@ -216,7 +636,7 @@ class WorkbenchJobManager:
 
     def cancel_job(self, job_id: str) -> bool:
         job = self.jobs.get(job_id)
-        if not job:
+        if not job or job.get("status") != "running":
             return False
         job["cancel_requested"] = True
         task = self._tasks.get(job_id)
@@ -273,7 +693,7 @@ class WorkbenchJobManager:
         }
         self.jobs[job_id] = job
         self._emit(job_id, "job_started", {"job_id": job_id, "project_id": project_id, "title": title, "mode": mode})
-        self._tasks[job_id] = asyncio.create_task(self._run_pipeline(job_id, session, payload, work_dir))
+        self._track_task(job_id, asyncio.create_task(self._run_pipeline(job_id, session, payload, work_dir)))
         return job
 
     def _init_pages_snapshot(self, job_id: str, manifest: Any) -> None:
@@ -453,7 +873,11 @@ class WorkbenchJobManager:
                         clean.write_bytes(clean_redraw_source(crop))
                         panel.redraw_source_path = str(clean)
                         bindings[panel.id] = {"raw_panel_path": str(crop), "source_panel_path": str(clean)}
-                planned.metadata.update(source_panels=bindings, redraw_mode=payload.get("redraw_mode", eff_rm))
+                planned.metadata.update(
+                    source_panels=bindings,
+                    redraw_mode=payload.get("redraw_mode", eff_rm),
+                    redraw_mode_id=(cur_rm.get("id") if cur_rm else str(payload.get("redraw_mode") or "")),
+                )
                 compile_studio_panels(planned, planned.pages)
                 return planned
             except Exception as exc:
@@ -550,6 +974,21 @@ class WorkbenchJobManager:
             provider = job["provider"]
             architecture = str(payload.get("architecture") or ("anima" if provider == "comfyui" else provider))
             is_moss = architecture == "moss_image"
+            redraw_mode_id = str(
+                (manifest.metadata or {}).get("redraw_mode_id")
+                or (manifest.metadata or {}).get("redraw_mode")
+                or payload.get("redraw_mode")
+                or ""
+            ).strip()
+            init_loras = list(payload.get("loras") or [])
+            if not init_loras and job["mode"] == "manga2manga" and is_moss:
+                init_loras = resolve_comic_redraw_loras(redraw_mode_id, architecture=architecture)
+            auto_visual_qa = bool(payload.get("auto_visual_qa", True))
+            auto_quality_gate = bool(payload.get("auto_quality_gate", True))
+            max_repair_retries = max(
+                0,
+                min(4, int(payload["max_repair_retries"] if payload.get("max_repair_retries") is not None else 2)),
+            )
             gen_defaults = {
                 "provider": provider,
                 "model": str(
@@ -565,7 +1004,7 @@ class WorkbenchJobManager:
                 "clip_device": str(payload.get("clip_device") or "default"),
                 "vae_name": str(payload.get("vae_name") or ("flux2-vae.safetensors" if is_moss else "qwen_image_vae.safetensors")),
                 "vae_tiled": bool(payload.get("vae_tiled", False)),
-                "loras": payload.get("loras") or [],
+                "loras": init_loras,
                 "steps": int(payload.get("steps") or (36 if is_moss else 28)),
                 "cfg": float(payload.get("cfg") or (3.0 if is_moss else 4.5)),
                 "sampler_name": str(payload.get("sampler_name") or ("euler" if is_moss else "er_sde")),
@@ -593,9 +1032,10 @@ class WorkbenchJobManager:
                 "protocol": str(payload.get("protocol") or "interactions"),
                 "image_size": str(payload.get("image_size") or "2K"),
                 "style_overrides": style_overrides,
-                "auto_visual_qa": bool(payload.get("auto_visual_qa", False)),
+                "auto_visual_qa": auto_visual_qa,
+                "auto_quality_gate": auto_quality_gate,
+                "max_repair_retries": max_repair_retries,
             }
-            auto_visual_qa = bool(payload.get("auto_visual_qa", False))
             qa_scores_run: list[dict[str, Any]] = []
             src_path_str = str(payload.get("source_path") or "").strip()
             init_cursor = len(manifest.source_story or "") if not src_path_str else min(len(manifest.source_story or ""), int(payload.get("max_chars") or 3000))
@@ -603,6 +1043,14 @@ class WorkbenchJobManager:
                 work_dir / "workbench_meta.json",
                 {
                     "defaults": gen_defaults,
+                    "style_bible": {
+                        "enable_style_anchor_ref": True,
+                        "style_anchor_size": 512,
+                        "enable_scene_chain_ref": True,
+                        "scene_chain_size": 384,
+                        "strict_style_lock": True,
+                        "locked_loras": list(init_loras),
+                    },
                     "script": {
                         "source_path": src_path_str,
                         "cursor_char_offset": init_cursor,
@@ -695,8 +1143,12 @@ class WorkbenchJobManager:
                         "moss_json_prompt": moss_json_prompt,
                         "negative_prompt": pnl.negative_prompt,
                         "redraw_mode": pnl.redraw_mode.value,
+                        "redraw_mode_id": redraw_mode_id,
+                        "scene_environment_lock": _resolve_scene_environment_lock(manifest, pnl),
+                        "beat_summary": str(getattr(pnl, "beat_summary", "") or ""),
                         "mode": "t2i",
                         "references": panel_refs,
+                        "character_ids": list(getattr(pnl, "character_ids", None) or []),
                         "characters_meta": panel_chars_meta,
                         "style_bible": sb_live,
                         "api_key": str(payload.get("api_key") or ""),
@@ -722,6 +1174,7 @@ class WorkbenchJobManager:
                             session,
                             panel_params,
                             source_image_bytes=src_bytes,
+                            reference_paths=[r["path"] for r in panel_refs if r.get("path")],
                         )
                     else:
                         raw_png, actual_seed = await self._render_comfy_panel(
@@ -744,6 +1197,23 @@ class WorkbenchJobManager:
                         model=gen_defaults["model"],
                         seed=actual_seed,
                     )
+
+                    # Automatic Style Lock Anchor Pinning immediately after Panel 1 so Panel 2..N
+                    # automatically inherit the 512px Master Style Anchor without manual intervention!
+                    if pg_idx == 0 and pnl_idx == 0:
+                        try:
+                            (work_dir / "manifest.json").write_text(manifest.model_dump_json(indent=2), encoding="utf-8")
+                            anc_res = await asyncio.to_thread(
+                                _safe_ensure_style_anchor,
+                                self.projects_dir,
+                                job["project_id"],
+                                prefer_low_cast=True,
+                                refresh_if_better=False,
+                            )
+                            anc_pid = str(anc_res.get("anchor_panel_id") or pnl.id)
+                            self._log(job_id, f"已自动锁定首格画风锚点：{anc_pid}（后续分格自动注入 512px Style Anchor）")
+                        except Exception as anc_exc:
+                            self._log(job_id, f"提示：首格画风锚点锁定跳过：{anc_exc}")
 
                     pnl_snap["status"] = "done"
                     pnl_snap["pct"] = 100
@@ -785,12 +1255,39 @@ class WorkbenchJobManager:
                 page_snap["progress_pct"] = 100
                 self._emit(job_id, "page_completed", {"page": page_snap, "overall_pct": job["overall_pct"]})
 
+                # After Page 1 completes, refresh Master Style Anchor if Page 1 has an even cleaner low-cast hero panel
+                if pg_idx == 0 and len(ordered_panels) > 1:
+                    try:
+                        (work_dir / "manifest.json").write_text(manifest.model_dump_json(indent=2), encoding="utf-8")
+                        anc_res = await asyncio.to_thread(
+                            _safe_ensure_style_anchor,
+                            self.projects_dir,
+                            job["project_id"],
+                            prefer_low_cast=True,
+                            refresh_if_better=True,
+                        )
+                        if anc_res.get("anchor_panel_id"):
+                            self._log(job_id, f"第 1 页画风锚点复核完成：{anc_res['anchor_panel_id']}")
+                    except Exception:
+                        pass
+
             if qa_scores_run:
                 job["qa_summary"] = {
                     "average_score": int(round(sum(x["score"] for x in qa_scores_run) / len(qa_scores_run))),
                     "panels_audited": len(qa_scores_run),
                     "flagged_panels": [x["panel_id"] for x in qa_scores_run if not x["passed"]],
                 }
+            (work_dir / "manifest.json").write_text(manifest.model_dump_json(indent=2), encoding="utf-8")
+            if auto_quality_gate and not job["cancel_requested"]:
+                await self._run_auto_quality_gate(
+                    job_id,
+                    session,
+                    work_dir,
+                    manifest,
+                    sorted(manifest.pages, key=lambda x: x.page),
+                    payload,
+                    gen_defaults,
+                )
             await self._finalize_compose(job_id, work_dir)
         except asyncio.CancelledError:
             job["status"] = "cancelled"
@@ -805,6 +1302,729 @@ class WorkbenchJobManager:
         finally:
             if job.get("provider") == "comfyui":
                 self._schedule_vram_release_if_idle(session, str(payload.get("comfy_url") or self.comfy_url))
+
+    async def _run_auto_quality_gate(
+        self,
+        job_id: str,
+        session: aiohttp.ClientSession,
+        work_dir: Path,
+        manifest: Any,
+        target_page_objs: list[Any],
+        payload: dict[str, Any],
+        eff_defaults: dict[str, Any],
+        *,
+        allow_anchor_refresh: bool = True,
+    ) -> dict[str, Any]:
+        """Bounded, zero-regression Automatic Self-Healing Quality Gate (Style Lock + Visual QA + Polish + Targeted Repair)."""
+        job = self.jobs[job_id]
+        project_id = job["project_id"]
+        provider = coerce_provider_id(eff_defaults.get("provider"), eff_defaults)
+        architecture = str(eff_defaults.get("architecture") or ("anima" if provider == "comfyui" else provider)).lower()
+        comfy_url = str(payload.get("comfy_url") or self.comfy_url)
+        target_score = float(
+            payload.get("quality_gate_target_score")
+            or eff_defaults.get("quality_gate_target_score")
+            or 90.0
+        )
+        max_repair_retries = max(
+            0,
+            min(
+                4,
+                int(
+                    payload["max_repair_retries"]
+                    if payload.get("max_repair_retries") is not None
+                    else eff_defaults.get("max_repair_retries", 2)
+                ),
+            ),
+        )
+        max_total_repairs = max(
+            0,
+            min(
+                16,
+                int(
+                    payload["max_total_repairs"]
+                    if payload.get("max_total_repairs") is not None
+                    else eff_defaults.get("max_total_repairs", 6)
+                ),
+            ),
+        )
+        target_panel_ids = {pnl.id for pg in target_page_objs for pnl in (pg.panels or [])}
+        panels_dir = work_dir / "panels"
+        redraw_mode_id = str(
+            (manifest.metadata or {}).get("redraw_mode_id")
+            or (manifest.metadata or {}).get("redraw_mode")
+            or payload.get("redraw_mode")
+            or ""
+        ).strip()
+
+        job["stage"] = "quality_gate"
+        job["stage_label"] = "正在执行自动质量门禁（画风锁 + 视觉质检 + 零回退自愈）…"
+        job["overall_pct"] = max(int(job.get("overall_pct") or 88), 90)
+        self._emit(
+            job_id,
+            "stage_change",
+            {"stage": "quality_gate", "label": job["stage_label"], "overall_pct": job["overall_pct"]},
+        )
+        self._log(job_id, f"启动自动质量门禁（目标 VQA >= {target_score:.0f} 且 Style Lock >= {target_score:.0f}，单格上限 {max_repair_retries} 次重试）…")
+
+        # Step 1: Ensure Master Style Anchor is pinned (and refreshed to the most median-representative
+        # clean panel across all rendered pages when this job auto-selected the anchor!)
+        try:
+            anc_ref = await asyncio.to_thread(
+                _safe_ensure_style_anchor,
+                self.projects_dir,
+                project_id,
+                prefer_low_cast=True,
+                refresh_if_better=bool(allow_anchor_refresh),
+            )
+            if allow_anchor_refresh and anc_ref.get("anchor_panel_id"):
+                self._log(job_id, f"质量门禁全书画风锚点校准：{anc_ref['anchor_panel_id']}")
+        except Exception as exc:
+            self._log(job_id, f"质量门禁锚点检查提示：{exc}")
+
+        # Step 2: 0-VRAM Full-Project Diagnosis
+        diag_init = await asyncio.to_thread(
+            _safe_diagnose_project,
+            self.projects_dir,
+            project_id,
+            target_score=target_score,
+        )
+        vqa_before = float(diag_init.get("vqa_score") or 0.0)
+        style_before = float(diag_init.get("style_coherence_score") or 0.0)
+        diag_cur = diag_init
+        polish_actions: list[dict[str, Any]] = []
+        repaired_panels: list[dict[str, Any]] = []
+        total_gpu_repairs = 0
+
+        manifest_dict = manifest.model_dump(mode="json") if hasattr(manifest, "model_dump") else {}
+        panel_obj_map: dict[str, tuple[Any, Any]] = {}
+        for pg in manifest.pages:
+            for pnl in pg.panels:
+                panel_obj_map[pnl.id] = (pg, pnl)
+        panel_snap_map: dict[str, dict[str, Any]] = {}
+        for pg_s in (job.get("pages") or []):
+            for pn_s in (pg_s.get("panels") or []):
+                panel_snap_map[str(pn_s.get("id") or "")] = pn_s
+
+        def _has_actionable_defect(plan: dict[str, Any]) -> bool:
+            return bool(plan.get("defects") or plan.get("p0_flags") or plan.get("p1_flags"))
+
+        def _record_gate_telemetry(final_diag: dict[str, Any]) -> dict[str, Any]:
+            vqa_after = float(final_diag.get("vqa_score") or 0.0)
+            style_after = float(final_diag.get("style_coherence_score") or 0.0)
+            plans_f = list(final_diag.get("panel_plans") or [])
+            flagged = [
+                str(p.get("panel_id") or "")
+                for p in plans_f
+                if p.get("p0_flags") or float(p.get("vqa_score") or 100.0) < 85.0
+            ]
+            # Preserve existing `qa_summary` keys (`average_score`, `panels_audited`, `flagged_panels`) for UI & tests
+            prev_qa = job.get("qa_summary") if isinstance(job.get("qa_summary"), dict) else {}
+            job["qa_summary"] = {
+                "average_score": int(round(vqa_after)) if plans_f else int(prev_qa.get("average_score") or round(vqa_after)),
+                "panels_audited": max(len(plans_f), int(prev_qa.get("panels_audited") or 0)),
+                "flagged_panels": flagged,
+                "style_coherence_score": round(style_after, 2),
+                "ready_for_release": bool(final_diag.get("ready_for_release")),
+            }
+            job["style_audit_summary"] = {
+                "coherence_score": round(style_after, 2),
+                "anchor_panel_id": str(final_diag.get("anchor_panel_id") or ""),
+                "p0_count": int(final_diag.get("p0_count") or 0),
+                "p1_count": int(final_diag.get("p1_count") or 0),
+            }
+            gate_summary = {
+                "vqa_before": round(vqa_before, 2),
+                "vqa_after": round(vqa_after, 2),
+                "style_before": round(style_before, 2),
+                "style_after": round(style_after, 2),
+                "ready_for_release": bool(final_diag.get("ready_for_release")),
+                "anchor_panel_id": str(final_diag.get("anchor_panel_id") or ""),
+                "gpu_repairs_run": total_gpu_repairs,
+                "repaired_panels": repaired_panels,
+                "polish_actions": polish_actions,
+            }
+            job["quality_gate"] = gate_summary
+            self._log(
+                job_id,
+                f"自动质量门禁完成：VQA {vqa_before:.1f} → {vqa_after:.1f}，"
+                f"Style Lock {style_before:.1f} → {style_after:.1f}，"
+                f"GPU 修复 {total_gpu_repairs} 次，达标={'是' if gate_summary['ready_for_release'] else '否'}",
+            )
+            self._emit(job_id, "quality_gate_completed", gate_summary)
+            return gate_summary
+
+        if diag_cur.get("ready_for_release"):
+            return _record_gate_telemetry(diag_cur)
+
+        # Step 3: 0-VRAM Polish-Only Fast Path (handles mild washout / minor tone drift with 0 GPU retries!)
+        polish_only_ids: list[str] = []
+        for plan in (diag_cur.get("panel_plans") or []):
+            pid = str(plan.get("panel_id") or "")
+            if pid not in target_panel_ids or pid not in panel_obj_map:
+                continue
+            route = str(plan.get("repair_route") or "").lower()
+            if route != "polish_only" and not bool(plan.get("polish_only_sufficient")):
+                continue
+            if not _has_actionable_defect(plan) and float(plan.get("drift_sigma") or 0.0) < 1.6:
+                continue
+            pnl_dict = panel_obj_map[pid][1].model_dump(mode="json")
+            if _is_faithful_sparse_redraw_panel(work_dir, manifest_dict, pnl_dict, plan):
+                continue
+            polish_only_ids.append(pid)
+
+        if polish_only_ids and not job["cancel_requested"]:
+            try:
+                before_sl = float(diag_cur.get("style_coherence_score") or 0.0)
+                before_vqa = float(diag_cur.get("vqa_score") or 0.0)
+                p_res = await asyncio.to_thread(
+                    _safe_polish_project_panels,
+                    self.projects_dir,
+                    project_id,
+                    panel_ids=polish_only_ids,
+                    recompose=False,
+                )
+                if p_res.get("actions"):
+                    diag_post = await asyncio.to_thread(
+                        _safe_diagnose_project,
+                        self.projects_dir,
+                        project_id,
+                        target_score=target_score,
+                    )
+                    after_sl = float(diag_post.get("style_coherence_score") or 0.0)
+                    after_vqa = float(diag_post.get("vqa_score") or 0.0)
+                    if after_sl < before_sl - 0.05 or after_vqa < before_vqa:
+                        await asyncio.to_thread(
+                            _safe_polish_project_panels,
+                            self.projects_dir,
+                            project_id,
+                            panel_ids=polish_only_ids,
+                            revert=True,
+                            recompose=False,
+                        )
+                        self._log(
+                            job_id,
+                            f"零回退保护：0-VRAM 润色后 Style Lock {before_sl:.1f}→{after_sl:.1f} / VQA {before_vqa:.1f}→{after_vqa:.1f} 未提升，已自动回滚。",
+                        )
+                    else:
+                        polish_actions.extend(list(p_res["actions"]))
+                        self._log(job_id, f"0-VRAM 商业润色已处理 {int(p_res.get('panels_processed') or 0)} 格 ({', '.join(polish_only_ids[:4])})")
+                        diag_cur = diag_post
+                        if diag_cur.get("ready_for_release"):
+                            return _record_gate_telemetry(diag_cur)
+            except Exception as exc:
+                self._log(job_id, f"警告：0-VRAM 商业润色跳过：{exc}")
+
+        # Step 4: Bounded Targeted Defect-Aware Regeneration (Best-Of-Attempts, Zero Regression!)
+        # Includes a second pass when VQA hits >= target_score (P0=0) while Style Lock is still < target_score
+        # so P1 intra-page style-jump / style-signature outliers (e.g., Anima B&W 88.9) get actively healed to 90+!
+        from .style_lock import _FEATURE_FLOORS, compute_image_style_fingerprint, load_project_style_bible
+
+        char_map_job = {c.id: c for c in (manifest.characters or [])}
+        attempted_pids: set[str] = set()
+
+        def _fp_dist(fp_a: dict[str, float], fp_b: dict[str, float]) -> float:
+            sq = 0.0
+            n_k = 0
+            for k, floor in _FEATURE_FLOORS.items():
+                if k in fp_a and k in fp_b:
+                    d = (float(fp_a[k]) - float(fp_b[k])) / max(1e-4, float(floor))
+                    sq += d * d
+                    n_k += 1
+            return float((sq / max(1, n_k)) ** 0.5) if n_k else 0.0
+
+        def _build_repair_queue(diag_obj: dict[str, Any], *, exclude_pids: set[str] | None = None) -> list[dict[str, Any]]:
+            excl = exclude_pids or set()
+            sl_below = float(diag_obj.get("style_coherence_score") or 100.0) < target_score
+            q: list[dict[str, Any]] = []
+            for plan in (diag_obj.get("panel_plans") or []):
+                pid = str(plan.get("panel_id") or "")
+                if pid in excl or pid not in target_panel_ids or pid not in panel_obj_map:
+                    continue
+                route = str(plan.get("repair_route") or "").lower()
+                if route in ("none", "pass", "skip"):
+                    continue
+                if not _has_actionable_defect(plan) and not (sl_below and route == "full_panel_rerender"):
+                    continue
+                pnl_dict = panel_obj_map[pid][1].model_dump(mode="json")
+                if _is_faithful_sparse_redraw_panel(work_dir, manifest_dict, pnl_dict, plan):
+                    continue
+                has_p0 = bool(plan.get("p0_flags"))
+                has_p1 = bool(plan.get("p1_flags"))
+                sc = float(plan.get("vqa_score") or 100.0)
+                drift_s = float(plan.get("drift_sigma") or 0.0)
+                if (
+                    has_p0
+                    or has_p1
+                    or sc < target_score
+                    or drift_s >= 2.2
+                    or sl_below
+                    or route in ("localized_inpaint", "full_panel_rerender")
+                ):
+                    q.append(plan)
+            q.sort(
+                key=lambda p: (
+                    0 if p.get("p0_flags") else 1,
+                    float(p.get("vqa_score") or 100.0),
+                    -float(p.get("drift_sigma") or 0.0),
+                )
+            )
+            return q
+
+        def _max_page_sibling_jump(img_obj: Image.Image, sibling_fps: list[dict[str, float]]) -> float | None:
+            if not sibling_fps:
+                return None
+            try:
+                fp = compute_image_style_fingerprint(img_obj)
+                return max(float(_fp_dist(fp, sfp)) for sfp in sibling_fps)
+            except Exception:
+                return None
+
+        for _repair_round in range(2):
+            if job["cancel_requested"] or total_gpu_repairs >= max_total_repairs or max_repair_retries <= 0:
+                break
+            if _repair_round == 1:
+                (work_dir / "manifest.json").write_text(manifest.model_dump_json(indent=2), encoding="utf-8")
+                diag_cur = await asyncio.to_thread(
+                    _safe_diagnose_project,
+                    self.projects_dir,
+                    project_id,
+                    target_score=target_score,
+                )
+                if (
+                    diag_cur.get("ready_for_release")
+                    or int(diag_cur.get("p0_count") or 0) > 0
+                    or float(diag_cur.get("style_coherence_score") or 100.0) >= target_score
+                ):
+                    break
+            repair_queue = _build_repair_queue(diag_cur, exclude_pids=attempted_pids if _repair_round == 1 else None)
+            if not repair_queue:
+                break
+
+            sb_anchor_check = load_project_style_bible(work_dir, manifest_dict)
+            anchor_sig = sb_anchor_check.get("style_signature") if isinstance(sb_anchor_check.get("style_signature"), dict) else None
+            cur_project_sl = float(diag_cur.get("style_coherence_score") or 100.0)
+
+            for plan in repair_queue:
+                if job["cancel_requested"] or total_gpu_repairs >= max_total_repairs or max_repair_retries <= 0:
+                    break
+                pid = str(plan.get("panel_id") or "")
+                attempted_pids.add(pid)
+                pg, pnl = panel_obj_map[pid]
+                cur_path = resolve_project_asset(work_dir, pnl.image_path, [panels_dir / f"{pid}.png"])
+                if cur_path is None or not cur_path.is_file():
+                    continue
+                cur_bytes = cur_path.read_bytes()
+                with Image.open(io.BytesIO(cur_bytes)) as _cim:
+                    cur_img = _cim.convert("RGB")
+
+                # Resolve previous rendered panel AND sibling fingerprints on the same page for continuity & jump scoring
+                prev_panel_img: Image.Image | None = None
+                sibling_fps: list[dict[str, float]] = []
+                ordered_pg = sorted(pg.panels, key=lambda x: x.index_in_page)
+                for idx_o, o_pnl in enumerate(ordered_pg):
+                    if o_pnl.id == pid:
+                        if idx_o > 0:
+                            prev_p = resolve_project_asset(
+                                work_dir, ordered_pg[idx_o - 1].image_path, [panels_dir / f"{ordered_pg[idx_o - 1].id}.png"]
+                            )
+                            if prev_p is not None and prev_p.is_file():
+                                with Image.open(prev_p) as _pim:
+                                    prev_panel_img = _pim.convert("RGB")
+                        continue
+                    sib_p = resolve_project_asset(work_dir, o_pnl.image_path, [panels_dir / f"{o_pnl.id}.png"])
+                    if sib_p is not None and sib_p.is_file():
+                        try:
+                            with Image.open(sib_p) as _sim:
+                                sibling_fps.append(compute_image_style_fingerprint(_sim.convert("RGB")))
+                        except Exception:
+                            pass
+
+                pg_dict = pg.model_dump(mode="json") if hasattr(pg, "model_dump") else {}
+                pnl_dict = pnl.model_dump(mode="json") if hasattr(pnl, "model_dump") else {}
+                base_ev = _safe_evaluate_panel_candidate(
+                    cur_img,
+                    pdir=work_dir,
+                    manifest=manifest_dict,
+                    page=pg_dict,
+                    panel=pnl_dict,
+                    anchor_signature=anchor_sig,
+                    prev_panel_image=prev_panel_img,
+                )
+                base_page_jump = _max_page_sibling_jump(cur_img, sibling_fps)
+                is_style_only_repair = bool(
+                    not base_ev.get("p0_flags")
+                    and float(base_ev.get("vqa_score") or 0.0) >= target_score
+                    and cur_project_sl < target_score
+                )
+                best_ev = base_ev
+                best_rank = _candidate_rank(best_ev)
+                best_page_jump = base_page_jump
+                best_bytes = cur_bytes
+                best_seed = int(pnl.seed or 0)
+                best_params: dict[str, Any] | None = None
+                best_action = ""
+                base_vqa = float(base_ev.get("vqa_score") or plan.get("vqa_score") or 0.0)
+                localized_target_defects = (
+                    {
+                        str(d.get("defect_type") or d.get("type") or "").strip().lower()
+                        for d in (plan.get("defects") or [])
+                        if isinstance(d, dict)
+                    }
+                    | {str(f).strip().lower() for f in (plan.get("p0_flags") or []) + (plan.get("p1_flags") or [])}
+                ) & {"ai_baked_text_or_bubble", "corner_watermark_artifact", "text_artifact"}
+
+                # Check if localized cropped inpaint is suitable for Attempt 1 (small localized artifact < 25% area)
+                inpaint_bbox: list[float] | None = None
+                global_p0 = {"style_drift", "intra_page_style_jump", "source_structure_mismatch", "blank_or_low_entropy_panel", "highlight_washout"}
+                if str(plan.get("repair_route") or "").lower() == "localized_inpaint" and not (set(plan.get("p0_flags") or []) & global_p0):
+                    for d_item in (plan.get("defects") or []):
+                        if isinstance(d_item, dict) and isinstance(d_item.get("bbox_norm"), (list, tuple)) and len(d_item["bbox_norm"]) == 4:
+                            bx = [max(0.0, min(1.0, float(v))) for v in d_item["bbox_norm"]]
+                            area = abs(bx[2] - bx[0]) * abs(bx[3] - bx[1])
+                            if 0.002 <= area < 0.25:
+                                inpaint_bbox = [min(bx[0], bx[2]), min(bx[1], bx[3]), max(bx[0], bx[2]), max(bx[1], bx[3])]
+                                break
+
+                panel_chars_meta = [
+                    {
+                        "id": cid,
+                        "name": char_map_job[cid].name,
+                        "gender_tag": char_map_job[cid].gender_tag,
+                        "role_summary": char_map_job[cid].role_summary,
+                        "age_appearance": char_map_job[cid].age_appearance,
+                        "slots": char_map_job[cid].slots.model_dump(mode="json") if hasattr(char_map_job[cid].slots, "model_dump") else {},
+                    }
+                    for cid in (getattr(pnl, "character_ids", None) or [])
+                    if cid in char_map_job
+                ]
+                scene_env_lock = _resolve_scene_environment_lock(manifest, pnl)
+                gw, gh = int(pnl.gen_size[0]), int(pnl.gen_size[1])
+                moss_json_prompt = self._compile_moss_prompt_if_needed(manifest, pnl, eff_defaults)
+
+                for attempt in range(1, max_repair_retries + 1):
+                    if job["cancel_requested"] or total_gpu_repairs >= max_total_repairs:
+                        break
+                    sb_live = load_project_style_bible(work_dir, manifest_dict)
+                    panel_refs = self._collect_panel_references(work_dir, manifest, pnl, style_bible=sb_live)
+                    base_panel_params: dict[str, Any] = {
+                        **eff_defaults,
+                        "panel_id": pid,
+                        "role": pnl.role.value,
+                        "gaze_direction": str(getattr(pnl, "gaze_direction", "looking at another") or "looking at another"),
+                        "has_dialogue": any(
+                            getattr(getattr(t, "kind", None), "value", str(getattr(t, "kind", ""))) in ("speech", "shout", "whisper")
+                            for t in (pnl.texts or [])
+                        ),
+                        "width": gw,
+                        "height": gh,
+                        "aspect_ratio": pnl.aspect_ratio,
+                        "seed": int(pnl.seed or 0),
+                        "prompt_natural": pnl.prompt_natural,
+                        "prompt_danbooru": pnl.prompt_danbooru,
+                        "moss_json_prompt": moss_json_prompt,
+                        "negative_prompt": pnl.negative_prompt,
+                        "redraw_mode": pnl.redraw_mode.value,
+                        "redraw_mode_id": redraw_mode_id,
+                        "scene_environment_lock": scene_env_lock,
+                        "beat_summary": str(getattr(pnl, "beat_summary", "") or ""),
+                        "mode": "t2i",
+                        "references": panel_refs,
+                        "character_ids": list(getattr(pnl, "character_ids", None) or []),
+                        "characters_meta": panel_chars_meta,
+                        "style_bible": sb_live,
+                        "api_key": str(payload.get("api_key") or eff_defaults.get("api_key") or ""),
+                    }
+                    repair_ov = build_defect_repair_overrides(
+                        plan,
+                        base_panel_params,
+                        attempt,
+                        is_redraw=(manifest.mode == "manga2manga"),
+                        scene_env_lock=scene_env_lock,
+                    )
+                    retry_params = {**base_panel_params, **repair_ov}
+                    used_inpaint = bool(attempt == 1 and inpaint_bbox is not None)
+                    self._log(
+                        job_id,
+                        f"质量门禁自动修复 {pid}（第 {attempt}/{max_repair_retries} 次，策略={'局部重绘' if used_inpaint else '整格锚定重绘'}，缺陷={plan.get('p0_flags') or plan.get('p1_flags')}）",
+                    )
+
+                    try:
+                        if used_inpaint and inpaint_bbox is not None:
+                            mask_bytes_full = _make_bbox_mask_bytes(cur_img.size, inpaint_bbox, pad_frac=0.04)
+                            with Image.open(io.BytesIO(mask_bytes_full)) as _mim:
+                                mask_full_img = _mim.convert("L")
+                            crop_orig, crop_mask, crop_box = crop_for_masked_inpaint(cur_img, mask_full_img, padding=64)
+                            cbuf, mbuf = io.BytesIO(), io.BytesIO()
+                            crop_orig.save(cbuf, format="PNG")
+                            crop_mask.save(mbuf, format="PNG")
+                            inp_params = {
+                                **retry_params,
+                                "mode": "inpaint",
+                                "denoise": 0.72,
+                                "width": max(512, int(round(crop_orig.width / 16.0) * 16)),
+                                "height": max(512, int(round(crop_orig.height / 16.0) * 16)),
+                                "source_panel_path": "",
+                                "redraw_source_path": "",
+                                "moss_json_prompt": "",
+                                "edit_instruction": str(repair_ov.get("repair_prompt") or "clean seamless 2D anime background restoration"),
+                            }
+                            from .visual_qa_agent import expects_monochrome
+
+                            inp_params["monochrome"] = expects_monochrome(manifest_dict, pnl_dict, pg_dict)
+                            if provider == "external_api":
+                                patch_png, cand_seed = await run_external_api_generation(
+                                    session,
+                                    inp_params,
+                                    source_image_bytes=cbuf.getvalue(),
+                                    mask_image_bytes=mbuf.getvalue(),
+                                    reference_paths=[r["path"] for r in panel_refs if r.get("path")],
+                                )
+                            else:
+                                patch_png, cand_seed = await run_comfyui_generation(
+                                    session,
+                                    comfy_url,
+                                    inp_params,
+                                    source_image_bytes=cbuf.getvalue(),
+                                    mask_image_bytes=mbuf.getvalue(),
+                                )
+                            with Image.open(io.BytesIO(patch_png)) as _pim2:
+                                blended_crop = composite_masked_inpaint(crop_orig, _pim2.convert("RGB"), crop_mask, feather_radius=8)
+                            comp_full = cur_img.copy()
+                            comp_full.paste(blended_crop, (crop_box[0], crop_box[1]))
+                            fbuf = io.BytesIO()
+                            comp_full.save(fbuf, format="PNG")
+                            cand_bytes = normalize_panel_output(fbuf.getvalue(), bool(inp_params.get("monochrome")))
+                            # Preserve full panel dimensions (not the cropped inpaint box) when archiving metadata
+                            eff_commit_params = {**inp_params, "width": gw, "height": gh}
+                        else:
+                            src_bytes = _bind_render_panel(
+                                work_dir, manifest, pg, pnl, retry_params, retry_params.get("denoise"),
+                            )
+                            if provider == "external_api":
+                                raw_png, cand_seed = await run_external_api_generation(
+                                    session,
+                                    retry_params,
+                                    source_image_bytes=src_bytes,
+                                    reference_paths=[r["path"] for r in panel_refs if r.get("path")],
+                                )
+                            else:
+                                raw_png, cand_seed = await run_comfyui_generation(
+                                    session,
+                                    comfy_url,
+                                    retry_params,
+                                    source_image_bytes=src_bytes,
+                                )
+                            cand_bytes = normalize_panel_output(raw_png, bool(retry_params.get("monochrome")))
+                            eff_commit_params = retry_params
+                        total_gpu_repairs += 1
+                    except Exception as rep_exc:
+                        self._log(job_id, f"警告：{pid} 第 {attempt} 次自愈失败（保留更优版本）：{rep_exc}")
+                        continue
+
+                    if cand_bytes == cur_bytes:
+                        break
+
+                    with Image.open(io.BytesIO(cand_bytes)) as _cand_im:
+                        cand_img = _cand_im.convert("RGB")
+                    cand_ev = _safe_evaluate_panel_candidate(
+                        cand_img,
+                        pdir=work_dir,
+                        manifest=manifest_dict,
+                        page=pg_dict,
+                        panel=pnl_dict,
+                        anchor_signature=anchor_sig,
+                        prev_panel_image=prev_panel_img,
+                    )
+                    cand_page_jump = _max_page_sibling_jump(cand_img, sibling_fps) if is_style_only_repair else None
+                    cand_rank = _candidate_rank(cand_ev)
+                    strictly_improved = _is_strict_repair_improvement(
+                        base_ev,
+                        cand_ev,
+                        used_inpaint=used_inpaint,
+                        target_defects=localized_target_defects,
+                        base_page_jump=base_page_jump if is_style_only_repair else None,
+                        cand_page_jump=cand_page_jump,
+                    )
+                    beats_best = (
+                        cand_rank > best_rank
+                        or (
+                            is_style_only_repair
+                            and cand_rank[:3] >= best_rank[:3]
+                            and cand_page_jump is not None
+                            and best_page_jump is not None
+                            and cand_page_jump < best_page_jump - 0.10
+                        )
+                    )
+                    if strictly_improved and beats_best:
+                        best_rank = cand_rank
+                        best_ev = cand_ev
+                        best_page_jump = cand_page_jump
+                        best_bytes = cand_bytes
+                        best_seed = cand_seed
+                        best_params = eff_commit_params
+                        best_action = "auto_repair_inpaint" if used_inpaint else "auto_repair"
+                    if (
+                        strictly_improved
+                        and bool(cand_ev.get("passed"))
+                        and not cand_ev.get("p0_flags")
+                        and float(cand_ev.get("vqa_score") or 0.0) >= target_score
+                        and (not is_style_only_repair or float(cand_ev.get("drift_sigma") or 0.0) < 1.25)
+                    ):
+                        break
+
+                if best_params is not None:
+                    # For style-only repairs (VQA already >= 90, P0=0), verify full-project Style Lock strictly improves
+                    # (> base_sl + 0.5) or panel drift drops cleanly (>= 0.15σ) without dropping project SL; else rollback!
+                    commit_ok = True
+                    if is_style_only_repair:
+                        atomic_write_bytes(cur_path, best_bytes)
+                        try:
+                            post_sl_diag = await asyncio.to_thread(
+                                _safe_diagnose_project,
+                                self.projects_dir,
+                                project_id,
+                                target_score=target_score,
+                            )
+                            post_sl = float(post_sl_diag.get("style_coherence_score") or 0.0)
+                            post_vqa = float(post_sl_diag.get("vqa_score") or 0.0)
+                            post_p0 = int(post_sl_diag.get("p0_count") or 0)
+                            if post_p0 > 0 or post_vqa < float(diag_cur.get("vqa_score") or 0.0) or post_sl <= cur_project_sl + 0.5:
+                                atomic_write_bytes(cur_path, cur_bytes)
+                                commit_ok = False
+                                self._log(
+                                    job_id,
+                                    f"质量门禁零回退保护：{pid} 画风自愈后全书 SL {cur_project_sl:.1f}→{post_sl:.1f} 未达 +0.5 提升，保留原图。",
+                                )
+                            else:
+                                cur_project_sl = post_sl
+                                diag_cur = post_sl_diag
+                        except Exception:
+                            atomic_write_bytes(cur_path, cur_bytes)
+                            commit_ok = False
+                    if commit_ok:
+                        if not is_style_only_repair:
+                            _ensure_baseline_v1_archived(work_dir, pid, cur_path)
+                            atomic_write_bytes(cur_path, best_bytes)
+                        else:
+                            # Archive original baseline bytes cleanly before recording new version
+                            atomic_write_bytes(cur_path, cur_bytes)
+                            _ensure_baseline_v1_archived(work_dir, pid, cur_path)
+                            atomic_write_bytes(cur_path, best_bytes)
+                        pnl.seed = best_seed
+                        pnl.image_path = str(cur_path)
+                        pnl.status = "generated"
+                        new_vqa = float(best_ev.get("vqa_score") or 0.0)
+                        pnl.qa_score = int(round(new_vqa))
+                        record_panel_render(
+                            work_dir,
+                            pid,
+                            cur_path,
+                            params=best_params,
+                            action=best_action,
+                            provider=provider,
+                            model=str(eff_defaults.get("model") or ""),
+                            seed=best_seed,
+                        )
+                        try:
+                            wb_rep = load_workbench_meta(work_dir)
+                            pm_rep = wb_rep.setdefault("panels", {}).setdefault(pid, {})
+                            rhist = pm_rep.setdefault("repair_history", [])
+                            if isinstance(rhist, list):
+                                rhist.append({
+                                    "action": best_action,
+                                    "vqa_before": round(base_vqa, 2),
+                                    "vqa_after": round(new_vqa, 2),
+                                    "seed": best_seed,
+                                    "defects": list(plan.get("p0_flags") or []) + list(plan.get("p1_flags") or []),
+                                    "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                                })
+                            pm_rep["qa_score"] = int(round(new_vqa))
+                            _write_json(work_dir / "workbench_meta.json", wb_rep)
+                        except Exception:
+                            pass
+                        if pid in panel_snap_map:
+                            panel_snap_map[pid]["image_url"] = f"/api/workbench/projects/{project_id}/files/panels/{pid}.png?t={int(time.time() * 1000)}"
+                            panel_snap_map[pid]["qa_score"] = int(round(new_vqa))
+                            panel_snap_map[pid]["qa_passed"] = bool(best_ev.get("passed"))
+                        repaired_panels.append({
+                            "panel_id": pid,
+                            "action": best_action,
+                            "vqa_before": round(base_vqa, 2),
+                            "vqa_after": round(new_vqa, 2),
+                            "seed": best_seed,
+                        })
+                        self._log(job_id, f"质量门禁已提交 {pid} 优胜版本：VQA {base_vqa:.1f} → {new_vqa:.1f} (seed={best_seed})")
+                else:
+                    self._log(job_id, f"质量门禁零回退保护：{pid} 候选未超越基线，保留原图。")
+
+        # Step 5: Persist manifest + Final 0-VRAM Post-Repair Polish (only if still below target) + Final Re-Audit
+        (work_dir / "manifest.json").write_text(manifest.model_dump_json(indent=2), encoding="utf-8")
+        diag_mid = await asyncio.to_thread(
+            _safe_diagnose_project,
+            self.projects_dir,
+            project_id,
+            target_score=target_score,
+        )
+        diag_final = diag_mid
+        if not diag_mid.get("ready_for_release") and not job["cancel_requested"]:
+            post_polish_ids: list[str] = []
+            style_below = float(diag_mid.get("style_coherence_score") or 100.0) < target_score
+            for plan in (diag_mid.get("panel_plans") or []):
+                pid = str(plan.get("panel_id") or "")
+                if pid not in target_panel_ids or pid not in panel_obj_map:
+                    continue
+                pnl_dict = panel_obj_map[pid][1].model_dump(mode="json")
+                if _is_faithful_sparse_redraw_panel(work_dir, manifest_dict, pnl_dict, plan):
+                    continue
+                if (
+                    style_below
+                    or float(plan.get("drift_sigma") or 0.0) >= 1.6
+                    or bool(plan.get("polish_only_sufficient"))
+                    or ("highlight_washout" in set(plan.get("p1_flags") or []))
+                ):
+                    post_polish_ids.append(pid)
+            if post_polish_ids:
+                try:
+                    mid_sl = float(diag_mid.get("style_coherence_score") or 0.0)
+                    mid_vqa = float(diag_mid.get("vqa_score") or 0.0)
+                    p_res2 = await asyncio.to_thread(
+                        _safe_polish_project_panels,
+                        self.projects_dir,
+                        project_id,
+                        panel_ids=post_polish_ids,
+                        recompose=False,
+                    )
+                    if p_res2.get("actions"):
+                        diag_cand = await asyncio.to_thread(
+                            _safe_diagnose_project,
+                            self.projects_dir,
+                            project_id,
+                            target_score=target_score,
+                        )
+                        cand_sl = float(diag_cand.get("style_coherence_score") or 0.0)
+                        cand_vqa = float(diag_cand.get("vqa_score") or 0.0)
+                        if cand_sl < mid_sl - 0.05 or cand_vqa < mid_vqa:
+                            await asyncio.to_thread(
+                                _safe_polish_project_panels,
+                                self.projects_dir,
+                                project_id,
+                                panel_ids=post_polish_ids,
+                                revert=True,
+                                recompose=False,
+                            )
+                            self._log(
+                                job_id,
+                                f"零回退保护：后置商业润色导致 Style Lock {mid_sl:.1f}→{cand_sl:.1f} / VQA {mid_vqa:.1f}→{cand_vqa:.1f}，已自动回滚。",
+                            )
+                        else:
+                            polish_actions.extend(list(p_res2["actions"]))
+                            diag_final = diag_cand
+                except Exception as exc:
+                    self._log(job_id, f"警告：后置商业润色跳过：{exc}")
+
+        (work_dir / "manifest.json").write_text(manifest.model_dump_json(indent=2), encoding="utf-8")
+        return _record_gate_telemetry(diag_final)
 
     async def _finalize_compose(self, job_id: str, work_dir: Path) -> None:
         job = self.jobs[job_id]
@@ -835,6 +2055,8 @@ class WorkbenchJobManager:
                 "pdf_url": job["pdf_url"],
                 "pages": job["pages"],
                 "qa_summary": job.get("qa_summary"),
+                "style_audit_summary": job.get("style_audit_summary"),
+                "quality_gate": job.get("quality_gate"),
                 "stage_label": job["stage_label"],
                 "overall_pct": 100,
             },
@@ -1020,7 +2242,7 @@ class WorkbenchJobManager:
         }
         self.jobs[job_id] = job
         self._emit(job_id, "job_started", {"job_id": job_id, "project_id": project_id, "title": cfg["title"], "mode": "continue_pages"})
-        self._tasks[job_id] = asyncio.create_task(
+        self._track_task(job_id, asyncio.create_task(
             self._run_project_pages_pipeline(
                 job_id,
                 session,
@@ -1030,7 +2252,7 @@ class WorkbenchJobManager:
                 payload=payload,
                 eff_defaults=eff_defaults,
             )
-        )
+        ))
         return job
 
     def start_regenerate_pages_job(
@@ -1082,7 +2304,7 @@ class WorkbenchJobManager:
         }
         self.jobs[job_id] = job
         self._emit(job_id, "job_started", {"job_id": job_id, "project_id": project_id, "title": cfg["title"], "mode": "regenerate_pages"})
-        self._tasks[job_id] = asyncio.create_task(
+        self._track_task(job_id, asyncio.create_task(
             self._run_project_pages_pipeline(
                 job_id,
                 session,
@@ -1092,7 +2314,7 @@ class WorkbenchJobManager:
                 payload={**payload, "pages": target_pages},
                 eff_defaults=eff_defaults,
             )
-        )
+        ))
         return job
 
     def start_render_panels_job(
@@ -1164,7 +2386,7 @@ class WorkbenchJobManager:
         }
         self.jobs[job_id] = job
         self._emit(job_id, "job_started", {"job_id": job_id, "project_id": project_id, "title": cfg["title"], "mode": "render_panels"})
-        self._tasks[job_id] = asyncio.create_task(
+        self._track_task(job_id, asyncio.create_task(
             self._run_project_pages_pipeline(
                 job_id,
                 session,
@@ -1174,7 +2396,7 @@ class WorkbenchJobManager:
                 payload={**payload, "scope": scope, "pages": raw_pages, "panel_ids": raw_panel_ids},
                 eff_defaults=eff_defaults,
             )
-        )
+        ))
         return job
 
     async def _run_project_pages_pipeline(
@@ -1339,16 +2561,48 @@ class WorkbenchJobManager:
 
             provider = coerce_provider_id(eff_defaults.get("provider"), eff_defaults)
             architecture = str(eff_defaults.get("architecture") or "anima").lower()
+            redraw_mode_id_proj = str(
+                (manifest.metadata or {}).get("redraw_mode_id")
+                or (manifest.metadata or {}).get("redraw_mode")
+                or payload.get("redraw_mode")
+                or ""
+            ).strip()
+            if (
+                manifest.mode == "manga2manga"
+                and architecture == "moss_image"
+                and not eff_defaults.get("loras")
+            ):
+                auto_rd_loras = resolve_comic_redraw_loras(redraw_mode_id_proj, architecture="moss_image")
+                if auto_rd_loras:
+                    eff_defaults = {**eff_defaults, "loras": auto_rd_loras}
+                    wb_meta.setdefault("defaults", {})["loras"] = auto_rd_loras
+                    wb_meta.setdefault("style_bible", {})["locked_loras"] = list(auto_rd_loras)
+                    _write_json(work_dir / "workbench_meta.json", wb_meta)
             auto_visual_qa = bool(
                 payload["auto_visual_qa"]
                 if payload.get("auto_visual_qa") is not None
-                else eff_defaults.get("auto_visual_qa", False)
+                else eff_defaults.get("auto_visual_qa", True)
+            )
+            is_manual_single_panel = (
+                action == "render_panels"
+                and str(payload.get("scope") or "").lower() == "panels"
+            )
+            auto_quality_gate = bool(
+                payload["auto_quality_gate"]
+                if payload.get("auto_quality_gate") is not None
+                else (False if is_manual_single_panel else eff_defaults.get("auto_quality_gate", True))
             )
             qa_scores_run: list[dict[str, Any]] = []
             # Ensure manifest.json reflects any newly appended pages before per-panel rendering & auto_visual_qa
             mpath.write_text(manifest.model_dump_json(indent=2), encoding="utf-8")
             panels_dir = work_dir / "panels"
             panels_dir.mkdir(parents=True, exist_ok=True)
+            from .style_lock import load_project_style_bible
+
+            had_anchor_before = bool(
+                (load_project_style_bible(work_dir) or {}).get("master_style_anchor_path")
+            )
+            first_rendered_pinned = had_anchor_before
 
             job["stage"] = "drawing"
             job["stage_label"] = f"正在使用 {provider} ({architecture}) 绘制 {len(target_page_objs)} 页…"
@@ -1490,6 +2744,13 @@ class WorkbenchJobManager:
                         "moss_json_prompt": moss_json_prompt,
                         "negative_prompt": eff_neg,
                         "redraw_mode": pnl.redraw_mode.value,
+                        "redraw_mode_id": str(
+                            (manifest.metadata or {}).get("redraw_mode_id")
+                            or (manifest.metadata or {}).get("redraw_mode")
+                            or ""
+                        ),
+                        "scene_environment_lock": _resolve_scene_environment_lock(manifest, pnl),
+                        "beat_summary": str(getattr(pnl, "beat_summary", "") or ""),
                         "mode": "t2i",
                         "references": panel_refs,
                         "character_ids": list(getattr(pnl, "character_ids", None) or []),
@@ -1542,6 +2803,22 @@ class WorkbenchJobManager:
                         seed=actual_seed,
                     )
 
+                    if not first_rendered_pinned:
+                        try:
+                            mpath.write_text(manifest.model_dump_json(indent=2), encoding="utf-8")
+                            anc_res = await asyncio.to_thread(
+                                _safe_ensure_style_anchor,
+                                self.projects_dir,
+                                project_id,
+                                prefer_low_cast=True,
+                                refresh_if_better=False,
+                            )
+                            if anc_res.get("anchor_panel_id"):
+                                first_rendered_pinned = True
+                                self._log(job_id, f"已自动锁定画风锚点：{anc_res['anchor_panel_id']}")
+                        except Exception:
+                            pass
+
                     pnl_snap["status"] = "done"
                     pnl_snap["pct"] = 100
                     pnl_snap["image_url"] = f"/api/workbench/projects/{project_id}/files/panels/{pnl.id}.png?t={int(time.time() * 1000)}"
@@ -1582,12 +2859,37 @@ class WorkbenchJobManager:
                 page_snap["progress_pct"] = 100
                 self._emit(job_id, "page_completed", {"page": page_snap, "overall_pct": job["overall_pct"]})
 
+                if pg_idx == 0 and not had_anchor_before and len(ordered_panels) > 1:
+                    try:
+                        mpath.write_text(manifest.model_dump_json(indent=2), encoding="utf-8")
+                        await asyncio.to_thread(
+                            _safe_ensure_style_anchor,
+                            self.projects_dir,
+                            project_id,
+                            prefer_low_cast=True,
+                            refresh_if_better=True,
+                        )
+                    except Exception:
+                        pass
+
             if qa_scores_run:
                 job["qa_summary"] = {
                     "average_score": int(round(sum(x["score"] for x in qa_scores_run) / len(qa_scores_run))),
                     "panels_audited": len(qa_scores_run),
                     "flagged_panels": [x["panel_id"] for x in qa_scores_run if not x["passed"]],
                 }
+            mpath.write_text(manifest.model_dump_json(indent=2), encoding="utf-8")
+            if auto_quality_gate and not job["cancel_requested"]:
+                await self._run_auto_quality_gate(
+                    job_id,
+                    session,
+                    work_dir,
+                    manifest,
+                    target_page_objs,
+                    payload,
+                    eff_defaults,
+                    allow_anchor_refresh=(not had_anchor_before),
+                )
             for pg in target_page_objs:
                 try:
                     rebuild_scene_from_manifest(self.projects_dir, project_id, int(pg.page))
@@ -1658,7 +2960,7 @@ class WorkbenchJobManager:
         }
         self.jobs[job_id] = job
         self._emit(job_id, "job_started", {"job_id": job_id, "project_id": project_id, "mode": "animatic_mp4"})
-        self._tasks[job_id] = asyncio.create_task(self._run_animatic_mp4_job(job_id, project_id, payload))
+        self._track_task(job_id, asyncio.create_task(self._run_animatic_mp4_job(job_id, project_id, payload)))
         return job
 
     async def _run_animatic_mp4_job(self, job_id: str, project_id: str, payload: dict[str, Any]) -> None:

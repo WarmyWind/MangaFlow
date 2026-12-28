@@ -29,6 +29,41 @@ from .project_service import (
 )
 from .scene_store import apply_project_lettering_font
 
+
+def _resolve_preset_loras_against_local_comfyui(generation_defaults: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
+    """Resolve preset LoRAs using the local cached ComfyUI directory when it is available.
+
+    An empty scan means the directory is not configured yet, so the curated names are retained
+    for the later live `/object_info` resolver in the rendering backend.
+    """
+    raw_loras = generation_defaults.get("loras")
+    if not isinstance(raw_loras, list):
+        return generation_defaults, []
+    try:
+        from .lora_hub import scan_installed_loras
+        from mangaflow.providers.comfyui import resolve_comfyui_lora_name
+
+        installed = scan_installed_loras()
+        available = list(installed.values())
+    except Exception:
+        available = []
+    if not available:
+        return generation_defaults, []
+
+    resolved: list[dict[str, Any]] = []
+    skipped: list[str] = []
+    for entry in raw_loras:
+        if not isinstance(entry, dict):
+            continue
+        requested = str(entry.get("name") or "").strip()
+        actual = resolve_comfyui_lora_name(requested, available) if requested else None
+        if actual is None:
+            skipped.append(requested)
+            continue
+        resolved.append({**entry, "name": actual})
+    generation_defaults["loras"] = resolved
+    return generation_defaults, skipped
+
 DEFAULT_PRO_PRESET_ID = "healing_watercolor_moss"
 
 PRO_STYLE_PRESETS: list[dict[str, Any]] = [
@@ -88,6 +123,8 @@ PRO_STYLE_PRESETS: list[dict[str, Any]] = [
             "bg_dedetail_steps": 18,
             "bg_dedetail_cfg": 2.4,
             "auto_visual_qa": True,
+            "auto_quality_gate": True,
+            "max_repair_retries": 2,
         },
         "lettering_fonts": {
             "speech_font": "chill_round",
@@ -151,6 +188,8 @@ PRO_STYLE_PRESETS: list[dict[str, Any]] = [
             "loras": [],
             "bg_dedetail_enabled": False,
             "auto_visual_qa": True,
+            "auto_quality_gate": True,
+            "max_repair_retries": 2,
         },
         "lettering_fonts": {
             "speech_font": "chill_round",
@@ -237,6 +276,8 @@ PRO_STYLE_PRESETS: list[dict[str, Any]] = [
             "bg_dedetail_steps": 18,
             "bg_dedetail_cfg": 2.4,
             "auto_visual_qa": True,
+            "auto_quality_gate": True,
+            "max_repair_retries": 2,
         },
         "lettering_fonts": {
             "speech_font": "noto_sans_sc",
@@ -319,6 +360,8 @@ PRO_STYLE_PRESETS: list[dict[str, Any]] = [
             "bg_dedetail_steps": 18,
             "bg_dedetail_cfg": 2.4,
             "auto_visual_qa": True,
+            "auto_quality_gate": True,
+            "max_repair_retries": 2,
         },
         "lettering_fonts": {
             "speech_font": "lxgw_wenkai",
@@ -392,6 +435,8 @@ PRO_STYLE_PRESETS: list[dict[str, Any]] = [
             "moss_charref_crop_single_view": True,
             "bg_dedetail_enabled": False,
             "auto_visual_qa": True,
+            "auto_quality_gate": True,
+            "max_repair_retries": 2,
         },
         "lettering_fonts": {
             "speech_font": "chill_round",
@@ -541,6 +586,7 @@ def apply_pro_preset_to_project(
     cur_gen = cur_cfg.get("generation_defaults") or {}
 
     gen_patch = copy.deepcopy(preset["generation_defaults"])
+    gen_patch, skipped_preset_loras = _resolve_preset_loras_against_local_comfyui(gen_patch)
     # Preserve user external API credentials / custom base_url if already configured
     for secret_key in ("api_key", "base_url", "api_type"):
         if cur_gen.get(secret_key):
@@ -573,9 +619,12 @@ def apply_pro_preset_to_project(
         "panel_resolution_profile": preset["panel_resolution_profile"],
         "export_recommendation": preset["export_recommendation"],
         "applied_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        "skipped_uninstalled_loras": skipped_preset_loras,
     }
     defaults = wb_meta.setdefault("defaults", {})
     defaults["auto_visual_qa"] = bool(gen_patch.get("auto_visual_qa", True))
+    defaults["auto_quality_gate"] = bool(gen_patch.get("auto_quality_gate", True))
+    defaults["max_repair_retries"] = int(gen_patch.get("max_repair_retries", 2))
     _write_json(pdir / "workbench_meta.json", wb_meta)
 
     mpath = pdir / "manifest.json"
@@ -901,10 +950,16 @@ COMIC_REDRAW_MODES: list[dict[str, Any]] = [
         "recommended_denoise": 0.72,
         "fidelity_default": 0.35,
         "default_layout_mode": "recompose",
+        "auto_visual_qa": True,
+        "auto_quality_gate": True,
+        "recommended_loras": [
+            {"name": r"MOSS\Style\MOSS-Image-Anime-LoRA.safetensors", "strength": 0.48, "enabled": True},
+        ],
         "prompt_directive": (
             "Commercial theatrical full-color Japanese anime manga masterwork redraw elevating rough webcomic linework "
-            "into Murata-grade heroic anatomy, crisp thin G-pen ink outlines, rich cel-watercolor lighting, dynamic kinetic motion, "
-            "clean speech-bubble-free artwork"
+            "into Murata-grade heroic anatomy, crisp thin G-pen ink outlines, grounded deep ink shadows, balanced midtone "
+            "exposure without highlight washout, rich cinematic cel-and-painterly lighting, atmospheric smoke and debris, "
+            "dynamic kinetic motion, clean borderless full-bleed illustration"
         ),
     },
     {
@@ -920,9 +975,15 @@ COMIC_REDRAW_MODES: list[dict[str, Any]] = [
         "recommended_denoise": 0.58,
         "fidelity_default": 0.75,
         "default_layout_mode": "preserve",
+        "auto_visual_qa": True,
+        "auto_quality_gate": True,
+        "recommended_loras": [
+            {"name": r"MOSS\Style\MOSS-Image-Anime-LoRA.safetensors", "strength": 0.36, "enabled": True},
+        ],
         "prompt_directive": (
             "Vibrant commercial Japanese full-color anime manga colorization faithfully preserving original panel composition, "
-            "character poses and crisp ink linework with luminous cel shading and clean atmospheric color palette, zero legacy text"
+            "character poses and crisp ink linework with luminous cel shading, grounded dark shadows, balanced midtones "
+            "and clean atmospheric color palette"
         ),
     },
     {
@@ -938,9 +999,12 @@ COMIC_REDRAW_MODES: list[dict[str, Any]] = [
         "recommended_denoise": 0.55,
         "fidelity_default": 0.80,
         "default_layout_mode": "preserve",
+        "auto_visual_qa": True,
+        "auto_quality_gate": True,
+        "recommended_loras": [],
         "prompt_directive": (
             "High-resolution commercial Japanese monochrome black-and-white manga remaster with razor-sharp G-pen ink lineart, "
-            "clean 65LPI screentone shading, dramatic ink contrast and refined anatomy, zero scan noise or legacy text"
+            "clean 65LPI screentone shading, dramatic ink contrast and refined anatomy"
         ),
     },
     {
@@ -956,9 +1020,14 @@ COMIC_REDRAW_MODES: list[dict[str, Any]] = [
         "recommended_denoise": 0.66,
         "fidelity_default": 0.55,
         "default_layout_mode": "repanel",
+        "auto_visual_qa": True,
+        "auto_quality_gate": True,
+        "recommended_loras": [
+            {"name": r"MOSS\Style\MOSS-Image-Anime-LoRA.safetensors", "strength": 0.48, "enabled": True},
+        ],
         "prompt_directive": (
             "Authentic hand-drawn 2D Japanese anime manga style transfer converting source panels into refined thin-ink 2D cel "
-            "and watercolor illustration with cohesive character design and zero 3D CGI plastic sheen, zero legacy text"
+            "and watercolor illustration with cohesive character design and grounded shadow depth"
         ),
     },
 ]
@@ -977,4 +1046,18 @@ def get_comic_redraw_mode(mode_id: str | None) -> dict[str, Any] | None:
         return None
     spec = _COMIC_REDRAW_MODE_MAP.get(str(mode_id).strip().lower())
     return copy.deepcopy(spec) if spec else None
+
+
+def resolve_comic_redraw_loras(mode_id: str | None, *, architecture: str = "moss_image") -> list[dict[str, Any]]:
+    """Return ComfyUI-resolved curated style LoRAs for a comic redraw mode (MOSS-Image only)."""
+    if str(architecture or "").lower() != "moss_image":
+        return []
+    spec = get_comic_redraw_mode(mode_id)
+    if not spec:
+        return []
+    raw_loras = spec.get("recommended_loras") or []
+    if not raw_loras:
+        return []
+    resolved_pack, _skipped = _resolve_preset_loras_against_local_comfyui({"loras": copy.deepcopy(raw_loras)})
+    return list(resolved_pack.get("loras") or [])
 

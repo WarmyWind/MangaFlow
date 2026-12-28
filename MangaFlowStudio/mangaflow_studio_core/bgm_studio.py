@@ -1049,18 +1049,29 @@ def export_project_share_poster(
         draw.text(((W - tw) / 2.0 - bb[0], cur_y - bb[1]), ln, font=chosen_tfont, fill=title_col)
         cur_y += line_step
 
-    style_preset = str((manifest.get("style") or {}).get("preset") or "")
+    style_obj = manifest.get("style") or {}
+    style_preset = str(style_obj.get("preset") or "").lower()
+    color_mode = str(style_obj.get("color_mode") or "").lower()
+    pacing_mode = str((manifest.get("metadata") or {}).get("pacing_mode") or "").lower()
     rec_bgm_id = str(telemetry.get("recommended_bgm_preset") or "")
+    has_living = living_cnt > 0
+    suffix = " · 动态漫画版" if has_living else " · 商业精绘连载"
     if is_redraw:
         auto_tagline = "原作全彩精绘重制 · 商业漫画"
-    elif rec_bgm_id == "shonen_impact":
-        auto_tagline = "热血全彩商业漫画 · 动态漫画版"
-    elif rec_bgm_id in ("cyber_holo", "rain_noir"):
-        auto_tagline = "科幻全彩商业漫画 · 动态漫画版"
-    elif "color" in style_preset.lower() or "watercolor" in style_preset.lower():
-        auto_tagline = "全彩手绘治愈漫画 · 动态漫画版"
+    elif color_mode == "monochrome" or "ink" in style_preset or "seinen" in style_preset or "shonen" in style_preset:
+        auto_tagline = f"商业黑白网点精绘{suffix}"
+    elif "webtoon" in style_preset or "manhua" in style_preset:
+        auto_tagline = f"全彩商业条漫{suffix}"
+    elif "wuxia" in style_preset or "guofeng" in style_preset or "chinese" in style_preset:
+        auto_tagline = f"东方国风全彩漫画{suffix}"
+    elif "watercolor" in style_preset or "shojo" in style_preset or pacing_mode == "lyrical":
+        auto_tagline = f"全彩手绘治愈漫画{suffix}"
+    elif rec_bgm_id in ("cyber_holo", "rain_noir") or "cyber" in style_preset or "scifi" in style_preset:
+        auto_tagline = f"科幻全彩商业漫画{suffix}"
+    elif rec_bgm_id == "shonen_impact" and pacing_mode == "action":
+        auto_tagline = f"热血全彩商业漫画{suffix}"
     else:
-        auto_tagline = "商业级精绘漫画 · 零显存动态漫画"
+        auto_tagline = f"全彩商业精绘漫画{suffix}"
     eff_tagline = str(tagline or "").strip() or auto_tagline
     tag_font = _pick_cjk_font(26, bold=False, serif=True, font_family="lxgw_wenkai", kind="narration")
     tag_lines = _wrap_poster_text_px(draw, eff_tagline, tag_font, 1020, max_lines=1)
@@ -1077,9 +1088,12 @@ def export_project_share_poster(
     langs = list(telemetry.get("localized_languages") or ["zh"])
 
     chips = [f"{total_pages} 页 · {total_panels} 分格"]
-    if living_cnt > 0:
+    if has_living:
         chips.append(f"动态分格 × {living_cnt}")
-    chips.append(f"配乐 · {bgm_name}")
+        chips.append(f"配乐 · {bgm_name}")
+    else:
+        style_badge = "黑白精绘" if color_mode == "monochrome" else ("原作重绘" if is_redraw else "全彩精绘")
+        chips.append(style_badge)
     if len(langs) > 1:
         chips.append(f"{len(langs)} 语全球版")
 

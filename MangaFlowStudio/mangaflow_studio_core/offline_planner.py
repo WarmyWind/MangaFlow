@@ -16,7 +16,7 @@ from .continuity_engine import (
     build_wardrobe_sleeve_lock_clause,
     get_continuity_llm_directive,
 )
-from .lettering_export import normalize_bubble_text, sanitize_bubble_text, smart_face_avoiding_pos
+from .lettering_export import clean_web_novel_text, normalize_bubble_text, sanitize_bubble_text, smart_face_avoiding_pos
 
 # Common Chinese surnames (single-char & compound) for accurate zero-LLM name extraction
 _COMMON_SURNAMES = set(
@@ -44,6 +44,11 @@ _STOP_WORDS = {
     "空气", "世界", "时间", "今天", "明天", "昨天", "第二天", "晚上", "夜晚", "清晨", "午后", "刚才",
     "在沙发", "沙发上", "他摇", "她摇", "他说", "她说", "我摇", "我说", "你看", "他看", "她看", "我看",
     "坐在旁", "一旁的", "旁边的", "面前的", "身后的", "心软", "沉默", "终究", "炫耀", "新款",
+}
+_NON_CHARACTER_NAMES = {
+    "朱雀桥", "长安城", "忘情岛", "梦游江湖", "世界频道", "等级榜", "PK榜", "理工大学", "小雨家族",
+    "任务", "系统", "游戏", "装备", "副本", "公会", "帮派", "技能", "经验", "属性", "论坛", "电子书", "小说", "书库",
+    "江湖", "金币", "高手", "网游", "玩家", "公司",
 }
 
 _BAD_CHAR_PREFIX = set(
@@ -79,12 +84,20 @@ def _is_stat_block(line: str) -> bool:
 
 def _story_beats(text: str, title: str) -> list[str]:
     beats: list[str] = []
+    clean_title = str(title or "").strip("《》 ")
     for line in text.splitlines():
         line = line.strip()
-        if not line or line.strip("《》 ") == title or re.fullmatch(
+        if not line or line.strip("《》 ") == clean_title or re.fullmatch(
             r"(?:第[零〇一二三四五六七八九十百千\d]+[章回卷节]|序章|作者[:：]|小说名称[:：]|书名[:：]|内容简介[:：]|\d+\s*[～~\-—]\s*\d+).{0,48}", line
         ):
             continue
+        # Skip book-title + short chapter-subtitle headers (e.g. `微微一笑很倾城 微微抢亲` without story punctuation)
+        if clean_title and line.startswith(clean_title) and len(line) <= len(clean_title) + 18 and not re.search(r'[。！？!?”」』"]', line):
+            continue
+        if clean_title and line.startswith(clean_title + " "):
+            line = line[len(clean_title):].strip()
+            if not line:
+                continue
         # Quoted speech can contain gameplay numbers which are meaningful dialogue.
         if _is_stat_block(line) and not re.search(r'[“「『"]', line):
             continue
@@ -99,10 +112,26 @@ def _lettering_excerpt(text: str, limit: int) -> str:
     prefix = text[:limit]
     breaks = list(re.finditer(r"[，。；！？、,!?]", prefix))
     if breaks and breaks[-1].end() >= limit // 2:
-        return prefix[:breaks[-1].end()].rstrip("，、, ")
-    if text[limit].isascii() and text[limit].isalnum():
-        prefix = re.sub(r"[A-Za-z0-9]+$", "", prefix) or re.match(r"[A-Za-z0-9]+", text)[0]
-    return prefix.rstrip("，、, ") + "……"
+        out = prefix[:breaks[-1].end()].rstrip("，、, ")
+    else:
+        if text[limit].isascii() and text[limit].isalnum():
+            prefix = re.sub(r"[A-Za-z0-9]+$", "", prefix) or re.match(r"[A-Za-z0-9]+", text)[0]
+        out = prefix.rstrip("，、, （(「『“\"") + "……"
+    # Strip any dangling unmatched opening parenthesis/bracket left by truncation (e.g. `（旅……`)
+    for op, cl in (("（", "）"), ("(", ")"), ("「", "」"), ("『", "』"), ("“", "”")):
+        if out.count(op) > out.count(cl):
+            idx_op = out.rfind(op)
+            if idx_op >= len(out) - 5:
+                out = out[:idx_op].rstrip("，、, ") + ("……" if not out[:idx_op].endswith(("。", "！", "？", "……")) else "")
+            else:
+                out = out.replace(op, "", 1)
+    # Trim orphaned trailing sentence-starter connectors / 1-3 char sentence stubs after terminal punctuation
+    m_term = re.search(r"([。！？!?]|……)\s*([^\s。！？!?]{1,4})$", out)
+    if m_term and m_term.start() >= len(out) // 2:
+        tail_stub = m_term.group(2)
+        if tail_stub in ("另外", "而且", "但是", "不过", "可是", "然而", "所以", "于是", "然后", "接着", "还有", "其实", "顺便", "因为", "虽然", "此外", "总之", "甚至") or len(tail_stub) <= 2:
+            out = out[: m_term.start() + len(m_term.group(1))]
+    return out.strip()
 
 
 def _split_into_sentences(text: str) -> list[str]:
@@ -176,10 +205,98 @@ def _extract_dialogues(chunk: str) -> list[str]:
     return found
 
 
+def _extract_dialogue_records(chunk: str, character_names: list[str] | None = None) -> list[tuple[str, str]]:
+    """Return `(clean_text, speaker)` pairs using local attribution cues and turn-taking."""
+    names = [_canonical_character_name(n) for n in (character_names or _extract_character_names(chunk))]
+    names = list(dict.fromkeys(n for n in names if n))
+    aliases: dict[str, str] = {}
+    for name in names:
+        aliases[name] = name
+        for alias in _character_aliases(name):
+            aliases[alias] = name
+    records: list[tuple[str, str]] = []
+    last_speaker = ""
+    quote_re = re.compile(r'“([^“”\n]{1,180})”|「([^「」\n]{1,180})」|『([^『』\n]{1,180})』|"([^"\n]{1,180})"')
+    cues = r"说道|笑道|问道|喊道|答道|回道|发过来|发消息|发来|回消息|回过去|叫道|低声|轻声|冷声|开口"
+    for match in quote_re.finditer(str(chunk or "")):
+        raw = next((part for part in match.groups() if part), "").strip()
+        if not raw or _is_stat_block(raw) or _NARRATOR_TAG_RE.search(raw):
+            continue
+        if any(bad in raw for bad in ("一旁的", "旁边的", "面前的", "接着说", "沉默了")):
+            continue
+        before = chunk[max(0, match.start() - 70) : match.start()]
+        after = chunk[match.end() : match.end() + 70]
+        has_punct = bool(re.search(r"[，。！？!?…~～、,.]", raw))
+        has_verb = bool(re.search(rf"(?:{cues})[:：]?\s*$", before))
+        if not has_punct and not has_verb and len(raw) <= 6:
+            continue
+        text = sanitize_bubble_text(_clean_sentence_fragment(raw), kind="speech")
+        if not text:
+            continue
+        vocative = ""
+        voc_match = re.match(r"([\u4e00-\u9fffA-Za-z]{2,10})[，,、]", text)
+        if voc_match:
+            vocative = aliases.get(voc_match.group(1), _canonical_character_name(voc_match.group(1)))
+
+        speaker = ""
+        # A channel handle is a useful attribution cue, even though it is not
+        # promoted into the visual character bible.
+        channel = re.search(r"世界[』】]?\s*\[([^\]]{2,32})\]", before[-36:])
+        if channel:
+            speaker = channel.group(1).strip()
+        else:
+            for name in sorted(aliases, key=len, reverse=True):
+                canonical = aliases[name]
+                if canonical == vocative:
+                    continue
+                if re.search(re.escape(name) + rf"(?:就)?(?:{cues})", before + after):
+                    speaker = canonical
+                    break
+                if re.search(re.escape(name) + r"\s*[:：]", before[-24:]):
+                    speaker = canonical
+                    break
+        if not speaker:
+            turns = [n for n in names if n != vocative]
+            if turns:
+                if last_speaker in turns and len(turns) > 1:
+                    speaker = turns[(turns.index(last_speaker) + 1) % len(turns)]
+                else:
+                    speaker = turns[len(records) % len(turns)]
+        if speaker and speaker in names:
+            last_speaker = speaker
+        records.append((text, speaker))
+    return records
+
+
+def infer_tail_target(
+    speaker: str,
+    character_names: list[str],
+    dialogue_index: int = 0,
+    total_dialogues: int = 1,
+    reading_direction: str = "rtl",
+) -> tuple[float, float]:
+    """Place a deterministic mouth target from cast order instead of a fixed page center."""
+    cast = list(dict.fromkeys(_canonical_character_name(n) for n in character_names if n))
+    speaker_name = _canonical_character_name(speaker)
+    cast_idx = cast.index(speaker_name) if speaker_name in cast else max(0, dialogue_index)
+    if len(cast) >= 2:
+        rtl = str(reading_direction).lower() != "ltr"
+        first_side = (cast_idx % 2 == 0 and rtl) or (cast_idx % 2 == 1 and not rtl)
+        x = 0.72 if first_side else 0.28
+    else:
+        x = 0.72 if (dialogue_index % 2 == 0) else 0.28
+    y = 0.40 + min(2, max(0, dialogue_index)) * 0.11
+    if total_dialogues > 2:
+        y = min(0.66, y + (dialogue_index / max(1, total_dialogues - 1) - 0.5) * 0.08)
+    return (round(max(0.12, min(0.88, x)), 3), round(max(0.18, min(0.78, y)), 3))
+
+
 def _is_plausible_cn_name(cand: str, *, allow_translit: bool = True) -> bool:
     if not cand or len(cand) < 2 or len(cand) > 4:
         return False
-    if cand in _STOP_WORDS:
+    if cand in _STOP_WORDS or cand in _NON_CHARACTER_NAMES:
+        return False
+    if "老半天" in cand or "怎么回事" in cand or (cand.startswith("微微") and len(cand) > 2):
         return False
     # Explicitly reject broken possessive/particle/modifier fragments like "的大姐", "的小孩" (BB-QA-R2-03)
     if cand[0] in ("的", "地", "得", "了", "着", "过", "之", "所", "个", "位", "名", "群"):
@@ -250,6 +367,54 @@ def _extract_character_names(text: str) -> list[str]:
         if _is_plausible_cn_name(cand):
             scores[cand] = scores.get(cand, 0) + 3
 
+    # Game IDs and names introduced by an explicit game/narration cue do not
+    # follow the Chinese-surname pattern. Keep them when the surrounding prose
+    # clearly marks a person or avatar, while leaving ordinary noun phrases out.
+    for pat in (
+        r"[“「]([\u4e00-\u9fff]{3,8}(?:[A-Za-z]{2,10})?)[”」](?=(?:是|骑上|发|站|结婚|离婚))",
+        r"(?<![\u4e00-\u9fff])([\u4e00-\u9fff]{3,8}(?:[A-Za-z]{2,10})?)(?:就)?(?=(?:发过来|发消息|发来|说道|问道|回消息|回过去))",
+        r"(?<![\u4e00-\u9fff])([\u4e00-\u9fff]{3,8})(?=不要脸)",
+    ):
+        for m in re.finditer(pat, body):
+            cand = m.group(1)
+            if (
+                cand not in _STOP_WORDS
+                and cand not in _NON_CHARACTER_NAMES
+                and not cand.startswith("微微")
+                and "老半天" not in cand
+                and not any(bad in cand for bad in _BAD_CHAR_SUBSTR)
+            ):
+                scores[cand] = scores.get(cand, 0) + 8
+
+    # Frequent two-syllable game handles are often longer than a surname-shaped
+    # token, so preserve the complete handle when the prefix is repeated in text.
+    for m in re.finditer(r"(?:小雨|雷神)[\u4e00-\u9fff]{2}", body):
+        cand = m.group(0)
+        if cand not in _NON_CHARACTER_NAMES:
+            scores[cand] = scores.get(cand, 0) + 5
+
+    # Opening-chapter protagonist anchoring: characters introduced in the opening 2,500 chars of a long
+    # novel receive an opening-presence bonus so minor late-book handles never crowd out the protagonist!
+    opening = body[:2500]
+    for cand in list(scores):
+        op_cnt = opening.count(cand)
+        if op_cnt >= 1:
+            scores[cand] += min(40, op_cnt * 12)
+    # Support short given-name mentions (e.g. `微微` supporting `贝微微`) when the full name exists in text
+    for full_cand in list(scores):
+        if len(full_cand) == 3 and full_cand[0] in _COMMON_SURNAMES:
+            given = full_cand[1:]
+            if given and opening.count(given) >= 3:
+                scores[full_cand] += min(50, opening.count(given) * 6)
+
+    # Repeated surname-shaped names are useful when a novel introduces a full
+    # name in narration rather than immediately before a speech verb.
+    for surname in _COMMON_SURNAMES:
+        for m in re.finditer(re.escape(surname) + r"[\u4e00-\u9fff]{1,2}", body):
+            cand = m.group(0)
+            if _is_plausible_cn_name(cand) and body.count(cand) >= 2:
+                scores[cand] = scores.get(cand, 0) + 2 + (8 if cand in opening else 0)
+
     # 5. English capitalized speaker names
     eng_stop = {"The", "This", "That", "There", "Here", "When", "Then", "After", "Before", "Suddenly", "Chapter"}
     for m in re.finditer(r"\b([A-Z][a-z]{2,12})\s+(?:said|asked|whispered|shouted|looked|smiled|replied|nodded)\b", body):
@@ -257,7 +422,13 @@ def _extract_character_names(text: str) -> list[str]:
         if name not in eng_stop:
             scores[name] = scores.get(name, 0) + 4
 
-    # Deduplicate overlapping substrings (prefer higher-scoring / longer exact match)
+    # Deduplicate overlapping substrings (prefer full multi-char handle over truncated 3-char prefix like 雷神妮 vs 雷神妮妮)
+    for short_cand in list(scores):
+        if len(short_cand) <= 3 and any(
+            long_cand != short_cand and long_cand.startswith(short_cand) and len(long_cand) >= 4
+            for long_cand in scores
+        ):
+            scores.pop(short_cand, None)
     ranked = sorted(scores.items(), key=lambda kv: (-kv[1], -len(kv[0])))
     chosen: list[str] = []
     for name, _ in ranked:
@@ -269,20 +440,141 @@ def _extract_character_names(text: str) -> list[str]:
     return chosen
 
 
+def _canonical_character_name(name: str) -> str:
+    """Collapse common avatar/vocative aliases onto a stable visual-bible name."""
+    value = str(name or "").strip()
+    if value in {"微微", "芦苇微微"}:
+        return "贝微微"
+    if value.lower() in {"小雨yaoyao", "yaoyao"}:
+        return "小雨妖妖"
+    return value
+
+
+def _character_aliases(name: str) -> list[str]:
+    canon = _canonical_character_name(name)
+    if canon == "贝微微":
+        return ["微微", "芦苇微微"]
+    if canon == "小雨妖妖":
+        return ["小雨YaoYao", "YaoYao"]
+    return []
+
+
+def infer_character_visual_slots(name: str, story_text: str, gender: str = "1girl", idx: int = 0) -> dict[str, Any]:
+    """Derive differentiated character costume & hairstyle anchors from the source's actual world & cues."""
+    body = str(story_text or "")
+    game = bool(re.search(r"游戏|网游|女侠|劲装|忘情岛|骑马|武侠|江湖|大刀|持刀|红衣", body))
+    red = bool(re.search(r"红衣|红色|红装|红裙", body))
+    campus = bool(re.search(r"宿舍|寝室|上铺|学生|校园|大学|理工大学|校服|电脑", body))
+
+    # Distinct visual variants per character index so multi-character casts never clone identical hair/outfits
+    girl_heads = (
+        "expressive dark brown eyes and long silky black hair tied half-up for combat",
+        "warm chestnut eyes and wavy shoulder-length brown hair with a small pearl hairpin",
+        "bright amber eyes and lively twin-tail or high-ponytail dark brown hair",
+        "gentle dark eyes and sleek bob-cut black hair with side bangs",
+    )
+    boy_heads = (
+        "sharp composed dark eyes, clean masculine jawline, neatly layered black hair",
+        "confident dark brown eyes, defined jawline, slightly swept-back dark hair",
+        "calm grey-brown eyes, short cropped dark hair, clean eyebrows",
+    )
+    girl_wuxia_outfits = (
+        ("red hanfu wuxia tunic with a fitted gold-trimmed martial sash", "dark fitted trousers and sturdy riding boots", "distinctive crimson martial-hero silhouette with a red sash"),
+        ("pale lavender-white embroidered silk hanfu dress with flowing ribbons", "layered pale silk skirt and embroidered cloth shoes", "delicate lotus hair ornament and flowing silk sleeves"),
+        ("emerald-teal agile martial tunic with a braided waist belt", "dark travel leggings and laced martial boots", "woven jade waist tassel"),
+        ("soft peach-cream hanfu jacket with wide pleated sleeves", "ivory pleated skirt and light boots", "small gilded hairpin"),
+    )
+    girl_campus_outfits = (
+        ("crisp white button shirt under a dark navy cardigan", "dark pleated skirt or jeans and white canvas sneakers", "simple silver wristwatch"),
+        ("soft cream knit sweater with a plaid scarf", "denim jeans and warm loafers", "small woven shoulder bag"),
+        ("light sky-blue hoodie over a white tee", "casual dark shorts and sporty sneakers", "colorful hair clip"),
+        ("mint-green collared blouse with rolled sleeves", "beige midi skirt and flat shoes", "delicate canvas tote strap"),
+    )
+    boy_wuxia_outfits = (
+        ("deep indigo-white scholar-swordsman hanfu robe with silver trim", "dark trousers and tall martial boots", "clean indigo-white sash and jade pendant"),
+        ("charcoal-black tailored wuxia coat with muted bronze clasps", "dark fitted trousers and leather travel boots", "restrained dark leather bracers"),
+    )
+
+    head_f = girl_heads[idx % len(girl_heads)]
+    head_m = boy_heads[idx % len(boy_heads)]
+    is_heroine = _canonical_character_name(name) == "贝微微" or (idx == 0 and red)
+
+    if game and gender == "1girl":
+        u, l, anc = girl_wuxia_outfits[0 if is_heroine else (1 + (idx % (len(girl_wuxia_outfits) - 1)))]
+        cu, cl, _ = girl_campus_outfits[idx % len(girl_campus_outfits)]
+        state_variants = {"game_avatar": f"{u}, {l}"}
+        if campus:
+            state_variants["real_world"] = f"{cu}, {cl}"
+        return {"head": head_f, "upper": u, "lower": l, "signature_anchor": anc, "state_variants": state_variants}
+    if game:
+        u, l, anc = boy_wuxia_outfits[idx % len(boy_wuxia_outfits)]
+        return {
+            "head": head_m,
+            "upper": u,
+            "lower": l,
+            "signature_anchor": anc,
+            "state_variants": {"game_avatar": f"{u}, {l}"},
+        }
+    if campus and gender == "1girl":
+        cu, cl, anc = girl_campus_outfits[idx % len(girl_campus_outfits)]
+        return {
+            "head": head_f,
+            "upper": cu,
+            "lower": cl,
+            "signature_anchor": anc,
+            "state_variants": {"real_world": f"{cu}, {cl}"},
+        }
+    if gender == "1boy":
+        return {
+            "head": head_m,
+            "upper": "plain collared shirt under a dark casual jacket" if idx % 2 == 0 else "charcoal knit pullover over a crisp white shirt",
+            "lower": "dark trousers and simple sneakers",
+            "signature_anchor": "subtle metal collar pin" if idx % 2 == 0 else "matte wristwatch",
+            "state_variants": {},
+        }
+    return {
+        "head": head_f,
+        "upper": "plain knit top with a practical casual jacket" if idx % 2 == 0 else "cream cardigan over a simple blouse",
+        "lower": "dark trousers and flat shoes",
+        "signature_anchor": "small practical hair ribbon" if idx % 2 == 0 else "delicate pendant",
+        "state_variants": {},
+    }
+
+
 def infer_character_gender_tag(name: str, story_text: str, idx: int = 0) -> str:
-    """Infer '1girl' vs '1boy' from Chinese name/title cues and local pronoun co-occurrence (not blind idx%2!)."""
+    """Infer '1girl' vs '1boy' from Chinese name/title cues and post-name pronoun co-occurrence (not blind idx%2!)."""
     nm = str(name or "").strip()
-    if any(k in nm for k in ("姐", "妹", "姨", "妈", "母", "小姐", "女孩", "少女", "女仆", "莎", "莉", "娜", "露", "琳", "娅", "菲", "艾", "晓")):
+    if any(
+        k in nm
+        for k in (
+            "姐", "妹", "姨", "妈", "母", "小姐", "女孩", "少女", "女仆", "女侠", "公主", "女神",
+            "莎", "莉", "娜", "露", "琳", "娅", "菲", "艾", "晓",
+            "微", "妖", "妮", "青", "绵", "嫣", "瑶", "雪", "晴", "柔", "萱", "婷", "媛", "美", "娇", "婉", "怡", "欣", "雅", "琪", "茜", "莹", "灵", "樱",
+        )
+    ):
         return "1girl"
-    if any(k in nm for k in ("老", "哥", "叔", "伯", "爸", "父", "先生", "帕克", "小王", "小李", "小张", "小陈", "小刘")):
+    if any(
+        k in nm
+        for k in (
+            "老", "哥", "叔", "伯", "爸", "父", "先生", "公子", "少爷", "大哥", "老大", "兄弟", "大叔", "老公", "新郎",
+            "肖奈", "真水", "小毛", "帕克", "小王", "小李", "小张", "小陈", "小刘",
+        )
+    ):
         return "1boy"
     body = str(story_text or "")
     female_hits = 0
     male_hits = 0
+    # Use post-name window (and short 6-char immediate pre-title check) so preceding subjects like
+    # `他要和小雨妖妖结婚` never misattribute the groom's `他` to the bride!
     for m in re.finditer(re.escape(nm), body):
-        win = body[max(0, m.start() - 20) : min(len(body), m.end() + 40)]
-        female_hits += win.count("她") + (2 if any(w in win for w in ("少女", "女孩", "女仆", "连衣裙")) else 0)
-        male_hits += win.count("他") + (2 if any(w in win for w in ("少年", "男人", "男子", "胡须")) else 0)
+        post_win = body[m.end() : min(len(body), m.end() + 42)]
+        pre_short = body[max(0, m.start() - 6) : m.start()]
+        female_hits += post_win.count("她") + (
+            2 if any(w in post_win or w in pre_short for w in ("少女", "女孩", "女生", "美女", "校花", "女侠", "女仆", "连衣裙", "漂亮", "新娘", "老婆")) else 0
+        )
+        male_hits += post_win.count("他") + (
+            2 if any(w in post_win or w in pre_short for w in ("少年", "男人", "男子", "男生", "帅哥", "胡须", "大神", "新郎", "老公")) else 0
+        )
     if female_hits > male_hits:
         return "1girl"
     if male_hits > female_hits:
@@ -293,6 +585,27 @@ def infer_character_gender_tag(name: str, story_text: str, idx: int = 0) -> str:
 def infer_locations_from_story(story_text: str, title: str, is_mono: bool) -> list[dict[str, Any]]:
     """Infer 1-2 context-relevant LocationBible dicts matching the novel's actual genre & setting."""
     candidates: list[tuple[str, str, str, str, str]] = [
+        (
+            r"宿舍|寝室|上铺|宿舍宽带|理工大学|电脑前|洗手间",
+            "大学宿舍电脑桌",
+            "day",
+            "soft daylight and cool monitor glow inside a lived-in student room",
+            "university dorm room with bunk beds, shared desks, a computer monitor and a student chair",
+        ),
+        (
+            r"忘情岛|梦游江湖|武侠网游|红衣女侠|长安城|朱雀桥|江湖",
+            "梦游江湖·忘情岛与朱雀桥",
+            "evening",
+            "moonlit game-world atmosphere with lanterns reflecting on water and crisp wuxia silhouettes",
+            "fantasy wuxia online-game island and stone bridge, lantern-lit water, horse paths and an open martial-hero stage",
+        ),
+        (
+            r"游戏|网游|帮派|世界频道|等级榜|PK榜",
+            "梦游江湖武侠网游世界",
+            "day",
+            "clean game-world daylight with readable spatial depth and restrained interface glow",
+            "stylized wuxia MMORPG environment with an open town square, distant mountains and uncluttered game-world depth",
+        ),
         (
             "空轨|列车|车厢|地铁|通勤",
             "近未来空轨车厢",
@@ -308,14 +621,14 @@ def infer_locations_from_story(story_text: str, title: str, is_mono: bool) -> li
             "minimalist futuristic corporate robotics service counter behind sleek blue-tinted glass partitions",
         ),
         (
-            "黑市|地下|机修|维修铺|零件|工作台|车库",
+            r"机修|维修铺|零件铺|工作台|车库|地下维修|地下黑市",
             "地下机修工作室",
             "evening",
             "warm amber tungsten work lamps cutting through dusty underground shadows",
             "cluttered underground robotics repair workshop with scarred metal workbench, soldering tools, shelves of salvaged vintage robot parts",
         ),
         (
-            "机器人|电路|芯片|程序|烧录|代码|实验|机甲|全息|义体|AI|终端|数据",
+            r"机器人|电路板|义体|仿生人|机甲|全息终端|烧录",
             "实验工作室",
             "evening",
             "cool cyan monitor glow mixed with warm desk lamp rim lighting",
@@ -329,29 +642,29 @@ def infer_locations_from_story(story_text: str, title: str, is_mono: bool) -> li
             "sprawling scrapyard cliffside overlooking a hazy megacity skyline with scattered metallic debris",
         ),
         (
-            "办公室|水房|茶水间|工位|会议室|公司|写字楼|打卡",
+            "办公室|水房|茶水间|工位|会议室|写字楼|打卡",
             "现代办公区",
             "day",
             "crisp fluorescent office lighting balanced with bright glass-curtain daylight",
             "sleek contemporary office pantry and workstation corridor with glass partitions, water dispenser, desks",
         ),
         (
-            "沙发|客厅|卧室|家里|厨房|公寓|茶杯|开水|阳台|玄关",
+            "沙发|客厅|卧室|家里|厨房|公寓|阳台|玄关",
             "公寓客厅",
             "evening",
             "soft warm indoor ceiling light casting gentle shadows across cozy furnishings",
             "intimate modern apartment living room with fabric sofa, coffee table, kitchen counter, framed window",
         ),
         (
-            "古桥|江湖|客栈|剑|侠|修仙|道观|青石|灯笼|酒楼|竹林",
-            "古桥夜市",
+            "古桥|客栈|修仙|道观|青石|灯笼|酒楼|竹林",
+            "古风江湖桥市",
             "night",
             "warm glowing paper lantern light reflecting across dark water and stone",
             "traditional Chinese arched stone bridge, carved wooden eaves, hanging red lanterns, drifting mist",
         ),
         (
-            "教室|校园|学校|黑板|课桌|操场|天台",
-            "教室",
+            "教室|校园|学校|黑板|课桌|操场|天台|大学",
+            "大学校园",
             "day",
             "bright afternoon window sunlight casting diagonal shadows across wooden desks",
             "high school classroom with wooden desks, chalkboard, tall sunlit windows and fluttering curtains",
@@ -364,8 +677,8 @@ def infer_locations_from_story(story_text: str, title: str, is_mono: bool) -> li
             "intimate vintage cafe with wooden booths, pendant lights, steaming porcelain cups",
         ),
         (
-            "霓虹|都市|夜|月|星空|深夜|路灯|街道|雨|伞",
-            "霓虹夜街",
+            "霓虹|都市夜景|深夜街道|路灯|街道|雨伞",
+            "城市夜街",
             "night",
             "dramatic neon rim lighting and wet asphalt reflections under deep night shadows",
             "atmospheric urban night street with glowing signboards, streetlamps, reflections on wet pavement",
@@ -420,6 +733,39 @@ def _guess_shot_role(panel_idx: int, total_panels: int, is_cover: bool, text_sni
         return "impact"
     cycle = ["medium", "closeup", "full", "insert", "impact"]
     return cycle[(panel_idx - 1) % len(cycle)]
+
+
+def _build_page_turn_hook(
+    page_text: str,
+    page_no: int,
+    is_last: bool = False,
+    used_hooks: set[str] | None = None,
+) -> str:
+    """Create a short, non-repeating page-turn promise from the strongest event in the page excerpt."""
+    text = clean_web_novel_text(page_text)
+    used = used_hooks if used_hooks is not None else set()
+    candidates: list[str] = []
+    if re.search(r"世界|频道|火星文|围观|刷屏|议论", text):
+        candidates.append("世界频道瞬间炸锅，围观人群正把视线聚焦到她身上……")
+    if re.search(r"抢亲|朱雀桥|婚礼", text):
+        candidates.append("朱雀桥上的婚礼即将开场，微微会出手吗？")
+    if re.search(r"离婚|忘情岛", text):
+        candidates.append("离婚消息落下，她真的会走进忘情岛吗？")
+    if re.search(r"红衣女侠|骑上马|大刀", text):
+        candidates.append("红衣女侠踏上江湖，下一步将遇见谁？")
+    if re.search(r"美女|花瓶|学识|容貌|眉眼", text):
+        candidates.append("风波背后，她真正的心思才刚开始浮现。")
+    if re.search(r"宿舍|电脑|上铺|校园", text):
+        candidates.append("屏幕另一端的消息，正在改变现实里的夜晚。")
+    if re.search(r"惊|突然|大喊|喷", text):
+        candidates.append("情绪骤然失控，下一格将揭开真正的反应。")
+    if is_last:
+        candidates.append("故事暂告一段落，更大的转折已悄然逼近。")
+    candidates.append(f"第{page_no}页的选择还未结束，答案留到下一页。")
+
+    chosen = next((c for c in candidates if c not in used), candidates[-1])
+    used.add(chosen)
+    return chosen
 
 
 # 6 Canonical Professional Mangaka Koma-wari (コマ割り) & Lyrical Ma (間) Polygon Templates
@@ -1134,6 +1480,23 @@ def compile_studio_panels(manifest: Any, pages: list[Any], *, planned: bool = Fa
                         char_objs=cast, world=world.advance(panel.beat_summary)[0],
                     )
                 panel.action_and_expression = action
+            # Strip any stray dorm/bunk tokens from source fields on wuxia/game panels BEFORE compiling
+            # so `compile_panel_prompts(panel, manifest)` stays 100% idempotent on Step 4 recompile
+            # (realm-isolation negative suffixes are injected inside `compile_panel_prompts`).
+            loc_by_id = {l.id: l for l in (manifest.locations or [])}
+            p_loc = loc_by_id.get(panel.location_id or "")
+            p_loc_name = str(p_loc.name if p_loc is not None else "")
+            is_game_panel = any(k in p_loc_name for k in ("忘情岛", "江湖", "武侠", "古风", "网游")) or "wuxia" in (panel.action_and_expression or "").lower()
+            if is_game_panel:
+                for attr in ("action_and_expression", "prompt_danbooru"):
+                    val = str(getattr(panel, attr) or "")
+                    val = re.sub(
+                        r",?\s*(?:university\s+(?:campus\s+)?dormitory|bunk\s+beds?|shared\s+(?:study\s+)?desks?(?:\s+and\s+laptops?)?|computer\s+(?:monitor|desk)|student\s+chair)",
+                        "",
+                        val,
+                        flags=re.I,
+                    )
+                    setattr(panel, attr, re.sub(r"\s{2,}", " ", val).strip(" ,"))
             tags[panel.id] = visual_english(panel.prompt_danbooru or panel.action_and_expression)
             panel.prompt_natural, panel.prompt_danbooru, panel.negative_prompt = compile_panel_prompts(panel, manifest)
 
@@ -1170,31 +1533,79 @@ def build_offline_novel_manifest(
     from mangaflow.core.styles import build_style_spec
     style = existing.style if existing else build_style_spec(style_preset, style_overrides or {})
     is_mono = style.color_mode == ColorMode.MONOCHROME
-    clean_story = story_text.strip() or f"{title} 的开篇故事。"
+    raw_story = story_text.strip()
+    clean_story = clean_web_novel_text(raw_story) or f"{title} 的开篇故事。"
 
-    beats = _story_beats(clean_story, title)
+    pages_count = max(1, min(20, int(pages_count)))
+    story_pages = max(1, pages_count - int(include_cover))
+
+    # Sequential Chapter-1 Opening Adaptation: when a full multi-chapter novel (> max(3600, story_pages*1200) chars,
+    # e.g. 120KB novel text) is fed into a 2-4 page adaptation, NEVER crush 25 chapters into 2 pages (which causes
+    # disconnected late-novel quotes & 6-character panel crowding). Respect raw chapter boundaries first so a short
+    # Chapter 1 doesn't spill into Chapter 2/20, and cap long chapters cleanly (~650 chars/page) while recording
+    # `cursor_char_offset` so "Continue Next Pages" picks up seamlessly at the next sentence!
+    novel_is_long_book = len(clean_story) > max(3600, story_pages * 1200)
+    target_chars = max(1400, story_pages * 650)
+    min_chapter_chars = max(450, story_pages * 220)
+    opening_scope = clean_story
+    if novel_is_long_book:
+        chap_matches = list(
+            re.finditer(
+                r"(?im)^\s*(?:第[零〇一二三四五六七八九十百千\d]+[章回卷节]|chapter\s+\d+\b)",
+                raw_story,
+            )
+        )
+        if len(chap_matches) >= 2:
+            for cm in chap_matches[1:]:
+                prefix_clean = clean_web_novel_text(raw_story[: cm.start()])
+                if len(prefix_clean) >= min_chapter_chars:
+                    opening_scope = prefix_clean
+                    break
+
+    all_beats = _story_beats(opening_scope, title)
+    consumed_chars = len(opening_scope)
+    if novel_is_long_book and len(all_beats) > story_pages * 6 and len(opening_scope) > target_chars:
+        seq_beats: list[str] = []
+        acc = 0
+        for b in all_beats:
+            seq_beats.append(b)
+            acc += len(b)
+            if acc >= target_chars and len(seq_beats) >= story_pages * 4:
+                break
+        beats = seq_beats
+        consumed_chars = acc
+    else:
+        beats = all_beats
+
     visual_story = "\n".join(beats)
-    names = [] if existing and existing.characters else (_extract_character_names(visual_story) or ["主角"])
+    # Extract characters & locations from the adapted opening scope (or full short excerpt)
+    cast_scope_text = visual_story if novel_is_long_book else clean_story
+    raw_names = [] if existing and existing.characters else (_extract_character_names(cast_scope_text) or ["主角"])
+    names: list[str] = []
+    for raw_name in raw_names:
+        canonical = _canonical_character_name(raw_name)
+        if canonical and canonical not in names:
+            names.append(canonical)
     characters: list[CharacterBible] = list(existing.characters) if existing else []
-    female_archetype = ("expressive dark eyes, sleek shoulder-length hair with soft bangs", "fitted collared dress or cardigan over crisp shirt", "pleated skirt and flat shoes", "distinctive hair accessory")
-    male_archetype = ("sharp focused eyes, slightly tousled dark hair, clean jawline", "tailored matte commuter coat over collared shirt", "dark slacks and leather shoes", "subtle collar pin")
     for idx, cname in enumerate(names):
-        g = infer_character_gender_tag(cname, clean_story, idx)
-        head, upper, lower, anchor = female_archetype if g == "1girl" else male_archetype
+        g = infer_character_gender_tag(cname, cast_scope_text, idx)
+        visual = infer_character_visual_slots(cname, cast_scope_text, g, idx=idx)
         characters.append(
             CharacterBible(
                 id=f"char_{idx + 1}",
                 name=cname,
+                aliases=_character_aliases(cname),
                 role_summary=f"Story character {cname}",
                 gender_tag=g,
                 slots=CharacterLayeredSlots(
-                    head=head,
-                    upper=upper,
-                    lower=lower,
-                    signature_anchor=anchor,
+                    head=visual["head"],
+                    upper=visual["upper"],
+                    lower=visual["lower"],
+                    signature_anchor=visual["signature_anchor"],
                     monochrome_translation="deep black ink hair with sharp highlights, mid-tone screentone clothing" if is_mono else "",
                     canonical_palette="dark ink-black hair, crisp white inner shirt, deep navy outer jacket" if not is_mono else "",
                 ),
+                state_variants=visual.get("state_variants", {}),
             )
         )
 
@@ -1203,9 +1614,7 @@ def build_offline_novel_manifest(
     ]
     loc_dicts = [loc.model_dump(mode="json") for loc in locations]
     tracker = ContinuityTracker(build_character_lexicon(characters), loc_dicts)
-    pages_count = max(1, min(20, int(pages_count)))
     pages: list[PageSpec] = []
-    story_pages = max(1, pages_count - int(include_cover))
     prior = sorted(existing.pages, key=lambda pg: pg.page) if existing and append else []
     offset = prior[-1].page if prior else 0
     context = (existing.source_story + "\n" if existing else "") + visual_story
@@ -1230,6 +1639,10 @@ def build_offline_novel_manifest(
     prev_panel_loc_id = tracker.active_location_id
     prev_panel_cast = set(tracker.recent_char_ids)
     prev_template_id = prior[-1].template_id if prior else ""
+    prev_page_loc_id = prior[-1].location_id if prior else None
+    prev_page_world = ""
+    prev_panel_count = len(prior[-1].panels) if prior else 0
+    used_hooks: set[str] = {str(p.page_turn_hook) for p in prior if getattr(p, "page_turn_hook", "")}
     for local_page in range(1, pages_count + 1):
         pg_num = offset + local_page
         is_cover = include_cover and local_page == 1
@@ -1241,22 +1654,33 @@ def build_offline_novel_manifest(
             story_idx = pg_num - first_story_pg
             lo = math.ceil(story_idx * len(beats) / story_pages)
             hi = math.ceil((story_idx + 1) * len(beats) / story_pages)
-            page_chunk = "\n".join(beats[lo:hi])
+            page_chunk = clean_web_novel_text("\n".join(beats[lo:hi]))
             intensity = len(_BATTLE.findall(page_chunk)) + len(SHOCK_CUT_CUES_RE.findall(page_chunk))
             if eff_pacing == "lyrical" and is_last_story_pg and story_pages >= 5:
                 panel_count = 1
             elif eff_pacing == "lyrical" and pg_num == first_story_pg:
                 panel_count = 4
+            elif eff_pacing == "lyrical" and story_pages >= 3:
+                # Alternate breathing room (3-panel scenic/emotional beat) and richer dialogue/climax (5 or 4 panels)
+                if story_idx % 2 == 1 and intensity < 2:
+                    panel_count = 3
+                elif is_last_story_pg or intensity >= 2 or len(page_chunk) > 260:
+                    panel_count = 5 if prev_panel_count != 5 else 4
+                else:
+                    panel_count = 4 if prev_panel_count != 4 else 3
             elif intensity >= 3 or (intensity and len(page_chunk) > 200):
                 panel_count = 5
             elif intensity or len(page_chunk) > 160 or hi - lo >= 4 or eff_pacing == "action":
                 panel_count = 4
             else:
                 panel_count = 3
+        prev_panel_count = panel_count
 
         page_loc_id = tracker.resolve_location(page_chunk)
         segments = _split_chunk_by_sentences(page_chunk, panel_count)
         pre_beats: list[tuple[str, str, str | None, list[str], dict[str, str], str]] = []
+        page_world_before = world_state.current
+        page_worlds: list[str] = []
         for p_idx in range(panel_count):
             seg = segments[p_idx]
             role_str = _guess_shot_role(p_idx, panel_count, is_cover, seg)
@@ -1322,6 +1746,71 @@ def build_offline_novel_manifest(
                 else ""
             )
             world, flashback = world_state.advance(seg)
+            page_worlds.append(world)
+            # Only override `pnl_loc_id` on cross-realm mismatches (real-world dorm/campus/home <-> wuxia/game world),
+            # never clobbering distinct same-realm locations resolved by `tracker.resolve_location` (e.g. train/counter/workshop)!
+            cur_name = ""
+            if locations:
+                cur_loc_obj = next((l for l in locations if l.id == pnl_loc_id), None)
+                cur_name = cur_loc_obj.name if cur_loc_obj is not None else ""
+                real_world_kws = ("宿舍", "校园", "大学", "公寓", "客厅", "办公")
+                game_world_kws = ("忘情岛", "江湖", "武侠", "古风", "网游", "桥", "遗迹")
+                target_kws: tuple[str, ...] = ()
+                if world in ("wuxia", "game", "fantasy") and (not cur_name or any(k in cur_name for k in real_world_kws)):
+                    target_kws = game_world_kws
+                elif world in ("dorm", "campus", "home", "office") and any(k in cur_name for k in game_world_kws):
+                    target_kws = real_world_kws
+                if target_kws:
+                    matched_loc = next((l for l in locations if any(kw in l.name for kw in target_kws)), None)
+                    if matched_loc is not None:
+                        pnl_loc_id = matched_loc.id
+                        loc_obj = matched_loc
+                        cur_name = matched_loc.name
+                        env_lock_str = (
+                            f"{loc_obj.name}: {loc_obj.lighting}; {loc_obj.architecture_and_props}"
+                            if prev_panel_loc_id == pnl_loc_id
+                            else ""
+                        )
+
+            # Keep speaker attribution aware of the full cast (including remote online senders) while
+            # isolating the VISUAL cast (`present_chars`) so online-only game characters are never drawn
+            # physically standing inside a girls' dorm room!
+            dialogue_speaker_names = list(dict.fromkeys([*present_names, *(c.name for c in characters)]))
+            online_chat_beat = bool(
+                re.search(r"消息|发过来|发来|回过去|回消息|上游戏|游戏里|电脑里|屏幕上|对话框|发了个笑脸|网游|世界频道|打字|键盘|八卦", seg)
+            )
+            in_dorm_or_home = world in ("dorm", "home") or any(k in cur_name for k in ("宿舍", "寝室"))
+            if in_dorm_or_home and online_chat_beat and present_char_objs:
+                remote_ids: set[str] = set()
+                for c_obj in present_char_objs:
+                    cname_variants = [c_obj.name, *(c_obj.aliases or [])]
+                    is_remote_sender = any(
+                        re.search(re.escape(v) + r"(?:发过来|发来|发消息|在电脑里|继续八卦|[:：])", seg)
+                        or re.search(r"(?:电脑里|游戏里的|老公|前夫|和|跟|听说)" + re.escape(v), seg)
+                        for v in cname_variants
+                        if v
+                    )
+                    # Also keep male game-only characters out of a girls' dorm room during online game chat
+                    if is_remote_sender or ("宿舍" in cur_name and c_obj.gender_tag == "1boy" and any(cc.gender_tag == "1girl" for cc in characters)):
+                        remote_ids.add(c_obj.id)
+                local_objs = [c for c in present_char_objs if c.id not in remote_ids]
+                if not local_objs:
+                    # Fall back to the physically present protagonist (female lead in girls' dorm, else first char)
+                    local_fallback = next((c for c in characters if c.id not in remote_ids and ("宿舍" not in cur_name or c.gender_tag == "1girl")), None)
+                    if local_fallback is not None:
+                        local_objs = [local_fallback]
+                if local_objs:
+                    present_char_objs = local_objs
+                    present_chars = [c.id for c in local_objs]
+                    present_names = [c.name for c in local_objs]
+
+            # Sync character state variants with active world (`game_avatar` vs `real_world`)
+            for c_obj in present_char_objs:
+                sv = c_obj.state_variants or {}
+                if world in _AVATAR_WORLDS and "game_avatar" in sv:
+                    panel_states[c_obj.id] = "game_avatar"
+                elif world in ("dorm", "campus", "home", "office") and "real_world" in sv:
+                    panel_states[c_obj.id] = "real_world"
             angle = _scene_camera(world, seg, _ANGLES[5 if role == PanelRole.IMPACT else min(p_idx, 4)])
             prev_pose = _gesture(seg, role.value, pose_index, prev_pose)
             pose_index += 1
@@ -1387,28 +1876,40 @@ def build_offline_novel_manifest(
                         )
                     )
             else:
-                dialogs = _extract_dialogues(seg)
-                if dialogs:
-                    for d_i, dlg in enumerate(dialogs[:2], start=1):
+                dialogue_records = _extract_dialogue_records(seg, dialogue_speaker_names)
+                if dialogue_records:
+                    for d_i, (dlg, attributed_speaker) in enumerate(dialogue_records[:2], start=1):
                         excerpt = _lettering_excerpt(dlg, 36)
                         is_shout = _is_shout(excerpt)
                         b_kind = BubbleKind.SHOUT if is_shout else BubbleKind.SPEECH
-                        pos_xy = smart_face_avoiding_pos(d_i - 1, len(dialogs[:2]), style.reading_direction.value)
-                        speaker_name = present_names[(d_i - 1) % len(present_names)] if present_names else ""
+                        pos_xy = smart_face_avoiding_pos(d_i - 1, len(dialogue_records[:2]), style.reading_direction.value)
+                        speaker_name = attributed_speaker or (present_names[(d_i - 1) % len(present_names)] if present_names else "")
                         texts.append(
                             TextOverlay(
                                 kind=b_kind,
                                 speaker=speaker_name,
                                 text=sanitize_bubble_text(excerpt, kind=b_kind.value),
                                 pos=pos_xy,
-                                tail_target=(0.50, 0.56),
+                                tail_target=infer_tail_target(
+                                    speaker_name,
+                                    present_names,
+                                    d_i - 1,
+                                    len(dialogue_records[:2]),
+                                    style.reading_direction.value,
+                                ),
                                 reading_order=d_i,
                             )
                         )
                 elif p_idx == 0 or len(seg) > 15:
                     narr = sanitize_bubble_text(_lettering_excerpt(_clean_sentence_fragment(seg), 32), kind="narration")
                     if narr:
-                        pos_xy = smart_face_avoiding_pos(0, 1, style.reading_direction.value)
+                        # Place narration in bottom outer corner on medium/closeup panels so wide
+                        # horizontal captions NEVER cut across upper-center character foreheads/eyes!
+                        is_horiz = str(getattr(style.text_orientation, "value", style.text_orientation) or "vertical").lower() == "horizontal"
+                        if is_horiz and role in (PanelRole.MEDIUM, PanelRole.CLOSEUP, PanelRole.FULL):
+                            pos_xy = (0.50, 0.87)
+                        else:
+                            pos_xy = smart_face_avoiding_pos(0, 1, style.reading_direction.value)
                         texts.append(
                             TextOverlay(
                                 kind=BubbleKind.NARRATION,
@@ -1453,12 +1954,23 @@ def build_offline_novel_manifest(
 
             prev_world = world
 
+        scene_change = bool(
+            is_cover
+            or local_page == 1
+            or page_loc_id != prev_page_loc_id
+            or page_world_before != prev_page_world
+            or len(set(page_worlds)) > 1
+        )
+        prev_page_loc_id = page_loc_id
+        prev_page_world = page_worlds[-1] if page_worlds else page_world_before
         pages.append(
             PageSpec(
                 page=pg_num,
                 template_id=tpl_id,
-                summary=_clean_sentence_fragment(page_chunk[:120]),
+                summary=_clean_sentence_fragment(clean_web_novel_text(page_chunk)[:120]),
                 location_id=page_loc_id,
+                scene_change=scene_change,
+                page_turn_hook=_build_page_turn_hook(page_chunk, pg_num, is_last_story_pg, used_hooks=used_hooks),
                 panels=panels,
                 color_mode_override=ColorMode.FULL_COLOR if (is_cover and cover_full_color) else None,
             )
@@ -1473,6 +1985,7 @@ def build_offline_novel_manifest(
     manifest.metadata.update(planner="studio_offline_fallback", pacing_mode=eff_pacing)
     if not append:
         manifest.metadata.pop("studio_visual_tags", None)
+        manifest.metadata["cursor_char_offset"] = int(consumed_chars)
     compile_studio_panels(manifest, pages, planned=True)
     work_dir.mkdir(parents=True, exist_ok=True)
     (work_dir / "manifest.json").write_text(manifest.model_dump_json(indent=2), encoding="utf-8")

@@ -353,7 +353,7 @@ export const SpatialPosterCard: React.FC<SpatialPosterCardProps> = ({
             </div>
 
             <p className="text-[11px] text-studio-muted leading-snug">
-              一键生成适配小红书 / B站 / X 的 3:4 商业发布海报，或将全套成品打包为典藏合集 `.ZIP`。
+              一键生成适配小红书 / B站 / X 的 3:4 商业发布海报，或将全套成品打包为典藏合集 .ZIP。
             </p>
 
             {/* Obsidian / Porcelain Theme Switcher */}

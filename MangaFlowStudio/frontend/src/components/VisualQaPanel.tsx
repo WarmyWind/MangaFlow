@@ -4,7 +4,6 @@ import {
   BookOpen,
   CheckCircle2,
   Columns2,
-  Download,
   Film,
   Loader2,
   Pin,
@@ -127,8 +126,46 @@ interface PageQaHealthBarProps {
   onRepairFlaggedPanel?: () => void;
 }
 
-export function QaReviewItems({ dimensions, passed }: { dimensions?: string[]; passed?: boolean }) {
+export function QaReviewItems({
+  dimensions,
+  passed,
+  compact = false,
+}: {
+  dimensions?: string[];
+  passed?: boolean;
+  compact?: boolean;
+}) {
+  const [expanded, setExpanded] = React.useState(false);
   if (!dimensions?.length) return null;
+  if (compact) {
+    return (
+      <div data-testid="qa-review-items" className="relative inline-flex items-center">
+        <button
+          type="button"
+          onClick={() => setExpanded((v) => !v)}
+          title={`待人工抽检项：${dimensions.join('、')}`}
+          className="h-6 px-2 rounded-full studio-badge-amber text-[10.5px] font-medium inline-flex items-center gap-1 whitespace-nowrap hover:brightness-110 transition"
+        >
+          <span>待人工抽检项</span>
+          <span className="font-mono text-[10px] opacity-85">({dimensions.length})</span>
+        </button>
+        {expanded && (
+          <div className="absolute right-0 top-7 z-40 w-64 rounded-xl spatial-popover border border-studio-borderStrong p-2.5 shadow-lg space-y-1.5">
+            <div className="text-[11px] font-semibold text-studio-text">
+              {passed ? '已测基础项通过（建议抽检未测维度）' : '建议人工抽检以下维度'}
+            </div>
+            <div className="flex flex-wrap gap-1">
+              {dimensions.map((item) => (
+                <span key={item} className="rounded-md px-1.5 py-0.5 text-[10.5px] studio-badge-amber">
+                  {item}
+                </span>
+              ))}
+            </div>
+          </div>
+        )}
+      </div>
+    );
+  }
   return (
     <div data-testid="qa-review-items" className="w-full flex flex-wrap items-center gap-x-2 gap-y-1 text-[12px] leading-5">
       {passed && <strong className="text-studio-text">已测基础项通过（建议抽检未测维度）</strong>}
@@ -154,7 +191,7 @@ export const PageQaHealthBar: React.FC<PageQaHealthBarProps> = ({
   onOpenReader,
   onOpenFilmstripWall,
   onTogglePinboard,
-  onOpenExportModal,
+  onOpenExportModal: _onOpenExportModal,
   onRepairFlaggedPanel,
 }) => {
   const score = pageReport ? Math.round(pageReport.score ?? pageReport.average_score) : null;
@@ -162,7 +199,7 @@ export const PageQaHealthBar: React.FC<PageQaHealthBarProps> = ({
   return (
     <div
       data-testid="page-qa-health-bar"
-      className="px-2.5 xl:px-3 py-1 spatial-glass border-b border-studio-border flex flex-col gap-1 shrink-0 overflow-hidden relative z-10"
+      className="px-2.5 xl:px-3 py-1 spatial-glass border-b border-studio-border flex flex-col gap-1 shrink-0 overflow-visible relative z-20"
     >
       <span className="sr-only">
         {FOUR_DOMAINS.map((dom) => (
@@ -264,20 +301,14 @@ export const PageQaHealthBar: React.FC<PageQaHealthBarProps> = ({
               </button>
             )}
 
-            <button
-              type="button"
-              data-testid="topbar-quick-publish-btn"
-              onClick={onOpenExportModal}
-              className="h-7 px-2 rounded-full hover:bg-studio-surface/85 text-[11px] font-medium text-studio-secondary hover:text-studio-text flex items-center gap-1 whitespace-nowrap active:scale-[0.96] transition"
-            >
-              <Download className="w-3 h-3 studio-emerald-text" />
-              <span className="hidden 2xl:inline">多格式发布</span>
-              <span className="2xl:hidden">发布</span>
-            </button>
+            <QaReviewItems
+              dimensions={pageReport?.unverified_dimensions}
+              passed={pageReport?.passed}
+              compact
+            />
           </div>
         }
       />
-      <QaReviewItems dimensions={pageReport?.unverified_dimensions} passed={pageReport?.passed} />
     </div>
   );
 };

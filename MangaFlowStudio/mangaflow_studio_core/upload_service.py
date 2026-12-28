@@ -96,7 +96,7 @@ def _build_preview_urls(source_path: Path, total_pages: int, page_start: int | N
     if tot <= 0:
         return {"page_start": 1, "page_end": 1}, []
     p_lo = max(1, min(tot, int(page_start or 1)))
-    default_hi = min(tot, p_lo + 19)
+    default_hi = min(tot, p_lo + 3)
     p_hi = max(p_lo, min(tot, int(page_end or default_hi)))
     # Cap preview strip response to 48 URLs per request so UI renders instantaneously
     q_path = urllib.parse.quote(str(source_path), safe="")
@@ -154,7 +154,7 @@ def inspect_comic_source(
             "page_count": total,
             "total_pages": total,
             "format": "images",
-            "suggested_range": {"page_start": 1, "page_end": min(total, 20) if total else 1},
+            "suggested_range": {"page_start": 1, "page_end": min(total, 4) if total else 1},
             "selected_range": sel_range,
             "pages_meta": pages_meta,
             "preview_urls": previews,
@@ -192,7 +192,7 @@ def inspect_comic_source(
             "page_count": total,
             "total_pages": total,
             "format": str(info_dict.get("format") or primary.suffix.lstrip(".")),
-            "suggested_range": {"page_start": 1, "page_end": min(total, 20) if total else 1},
+            "suggested_range": {"page_start": 1, "page_end": min(total, 4) if total else 1},
             "selected_range": sel_range,
             "pages_meta": pages_meta,
             "preview_urls": previews,
@@ -288,15 +288,24 @@ async def handle_multipart_upload(
     projects_dir: Path,
     category: str = "auto",
 ) -> dict[str, Any]:
-    """Save one or more uploaded files (novel, comic, or style reference images) and inspect them."""
+    """Save one or more uploaded files (novel, comic, or style reference images) with SHA-256 deduplication."""
     reader = await request.multipart()
     uploads_root = ensure_uploads_dir(projects_dir)
+    index_path = uploads_root / "_sha256_index.json"
+    sha_index: dict[str, str] = {}
+    if index_path.is_file():
+        try:
+            loaded = json.loads(index_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                sha_index = {str(k): str(v) for k, v in loaded.items() if isinstance(k, str) and isinstance(v, str)}
+        except Exception:
+            sha_index = {}
+
     batch_id = f"{time.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
     batch_dir = uploads_root / batch_id
-    batch_dir.mkdir(parents=True, exist_ok=True)
-
-    saved_files: list[Path] = []
+    staged_items: list[tuple[Path, str, str, str]] = []  # (tmp_path, fname, ext, sha256)
     detected_category = category
+    index_dirty = False
 
     while True:
         part = await reader.next()
@@ -316,20 +325,62 @@ async def handle_multipart_upload(
                 detected_category = "novel"
             elif ext in ALLOWED_COMIC_EXTS:
                 detected_category = "comic"
-        target = batch_dir / fname
-        idx = 1
-        while target.exists():
-            target = batch_dir / f"{Path(fname).stem}_{idx}{ext}"
-            idx += 1
+
+        tmp_path = uploads_root / f".tmp_{uuid.uuid4().hex[:10]}{ext}"
         hasher = hashlib.sha256()
-        with target.open("wb") as fh:
+        with tmp_path.open("wb") as fh:
             while True:
                 chunk = await part.read_chunk(128 * 1024)
                 if not chunk:
                     break
                 hasher.update(chunk)
                 fh.write(chunk)
-        saved_files.append(target)
+        staged_items.append((tmp_path, fname, ext, hasher.hexdigest()))
+
+    saved_files: list[Path] = []
+    deduplicated_flags: list[bool] = []
+    # Deduplicate single-file uploads (e.g. large 100MB MOBI/PDF/CBZ/novel archives);
+    # for multi-file image batches, keep every uploaded page inside `batch_dir` so directory page numbering stays intact!
+    allow_dedup = len(staged_items) == 1
+    for tmp_path, fname, ext, digest in staged_items:
+        reused: Path | None = None
+        if allow_dedup:
+            existing_rel = sha_index.get(digest)
+            if existing_rel:
+                cand = (uploads_root / existing_rel).resolve()
+                if cand.is_file() and cand.is_relative_to(uploads_root.resolve()):
+                    reused = cand
+        if reused is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            saved_files.append(reused)
+            deduplicated_flags.append(True)
+        else:
+            batch_dir.mkdir(parents=True, exist_ok=True)
+            target = batch_dir / fname
+            idx = 1
+            while target.exists():
+                target = batch_dir / f"{Path(fname).stem}_{idx}{ext}"
+                idx += 1
+            os.replace(tmp_path, target)
+            if allow_dedup:
+                try:
+                    sha_index[digest] = str(target.relative_to(uploads_root)).replace("\\", "/")
+                    index_dirty = True
+                except ValueError:
+                    pass
+            saved_files.append(target)
+            deduplicated_flags.append(False)
+
+    if index_dirty:
+        try:
+            tmp_idx = uploads_root / f".sha256_{uuid.uuid4().hex[:6]}.json"
+            tmp_idx.write_text(json.dumps(sha_index, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(tmp_idx, index_path)
+        except OSError:
+            pass
 
     if not saved_files:
         raise web.HTTPBadRequest(text=json.dumps({"error": "No files uploaded"}), content_type="application/json")
@@ -350,13 +401,15 @@ async def handle_multipart_upload(
     return {
         "batch_id": batch_id,
         "category": detected_category,
+        "deduplicated": any(deduplicated_flags),
         "files": [
             {
                 "name": p.name,
                 "path": str(p),
                 "size_bytes": p.stat().st_size,
+                "deduplicated": dedup,
             }
-            for p in saved_files
+            for p, dedup in zip(saved_files, deduplicated_flags)
         ],
         "inspection": inspection,
     }

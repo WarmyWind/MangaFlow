@@ -656,16 +656,18 @@ def _framing_guidance_natural(role: PanelRole) -> str:
 
 # Studio keeps prose, lettering and cast labels in the manifest only. The renderer
 # consumes visual descriptions, including on Step 4 recompiles and MOSS JSON layouts.
+# Keep positive FRAME_LOCK free of pink-elephant text/letter/bubble nouns (enforced in TEXT_NEGATIVE).
 FRAME_LOCK = (
-    "single continuous frame, strictly no text, no Chinese/Japanese/English letters, "
-    "no speech bubbles, no book cover typography, no watermark, no inset or split panels"
+    "single continuous borderless full-bleed artwork, unified single camera view, "
+    "clean unlettered illustration"
 )
 INK_LOCK = "pure black and white ink, monochrome, neutral grayscale halftone screentones, zero color"
 TEXT_NEGATIVE = (
     "text, Chinese text, Japanese text, English letters, gibberish, garbled text, "
     "book cover typography, subtitles, speech bubbles, legacy speech bubble, balloon outlines, "
-    "SFX lettering, watermark, scanlation credit, signature, logo, UI, multi-panel comic page, "
-    "split screen, inset panel, picture-in-picture, panel borders, duplicate composition"
+    "SFX lettering, katakana sfx, faux caption box, corner text box, watermark, scanlation credit, "
+    "signature, logo, UI, multi-panel comic page, split screen, inset panel, picture-in-picture, "
+    "panel borders, duplicate composition, overexposed whiteout, bleached highlights"
 )
 
 
@@ -714,19 +716,53 @@ def _studio_visual_prompts(
     mono = color_mode == ColorMode.MONOCHROME
     style = manifest.style
     if mono:
-        medium = "Japanese manga, crisp variable weight ink contours and expressive hatching"
+        medium = (
+            "Japanese manga, crisp variable weight G-pen ink contours, decisive solid ink blacks, "
+            "layered halftone screentones and expressive hatching"
+        )
     elif color_mode != style.color_mode:
-        medium = "luminous full color anime illustration, painterly shading"
+        medium = (
+            "luminous full color anime illustration, clean 2D cel shading with grounded shadows, "
+            "balanced midtone exposure and atmospheric depth"
+        )
     else:
-        medium = style.art_style
+        medium = (
+            f"{style.art_style}, crisp 2D cel-anime ink discipline, grounded shadow values, "
+            "balanced midtone exposure and atmospheric lighting depth"
+        )
     action = visual_english(panel.action_and_expression)
+    role_val = getattr(panel.role, "value", str(panel.role)).lower()
+    is_solo_panel = (
+        len(panel.character_ids) == 1
+        and role_val not in ("scenery", "establishing", "group", "crowd")
+        and not re.search(r"\b(?:crowd|group\s+of|bystanders?|commuters?)\b", action, re.I)
+    )
+    solo_prefix = "solo single focal character, " if is_solo_panel else ""
+    solo_neg = "duplicate character, clone, multiple identical people, twin copy" if is_solo_panel else ""
+    loc_obj = manifest.get_location(panel.location_id) if panel.location_id else None
+    loc_ctx = f"{loc_obj.name if loc_obj else ''} {loc_obj.architecture_and_props if loc_obj else ''} {action}"
+    is_wuxia_game_panel = bool(
+        is_avatar_scene(action)
+        or re.search(r"忘情岛|梦游江湖|武侠|网游|江湖|wuxia|mmorpg|ancient\s+chinese|martial[\s-]*hero", loc_ctx, re.I)
+    )
+    is_dorm_panel = bool(
+        not is_wuxia_game_panel
+        and re.search(r"宿舍|寝室|dormitory|bunk\s+beds?|dorm\s+room", loc_ctx, re.I)
+    )
+    realm_isolation_neg = (
+        "modern dormitory, bunk beds, computer desk, laptop"
+        if is_wuxia_game_panel
+        else ("ancient wuxia robes, hanfu, sword, curved saber, fantasy armor" if is_dorm_panel else "")
+    )
     negative = _dedupe_tags(", ".join((
         COLOR_MODE_DANBOORU_NEGATIVE[color_mode], COMMON_ARTIFACT_NEGATIVES, style.extra_negative or "",
-        "scanlation watermark, translator credit box, garbled katakana" if panel.redraw_source_path else "",
+        solo_neg,
+        realm_isolation_neg,
+        "scanlation watermark, translator credit box, garbled katakana, faux japanese caption box" if panel.redraw_source_path else "",
         "modern streetwear, business shirt, blouse, hoodie, jeans, school uniform" if is_avatar_scene(action) else "",
         "outdoors, rooftop, open sky, horizon" if "enclosed interior" in action else "",
     )))
-    natural, negative = lock_visual_prompt(f"{action} {medium}. {style.line_style}.", negative, mono)
+    natural, negative = lock_visual_prompt(f"{solo_prefix}{action}. {medium}. {style.line_style}.", negative, mono)
     dan, _ = lock_visual_prompt(f"{tags}, {medium}, clean lineart", negative, mono)
     return sanitize_for_visual_safety(natural), sanitize_for_visual_safety(dan), negative
 
@@ -1858,7 +1894,9 @@ def compile_location_sheet_prompt(
         f"{lead} {style.art_style}. {style.line_style}. "
         f"Palette: {style.color_palette}.{mono_clause}{redraw_clause} {view_clause}. {desc} "
         f"FULL-BLEED edge-to-edge artwork with ZERO white margin and ZERO black outer border. "
-        f"Strictly NO humans, NO characters, NO text, NO speech bubbles, NO panel frames."
+        f"Strictly NO humans, NO characters, NO text, NO speech bubbles, NO panel frames. "
+        f"Match the same 2D manga/anime drawing dimension as the character reference sheets, with crisp uniform 2D G-pen ink lineart, "
+        f"clean flat-to-soft anime cel shading planes, grounded shadow values, and restrained architectural clutter."
     )
     loc_prefix = (
         STYLE_PRESET_DANBOORU_PREFIX.get(style.preset)
@@ -1887,6 +1925,11 @@ def compile_location_sheet_prompt(
         neg_raw = f"{_strip_3d_negatives(neg_raw)}, {THREE_D_TARGET_NEGATIVES}"
     elif redraw_mode == RedrawMode.THREE_D_TO_2D:
         neg_raw = f"{neg_raw}, 3d, cgi, blender, unreal engine, photorealistic, pbr shading"
+    else:
+        neg_raw = (
+            f"{neg_raw}, photorealistic, architectural photo, 3d render, CGI, PBR, realistic camera lens, "
+            "airbrush painting, heavy airbrush gradients, painterly concept art, oil painting, overexposed whiteout"
+        )
     neg = _dedupe_tags(neg_raw)
     return natural, danbooru, neg
 
@@ -1980,6 +2023,7 @@ def compile_moss_json_layout(
     summary_bits.append("Single continuous borderless illustration filling 100% of the canvas edge-to-edge with zero panel borders, zero split lines, and zero printed text.")
 
     items: list[dict[str, Any]] = []
+    item_chars: list[CharacterBible] = []
     if has_multi_regions:
         regions = regions_pack["regions"]  # type: ignore[index]
         # Distribute non-overlapping horizontal bounding boxes cleanly across the canvas
@@ -2002,6 +2046,7 @@ def compile_moss_json_layout(
                     "bbox": _norm_rect_to_moss_yxyx(x0, y0, x1, y1, w, h),
                 }
             )
+            item_chars.append(ch)
     else:
         cid = panel.character_ids[0]
         ch = manifest.get_character(cid)
@@ -2015,20 +2060,29 @@ def compile_moss_json_layout(
                     "bbox": _norm_rect_to_moss_yxyx(0.16, 0.05, 0.84, 0.97, w, h),
                 }
             )
+            item_chars.append(ch)
 
     if not items:
         return None
     if panel.id in (manifest.metadata.get("studio_visual_tags") or {}):
         # The generic layout includes location names and default outfits. Keep only
-        # the visual plan and stable facial traits when crossing worlds.
+        # the visual plan, explicit gender identity, and stable facial traits when crossing worlds.
         summary_bits = [visual_english(a) for a in ref_anchors or []]
         summary_bits.append(compile_panel_prompts(panel, manifest)[0])
+        avatar_mode = is_avatar_scene(panel.action_and_expression)
         for idx, item in enumerate(items):
-            char = manifest.get_character(panel.character_ids[idx]) if idx < len(panel.character_ids) else None
+            char = item_chars[idx] if idx < len(item_chars) else (
+                manifest.get_character(panel.character_ids[idx]) if idx < len(panel.character_ids) else None
+            )
+            gender_word = (
+                "female"
+                if (char and char.gender_tag == "1girl")
+                else ("male" if (char and char.gender_tag == "1boy") else "character")
+            )
             head = visual_english(char.slots.head) if char and char.slots else ""
-            if is_avatar_scene(panel.action_and_expression):
+            if avatar_mode:
                 head = _strip_weapons_and_clothing_from_anchor(head)
-            item["caption"] = f"Subject {idx + 1}, {head}".rstrip(", ")
+            item["caption"] = f"Subject {idx + 1} ({gender_word}), {head}".rstrip(", ")
     return {
         "summary": {"caption": sanitize_for_visual_safety(" ".join(summary_bits))},
         "items": items,
@@ -2184,6 +2238,9 @@ def bind_moss_json_picture_refs(
 
                 items = parsed.get("items")
                 if isinstance(items, list) and char_pic_pairs:
+                    traits = "face and hairstyle only" if identity_only else "face, hairstyle, and outfit"
+                    used_pic_idxs: set[int] = set()
+                    unmatched_items: list[dict[str, Any]] = []
                     for item in items:
                         if not isinstance(item, dict) or item.get("label") != "character":
                             continue
@@ -2191,14 +2248,29 @@ def bind_moss_json_picture_refs(
                         if not cap or "Picture " in cap:
                             continue
                         cap_low = cap.lower()
+                        matched_pair = None
                         for pic_idx, base_name, raw_lbl in char_pic_pairs:
                             bn_low = base_name.lower()
                             if cap_low.startswith(bn_low) or f"{bn_low}:" in cap_low or f"{bn_low}：" in cap_low:
-                                traits = "face and hairstyle only" if identity_only else "face, hairstyle, and outfit"
-                                item["caption"] = (
-                                    f"Exact character from Picture {pic_idx} ({raw_lbl}), strictly matching Picture {pic_idx}'s {traits} — {cap}"
-                                )
+                                matched_pair = (pic_idx, base_name, raw_lbl)
                                 break
+                        if matched_pair is not None:
+                            pic_idx, _bn, raw_lbl = matched_pair
+                            used_pic_idxs.add(pic_idx)
+                            item["caption"] = (
+                                f"Exact character from Picture {pic_idx} ({raw_lbl}), strictly matching Picture {pic_idx}'s {traits} — {cap}"
+                            )
+                        else:
+                            unmatched_items.append(item)
+
+                    # Positional fallback for Studio ASCII labels (`Subject 1 (female), ...`) where character names
+                    # were intentionally kept out of the textless prompt: match in order to remaining char Pictures!
+                    remaining_pairs = [p for p in char_pic_pairs if p[0] not in used_pic_idxs]
+                    for item, (pic_idx, _bn, raw_lbl) in zip(unmatched_items, remaining_pairs):
+                        cap = str(item.get("caption", "")).strip()
+                        item["caption"] = (
+                            f"Exact character from Picture {pic_idx} ({raw_lbl}), strictly matching Picture {pic_idx}'s {traits} — {cap}"
+                        )
                 return json.dumps(parsed, ensure_ascii=False)
         except Exception:
             pass
@@ -2237,4 +2309,11 @@ def compile_moss_panel_prompt(
     base_nat = (panel.prompt_natural or "").strip()
     if not base_nat:
         base_nat, _, _ = compile_panel_prompts(panel, manifest)
+    role = getattr(panel.role, "value", str(panel.role)).lower()
+    action_low = str(panel.action_and_expression or "").lower()
+    group_scene = role in {"group", "crowd"} or any(token in action_low for token in ("crowd", "group of", "multiple identical"))
+    if len(panel.character_ids) == 1 and not group_scene:
+        solo_guard = "solo, single main character focus, render exactly one instance of the protagonist"
+        if solo_guard not in base_nat.lower():
+            base_nat = f"{solo_guard}. {base_nat}".strip()
     return f"{ref_prefix}\n\n{base_nat}".strip() if ref_prefix else base_nat

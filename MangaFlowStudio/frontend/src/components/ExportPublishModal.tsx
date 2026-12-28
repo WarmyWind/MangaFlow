@@ -17,7 +17,7 @@ import {
   Sparkles,
   X,
 } from 'lucide-react';
-import { studioApi } from '../api/client';
+import { ApiError, studioApi } from '../api/client';
 import { AnimaticVideoStudioCard } from './AnimaticVideoStudioCard';
 import { LANG_META_FALLBACK } from './LocalizationModal';
 import { SpatialExportReveal, SpatialPosterCard, playSuccessAura } from './spatial2100';
@@ -89,7 +89,8 @@ export const ExportPublishModal: React.FC<ExportPublishModalProps> = ({
     setErrorMsg('');
     try {
       if (!await confirmLanguageUse(project.id, exportLang, '导出')) return;
-      const res = await studioApi.exportProjectFormats(project.id, {
+      const request = (allowDraft: boolean) => studioApi.exportProjectFormats(project.id, {
+        allow_draft: allowDraft,
         format: target,
         formats: target === 'all' ? ['pdf', 'webtoon', 'cbz', 'animatic_html'] : [target],
         language: exportLang,
@@ -98,6 +99,14 @@ export const ExportPublishModal: React.FC<ExportPublishModalProps> = ({
         webtoon_gutter: webtoonGutter,
         recompose,
       });
+      let res: ProjectExportResponse;
+      try {
+        res = await request(false);
+      } catch (error) {
+        if (!(error instanceof ApiError) || error.code !== 'incomplete_artwork') throw error;
+        if (!window.confirm(error.message + '\n是否另存为草稿？草稿不会替换正式版。')) return;
+        res = await request(true);
+      }
       setLastResult(res);
       await onExported?.(res);
       playSuccessAura();
@@ -112,7 +121,7 @@ export const ExportPublishModal: React.FC<ExportPublishModalProps> = ({
               : target === 'animatic_html'
                 ? `离线动态漫画 HTML5 导出完成（共 ${res.animatic_beats || project.pages.length} 镜）${langTag}！`
                 : `通用漫画包 CBZ 导出完成${langTag}！`;
-      onToast(label, 'success');
+      onToast(res.draft ? '已另存为草稿，仍需补齐分格。' : label, res.draft ? 'info' : 'success');
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
       setErrorMsg(msg);
@@ -197,6 +206,11 @@ export const ExportPublishModal: React.FC<ExportPublishModalProps> = ({
           </div>
         </div>
 
+        {project.pages.some((page) => page.completed_panels < page.total_panels || !page.total_panels) && (
+          <div role="status" className="px-5 py-2 studio-badge-amber text-[13px]">
+            有页面尚未绘制完整，发布前请补齐分格。静态漫画和 HTML 可另存为草稿。
+          </div>
+        )}
         {exportLang !== 'zh' && !review.ready && (
           <div data-testid="export-language-warning" role="status"
             className="px-5 py-2 flex items-center justify-between gap-2 studio-badge-amber text-[13px]">

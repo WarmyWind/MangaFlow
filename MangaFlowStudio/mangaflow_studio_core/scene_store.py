@@ -174,7 +174,7 @@ def _estimate_and_clamp_bubble_box(
     return round(cx, 2), round(cy, 2), round(bw, 2), round(bh, 2), round(px, 4), round(py, 4)
 
 
-def _build_scene_from_manifest(project_dir: Path, page_num: int) -> dict[str, Any]:
+def _build_scene_from_manifest(project_dir: Path, page_num: int, *, persist: bool = True) -> dict[str, Any]:
     """Hydrate a structured `scene/page_XX.json` from existing `manifest.json` + `versions.json`."""
     manifest = _read_json(project_dir / "manifest.json")
     if not isinstance(manifest, dict):
@@ -371,7 +371,8 @@ def _build_scene_from_manifest(project_dir: Path, page_num: int) -> dict[str, An
     sp_m_hyd = int(sp_hyd.stat().st_mtime * 1000) if has_sp_hyd and sp_hyd is not None else 0
     scene["has_source_page"] = has_sp_hyd
     scene["source_page_url"] = f"/api/workbench/projects/{project_dir.name}/source-page/{page_num}?t={sp_m_hyd}" if has_sp_hyd else ""
-    _write_json(_scene_file(project_dir, page_num), scene)
+    if persist:
+        _write_json(_scene_file(project_dir, page_num), scene)
     return scene
 
 
@@ -381,7 +382,11 @@ def load_page_scene(projects_dir: Path, project_id: str, page_num: int, *, refre
     spath = _scene_file(pdir, page_num)
     scene = _read_json(spath)
     if not isinstance(scene, dict) or "panels" not in scene or "bubbles" not in scene:
-        return _build_scene_from_manifest(pdir, page_num)
+        with get_project_io_lock(pdir.name):
+            current = _read_json(spath)
+            if not isinstance(current, dict) or "panels" not in current or "bubbles" not in current:
+                return _build_scene_from_manifest(pdir, page_num)
+            scene = current
 
     # Always canonicalize project_id to the live project folder ID so copied/renamed projects never 404 on PUT /scene!
     scene["project_id"] = pdir.name
@@ -584,6 +589,14 @@ def _sync_scene_bubbles_to_manifest(project_dir: Path, page_num: int, scene: dic
     _write_json(mpath, manifest)
 
 
+class SceneRevisionConflict(ValueError):
+    """A newer edit was committed after the caller loaded its scene."""
+
+    def __init__(self, revision: int):
+        super().__init__(f"页面已更新至版本 {revision}，请合并修改后重新保存。")
+        self.revision = revision
+
+
 def save_page_scene(projects_dir: Path, project_id: str, page_num: int, scene: dict[str, Any]) -> dict[str, Any]:
     """Persist `scene/page_XX.json` with incremented revision, strict reading order, & sanitized full-width CJK text.
 
@@ -591,7 +604,15 @@ def save_page_scene(projects_dir: Path, project_id: str, page_num: int, scene: d
     moved compared to the previously persisted scene so WYSIWYG drags & script nudges are never silently undone!
     """
     pdir = _resolve_project_dir(projects_dir, project_id)
+    with get_project_io_lock(pdir.name):
+        return _save_page_scene_locked(pdir, page_num, scene)
+
+
+def _save_page_scene_locked(pdir: Path, page_num: int, scene: dict[str, Any]) -> dict[str, Any]:
     prev_scene = _read_json(_scene_file(pdir, page_num))
+    revision = int((prev_scene or {}).get("revision") or 0)
+    if prev_scene is not None and int(scene.get("revision") or 0) != revision:
+        raise SceneRevisionConflict(revision)
     prev_coords: dict[str, tuple[float, float]] = {}
     if isinstance(prev_scene, dict):
         for pb in prev_scene.get("bubbles") or []:
@@ -608,7 +629,7 @@ def save_page_scene(projects_dir: Path, project_id: str, page_num: int, scene: d
                 b["manual_position"] = True
 
     scene["project_id"] = pdir.name
-    scene["revision"] = int(scene.get("revision") or 0) + 1
+    scene["revision"] = revision + 1
     scene["updated_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
     _sync_scene_bubbles_to_manifest(pdir, page_num, scene)
     _write_json(_scene_file(pdir, page_num), scene)
@@ -618,6 +639,11 @@ def save_page_scene(projects_dir: Path, project_id: str, page_num: int, scene: d
 def rebuild_scene_from_manifest(projects_dir: Path, project_id: str, page_num: int) -> dict[str, Any]:
     """Force rebuild `scene/page_XX.json` from `manifest.json` (e.g. after `reletter`), preserving font choices & strict order."""
     pdir = _resolve_project_dir(projects_dir, project_id)
+    with get_project_io_lock(pdir.name):
+        return _rebuild_scene_locked(pdir, page_num)
+
+
+def _rebuild_scene_locked(pdir: Path, page_num: int) -> dict[str, Any]:
     prev = _read_json(_scene_file(pdir, page_num))
     prev_rev = int(prev.get("revision") or 0) if isinstance(prev, dict) else 0
     prev_fonts_by_id: dict[str, str] = {}
@@ -667,7 +693,7 @@ def rebuild_scene_from_manifest(projects_dir: Path, project_id: str, page_num: i
                     if str(tx.get("font_family") or "").strip():
                         manifest_has_font.add((pid, str(tx.get("text") or "")))
 
-    scene = _build_scene_from_manifest(pdir, page_num)
+    scene = _build_scene_from_manifest(pdir, page_num, persist=False)
     if isinstance(prev, dict):
         scene["active_language"] = prev_active_lang
         scene["available_languages"] = prev_avail_langs
@@ -1085,7 +1111,10 @@ def apply_project_lettering_font(
                             pdf_target = pages_dir / f"{project_id}.pdf"
                     else:
                         pdf_target = pages_dir / f"{project_id}.pdf"
-                    export_pages_to_pdf(pdf_page_paths, pdf_target)
+                    export_pages_to_pdf(
+                        pdf_page_paths, pdf_target, style=style_dict, title=fresh_manifest.get("title", ""),
+                        language=load_workbench_meta(pdir).get("active_language") or fresh_manifest.get("language"),
+                    )
                     fresh_manifest["output_pdf"] = str(pdf_target)
                     pdf_url = _file_url_for(pdir, pdf_target)
 

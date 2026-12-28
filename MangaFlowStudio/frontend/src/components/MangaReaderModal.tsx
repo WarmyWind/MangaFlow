@@ -214,7 +214,6 @@ export const MangaReaderModal: React.FC<MangaReaderModalProps> = ({
   const [cloudClips, setCloudClips] = useState<AnimaticCloudClip[]>([]);
   const [livingEnabled, setLivingEnabled] = useState<boolean>(true);
   const [livingPanelsMap, setLivingPanelsMap] = useState<Record<string, LivingPanelEntry>>({});
-  const [autoHeroIds, setAutoHeroIds] = useState<string[]>([]);
   const [panelLayersMap, setPanelLayersMap] = useState<Record<string, PanelLayersResponse>>({});
   const layersInFlightRef = useRef<Set<string>>(new Set());
 
@@ -233,7 +232,6 @@ export const MangaReaderModal: React.FC<MangaReaderModalProps> = ({
       .then((res) => {
         if (cancelled) return;
         setLivingPanelsMap(res.panels || {});
-        setAutoHeroIds(res.auto_hero_panels || []);
       })
       .catch(() => {});
     return () => {
@@ -241,25 +239,18 @@ export const MangaReaderModal: React.FC<MangaReaderModalProps> = ({
     };
   }, [open, project?.id]);
 
-  // Compute active living panels per page (explicit non-static panels, or auto-hero fallback!)
+  // Only display living-panel badges/animations on panels explicitly configured as non-static!
+  // (Never fabricate a dynamic badge on pure-static projects that have 0 living panels enabled.)
   const livingByPage = useMemo(() => {
     const allEntries = Object.values(livingPanelsMap);
-    const hasExplicit = allEntries.some((e) => e.mode !== 'static');
     const byPage: Record<number, LivingPanelEntry[]> = {};
     for (const entry of allEntries) {
-      const active =
-        entry.mode !== 'static' ||
-        (!hasExplicit && (entry.is_auto_hero || autoHeroIds.includes(entry.panel_id)));
-      if (!active) continue;
-      const effective: LivingPanelEntry =
-        entry.mode !== 'static'
-          ? entry
-          : { ...entry, mode: 'living_fx', preset: entry.preset || 'parallax_dolly' };
-      if (!byPage[effective.page]) byPage[effective.page] = [];
-      byPage[effective.page].push(effective);
+      if (entry.mode === 'static') continue;
+      if (!byPage[entry.page]) byPage[entry.page] = [];
+      byPage[entry.page].push(entry);
     }
     return byPage;
-  }, [autoHeroIds, livingPanelsMap]);
+  }, [livingPanelsMap]);
 
   // Milestone 8: Lazily fetch & cache 0-VRAM 2.5D split layers (`bg_url`, `fg_url`, `glow_mask_url`)
   // for active living panels on the visible page(s) so LivingPanelStage renders real 4-plane depth!

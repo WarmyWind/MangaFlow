@@ -294,6 +294,7 @@ function renderPresetIcon(presetId: string): React.ReactNode {
 const ROLE_SHORT_ZH: Record<string, string> = {
   establishing: '远景',
   wide: '广角',
+  scenery: '空镜',
   medium: '中景',
   closeup: '特写',
   close_up: '特写',
@@ -309,10 +310,22 @@ const ROLE_SHORT_ZH: Record<string, string> = {
   dialogue: '对话',
 };
 
-function formatPanelRoleZh(role?: string): string {
-  const key = (role || '').trim().toLowerCase();
-  if (!key) return '静态格';
-  return ROLE_SHORT_ZH[key] || role || '静态格';
+function inferPanelShotLabelZh(panel: DirectorTimelinePanelItem, idx: number, total: number): string {
+  const roleKey = (panel.role || '').trim().toLowerCase();
+  if (roleKey && roleKey !== 'medium' && ROLE_SHORT_ZH[roleKey]) {
+    return ROLE_SHORT_ZH[roleKey];
+  }
+  const summary = (panel.beat_summary || '').toLowerCase();
+  if (/wide|panorama|establishing|horizon|远景|全景|建立|空镜/.test(summary)) return '远景';
+  if (/close[\s-]?up|portrait|eyes|特写|近景/.test(summary)) return '特写';
+  if (/impact|climax|explosion|burst|高潮|冲击|爆发/.test(summary)) return '高潮';
+  if (panel.rect && panel.rect.length === 4 && panel.rect[2] > 0 && panel.rect[3] > 0) {
+    const ar = Math.abs(panel.rect[2]) / Math.max(1, Math.abs(panel.rect[3]));
+    if (ar >= 1.75) return idx === 0 ? '远景' : '宽幅';
+    if (ar <= 0.62) return '竖镜';
+    if (idx === total - 1 && total >= 3 && ar >= 1.15) return '主格';
+  }
+  return ROLE_SHORT_ZH[roleKey] || '中景';
 }
 
 const WAVE_BAR_HEIGHTS = [0.46, 0.92, 0.68, 1.0, 0.56];
@@ -371,6 +384,7 @@ export const DirectorTimelineStrip: React.FC<DirectorTimelineStripProps> = ({
 
       return {
         id,
+        panel,
         order: typeof panel.index_in_page === 'number' ? panel.index_in_page + 1 : idx + 1,
         role: panel.role || '',
         beatSummary: panel.beat_summary || '',
@@ -482,7 +496,7 @@ export const DirectorTimelineStrip: React.FC<DirectorTimelineStripProps> = ({
               ? 'AI 动态格'
               : item.isLiving
                 ? palette.label
-                : formatPanelRoleZh(item.role);
+                : inferPanelShotLabelZh(item.panel, idx, beatItems.length);
             const activeTextColor = isGflow
               ? isLight
                 ? '#065f46'
@@ -536,7 +550,7 @@ export const DirectorTimelineStrip: React.FC<DirectorTimelineStripProps> = ({
                   }
                 }}
                 className={`group relative rounded-xl border cursor-pointer overflow-hidden transition-all duration-200 outline-none focus-visible:ring-2 focus-visible:ring-indigo-400/80 ${
-                  compact ? 'px-2 py-1 min-w-[74px]' : 'px-2.5 py-1.5 min-w-[88px]'
+                  compact ? 'px-1.5 py-1 min-w-[60px] flex-1 max-w-[112px]' : 'px-2.5 py-1.5 min-w-[82px]'
                 }`}
                 style={{
                   flex: `${item.durationSec} 1 0%`,

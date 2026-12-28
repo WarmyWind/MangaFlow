@@ -27,6 +27,11 @@ let sseEventRequests = 0;
 
 function trackBrowserErrors(page) {
   page.on('pageerror', (err) => errors.push(`PAGEERROR: ${err.message}`));
+  page.on('response', (res) => {
+    if (res.status() >= 400) {
+      errors.push(`HTTP_${res.status()}: ${res.request().method()} ${res.url()}`);
+    }
+  });
   page.on('console', (msg) => {
     if (msg.type() === 'error') errors.push(`CONSOLE_ERROR: ${msg.text()}`);
     if (msg.type() === 'warning' && msg.text().toLowerCase().includes('willreadfrequently')) {
@@ -105,7 +110,7 @@ async function exerciseLaunchpad(browser) {
   const { inspection } = await (await upload).json();
   assert.equal(inspection.chapter_count, 2, 'The novel fixture must have two non-empty chapters');
   workspaceBook = { path: inspection.path, name: file.name };
-  assert.match(await summary.innerText(), /首句 · 雨夜门铃响了/);
+  await summary.getByText(/首句 · 雨夜门铃响了/).waitFor();
   await summary.getByText(/她推开木门/).waitFor();
   assert.match(await summary.innerText(), /本地文件 · 青苔与灯塔.txt/);
   assert.equal(await starter.getAttribute('aria-pressed'), 'false');

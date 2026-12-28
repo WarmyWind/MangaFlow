@@ -46,13 +46,91 @@ from mangaflow.director.prompt_compiler import (
     compile_moss_json_layout,
     compile_moss_panel_prompt,
     compile_moss_whole_page_json_layout,
+    compile_location_sheet_prompt,
 )
 from mangaflow.director.templates import materialize_template
 from mangaflow.providers.base import ImageGenRequest, ReferenceAttachment
-from mangaflow.providers.comfyui import ComfyUIProvider
+from mangaflow.providers.comfyui import ComfyUIProvider, resolve_comfyui_lora_name
 
 
 MANGAFLOW_ROOT = Path(__file__).resolve().parents[1]
+
+
+def test_comfyui_lora_resolution_normalizes_path_and_comfyui_suffix() -> None:
+    available = [r"MOSS/Style/MOSS-Image-Anime-LoRA-ComfyUI.safetensors"]
+    assert resolve_comfyui_lora_name(r"MOSS\Style\MOSS-Image-Anime-LoRA.safetensors", available) == available[0]
+    assert resolve_comfyui_lora_name("MOSS.Style.MOSS Image Anime LoRA.safetensors", available) == available[0]
+    assert resolve_comfyui_lora_name("missing.safetensors", available) is None
+
+
+def test_moss_redraw_routes_bw_colorize_and_commercial_remaster_differently() -> None:
+    base = ComfyUIConfig(
+        architecture="moss_image",
+        moss_depth_control_lora="depth.safetensors",
+        moss_depth_control_strength=0.72,
+        moss_depth_control_end=0.62,
+        moss_edit_node_mode="none",
+    )
+    provider = ComfyUIProvider(base)
+    available_nodes = {"MOSSImageControl", "DepthAnythingV2Preprocessor"}
+    bw = ImageGenRequest(
+        panel_id="bw",
+        prompt_natural="clean anime colorization",
+        width=1024,
+        height=1024,
+        source_image_path="source.png",
+        metadata={"redraw_mode": "colorize", "redraw_mode_id": "bw_to_full_color"},
+    )
+    redraw = ImageGenRequest(
+        panel_id="redraw",
+        prompt_natural="rough webcomic scene",
+        negative_prompt="",
+        width=1344,
+        height=768,
+        source_image_path="source.png",
+        metadata={"redraw_mode": "remaster", "redraw_mode_id": "webcomic_to_anime_color"},
+    )
+    bw_spec = provider._resolve_moss_depth_control(bw, available_nodes=available_nodes)
+    redraw_spec = provider._resolve_moss_depth_control(redraw, available_nodes=available_nodes)
+    assert bw_spec and bw_spec[1] >= 0.78 and bw_spec[2] >= 0.58
+    assert redraw_spec and redraw_spec[1] <= 0.50 and redraw_spec[2] <= 0.48
+    wf = provider.build_workflow(
+        redraw,
+        uploaded_source_name="source.png",
+        available_nodes=available_nodes,
+        available_loras=["depth.safetensors"],
+        resolved_seed=7,
+    )
+    assert wf["34"]["inputs"]["strength"] <= 0.50
+    assert "rough amateur sketch" in wf["5"]["inputs"]["text"]
+    assert "crisp controlled G-pen lineart" in wf["4"]["inputs"]["text"]
+
+
+def test_moss_solo_prompt_adds_clone_guard() -> None:
+    cfg = ComfyUIConfig(architecture="moss_image", moss_edit_node_mode="none")
+    provider = ComfyUIProvider(cfg)
+    req = ImageGenRequest(
+        panel_id="solo",
+        prompt_natural="one hero standing in a wide street",
+        negative_prompt="",
+        width=1344,
+        height=768,
+        metadata={"num_characters": 1, "panel_role": "medium"},
+    )
+    wf = provider.build_workflow(req, resolved_seed=9)
+    assert "single main character focus" in wf["4"]["inputs"]["text"]
+    assert "duplicate character" in wf["5"]["inputs"]["text"]
+
+
+def test_location_reference_inherits_2d_style_and_rejects_realism() -> None:
+    style = build_style_spec("full_color_anime")
+    loc = LocationBible(
+        id="loc_ref", name="station", time_of_day="day", lighting="soft daylight",
+        architecture_and_props="clean station platform",
+    )
+    natural, _dan, negative = compile_location_sheet_prompt(loc, style, view="wide")
+    assert "same 2D manga/anime drawing dimension" in natural
+    assert "photorealistic" in negative and "3d render" in negative
 
 
 def test_moss_config_and_exportable_workflow_templates():
@@ -680,3 +758,12 @@ def test_moss_comic2manga_depth_control_bubble_cleaner_and_surgical_edit(tmp_pat
     cjk_prompt = wf_cjk["4"]["inputs"]["prompt"]
     assert "Picture 1" in cjk_prompt
     assert "噬魂" not in cjk_prompt and "落魂谷鬼洞" not in cjk_prompt and "manga magazine" not in cjk_prompt.lower()
+
+
+def test_moss_textless_preserves_cjk_scene_description():
+    prompt = "晨光下的海港，黄雨衣管理员手提铜灯走过石板路。"
+    clean = ComfyUIProvider._strip_cjk_for_moss_textless_prompt
+    assert clean(prompt) == prompt
+    assert "林川" not in clean("Picture 1 (林川) stands by the sea")
+    data = {"summary": {"caption": prompt}, "items": [{"caption": prompt}]}
+    assert json.loads(clean(json.dumps(data, ensure_ascii=False))) == data

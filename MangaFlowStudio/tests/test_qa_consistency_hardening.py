@@ -10,7 +10,7 @@ import numpy as np
 import pytest
 from PIL import Image, ImageDraw, ImageFont
 
-from mangaflow_studio_core import models_catalog, style_lock
+from mangaflow_studio_core import models_catalog, panel_ops, pro_presets, style_lock
 from mangaflow_studio_core.continuity_engine import audit_manifest_continuity
 from mangaflow_studio_core.visual_qa_agent import (
     inspect_page_visual_consistency,
@@ -270,6 +270,71 @@ def test_invalid_book_does_not_pin_unsafe_anchor(tmp_path: Path) -> None:
     path, _ = _project(tmp_path, _bubble(), Image.new("RGB", (400, 250), "#4488aa"))
     assert not style_lock.ensure_project_style_anchor(tmp_path, path.name)["master_style_anchor_path"]
     assert not (path / "workbench_meta.json").exists()
+
+
+def test_style_anchor_filters_failed_qa_and_uses_qa_score(tmp_path: Path) -> None:
+    path, _ = _project(tmp_path, _art(), _art("#d47a54"))
+    (path / "workbench_meta.json").write_text(
+        json.dumps({"panels": {
+            "p1_1": {"qa_score": 60, "qa_passed": False},
+            "p1_2": {"qa_score": 92, "qa_passed": True},
+        }}),
+        encoding="utf-8",
+    )
+    locked = style_lock.get_project_style_lock(tmp_path, path.name)
+    eligible = [c["panel_id"] for c in locked["candidate_anchors"] if c["eligible"]]
+    assert eligible == ["p1_2"]
+    assert style_lock.ensure_project_style_anchor(tmp_path, path.name)["master_style_anchor_path"] == "panels/p1_2.png"
+
+
+def test_pro_preset_resolves_cached_comfyui_lora_filename(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        "mangaflow_studio_core.lora_hub.scan_installed_loras",
+        lambda: {"moss-image-anime-lora-comfyui.safetensors": r"MOSS\Style\MOSS-Image-Anime-LoRA-ComfyUI.safetensors"},
+    )
+    resolved, skipped = pro_presets._resolve_preset_loras_against_local_comfyui({
+        "loras": [{"name": r"MOSS\Style\MOSS-Image-Anime-LoRA.safetensors", "strength": 0.4}]
+    })
+    assert skipped == []
+    assert resolved["loras"][0]["name"].replace("\\", "/") == "MOSS/Style/MOSS-Image-Anime-LoRA-ComfyUI.safetensors"
+
+
+def test_color_project_never_reports_color_bleed_in_style_audit(tmp_path: Path) -> None:
+    path, _ = _project(tmp_path, _art("#d47a54"), _art("#4c88d1"), style="full_color_anime")
+    audit = style_lock.audit_project_style_coherence(tmp_path, path.name)
+    assert audit["summary"]["color_bleed_count"] == 0
+    assert audit["summary"]["monochrome_color_bleed_count"] == 0
+
+
+def test_visual_qa_deducts_style_lock_p0_drift(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path, _ = _project(tmp_path, _art())
+
+    def fake_style_audit(*_args, **_kwargs) -> dict:
+        return {"outliers": [{
+            "panel_id": "p1_1", "severity": "P0", "drift_sigma": 3.54,
+            "flags": ["airbrush_otome_drift"],
+        }]}
+
+    monkeypatch.setattr(style_lock, "audit_project_style_coherence", fake_style_audit)
+    report = asyncio.run(inspect_page_visual_consistency(
+        session=None, projects_dir=tmp_path, project_id=path.name, page=1, persist_qa=False,
+    ))
+    assert report["score"] < 100
+    assert any(d["defect_type"] == "style_drift" for d in report["defects"])
+    assert any("画风离群" in d["description"] for d in report["defects"])
+
+
+def test_corner_stamp_cleaner_removes_outer_frame_and_keeps_subject_area(tmp_path: Path) -> None:
+    image = Image.new("RGB", (400, 320), "#bfc7d0")
+    draw = ImageDraw.Draw(image)
+    draw.rectangle((280, 242, 395, 315), outline="black", width=7)
+    draw.text((300, 260), "漢化", fill="black")
+    draw.rectangle((90, 90, 220, 280), fill="#7d8b9a")
+    source = tmp_path / "stamp.png"
+    image.save(source)
+    with Image.open(__import__("io").BytesIO(panel_ops.clean_redraw_source(source))) as cleaned:
+        assert cleaned.getpixel((282, 245)) != (0, 0, 0)
+        assert cleaned.getpixel((150, 150)) == image.getpixel((150, 150))
 
 
 def test_workspace_discovery_hides_docs_and_review_outputs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

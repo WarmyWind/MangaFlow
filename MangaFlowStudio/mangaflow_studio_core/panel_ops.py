@@ -261,17 +261,256 @@ def _prepare_moss_charref_bytes(ref_path: str, *, panel_role: str = "", crop_sin
         return buf.getvalue()
 
 
+def _fill_mask_from_boundary(im: Image.Image, mask: Any) -> Image.Image:
+    """Seamless 4-way unmasked boundary interpolation (fills removed credit boxes cleanly with surrounding paper/margin)."""
+    import numpy as np
+    from PIL import ImageFilter
+
+    mask_bool = np.asarray(mask, dtype=np.uint8) > 127
+    if not mask_bool.any():
+        return im
+    w, h = im.size
+    orig_arr = np.asarray(im, dtype=np.float32)
+    valid = ~mask_bool
+    fallback_rgb = orig_arr[valid].mean(axis=0) if valid.any() else np.array([248.0, 248.0, 248.0], dtype=np.float32)
+
+    iw = min(w, 512)
+    ih = max(32, int(round(h * iw / float(w))))
+    small_im = im.resize((iw, ih), Image.Resampling.BILINEAR)
+    # Lightly pre-smooth boundary colors used ONLY for 4-way extrapolation into the mask so
+    # halftone dots or ink strokes along a corner edge never extrude into 1D barcode stripes.
+    small_rgb = np.asarray(small_im.filter(ImageFilter.GaussianBlur(radius=1.8)), dtype=np.float32)
+    mask_img = Image.fromarray((mask_bool.astype(np.uint8) * 255), mode="L")
+    small_m = np.asarray(mask_img.resize((iw, ih), Image.Resampling.NEAREST), dtype=np.uint8) > 127
+    small_v = ~small_m
+    inf_d = float(iw + ih)
+
+    l_col = small_rgb.copy(); l_dist = np.where(small_v, 0.0, inf_d)
+    for x in range(1, iw):
+        m_x = small_m[:, x]
+        l_col[m_x, x] = l_col[m_x, x - 1]
+        l_dist[m_x, x] = l_dist[m_x, x - 1] + 1.0
+    r_col = small_rgb.copy(); r_dist = np.where(small_v, 0.0, inf_d)
+    for x in range(iw - 2, -1, -1):
+        m_x = small_m[:, x]
+        r_col[m_x, x] = r_col[m_x, x + 1]
+        r_dist[m_x, x] = r_dist[m_x, x + 1] + 1.0
+    t_col = small_rgb.copy(); t_dist = np.where(small_v, 0.0, inf_d)
+    for y in range(1, ih):
+        m_y = small_m[y, :]
+        t_col[y, m_y] = t_col[y - 1, m_y]
+        t_dist[y, m_y] = t_dist[y - 1, m_y] + 1.0
+    b_col = small_rgb.copy(); b_dist = np.where(small_v, 0.0, inf_d)
+    for y in range(ih - 2, -1, -1):
+        m_y = small_m[y, :]
+        b_col[y, m_y] = b_col[y + 1, m_y]
+        b_dist[y, m_y] = b_dist[y + 1, m_y] + 1.0
+
+    wl = np.where(l_dist < inf_d * 0.5, 1.0 / np.maximum(1.0, l_dist), 0.0)[..., None]
+    wr = np.where(r_dist < inf_d * 0.5, 1.0 / np.maximum(1.0, r_dist), 0.0)[..., None]
+    wt = np.where(t_dist < inf_d * 0.5, 1.0 / np.maximum(1.0, t_dist), 0.0)[..., None]
+    wb = np.where(b_dist < inf_d * 0.5, 1.0 / np.maximum(1.0, b_dist), 0.0)[..., None]
+    wsum = wl + wr + wt + wb
+    interp_small = np.where(
+        wsum > 1e-6,
+        (l_col * wl + r_col * wr + t_col * wt + b_col * wb) / np.maximum(wsum, 1e-6),
+        fallback_rgb,
+    )
+    interp_full = np.asarray(
+        Image.fromarray(np.clip(interp_small, 0, 255).astype(np.uint8), mode="RGB").resize((w, h), Image.Resampling.BILINEAR),
+        dtype=np.float32,
+    )
+    work = orig_arr.copy()
+    work[mask_bool] = interp_full[mask_bool]
+    # Gently smooth strictly inside the filled mask region to eliminate 1D boundary-interpolation
+    # striping (e.g. after corner-stamp removal) while leaving unmasked artwork 100% untouched.
+    smooth_fill = np.asarray(
+        Image.fromarray(np.clip(work, 0, 255).astype(np.uint8), mode="RGB").filter(
+            ImageFilter.GaussianBlur(radius=4.0)
+        ),
+        dtype=np.float32,
+    )
+    work[mask_bool] = work[mask_bool] * 0.25 + smooth_fill[mask_bool] * 0.75
+    soft_m = np.asarray(mask_img.filter(ImageFilter.GaussianBlur(radius=2.5)), dtype=np.float32)[:, :, None] / 255.0
+    final_arr = np.clip(orig_arr * (1.0 - soft_m) + work * soft_m, 0, 255).astype(np.uint8)
+    return Image.fromarray(final_arr, mode="RGB")
+
+
 def clean_redraw_source(source: Path) -> bytes:
-    """Make a conditioning image, keeping the archival crop completely untouched."""
+    """Make a clean conditioning image without ever smearing artwork or faces.
+
+    1. Replaces continuous dark original outer panel-frame strips at the crop edges
+       with nearest clean interior margin pixels (detaching corner stamps from panel borders
+       and preventing double borders on composed pages).
+    2. Detects and cleanly removes closed rectangular corner scanlation credit boxes
+       (e.g. boxed corner stamps with dark borders and white interiors) BEFORE bubble
+       suppression runs, swallowing the entire black frame and filling purely from
+       surrounding unmasked pixels.
+    3. Runs bubble suppression on remaining verified closed speech bubbles.
+    """
+    import tempfile
     import numpy as np
     from PIL import ImageFilter
     from mangaflow.providers.comfyui import ComfyUIProvider
 
-    cleaned = ComfyUIProvider._suppress_source_bubbles_for_depth(str(source))
-    with Image.open(io.BytesIO(cleaned) if cleaned else source) as opened:
+    with Image.open(source) as opened:
         im = opened.convert("RGB")
-    # Only treat a compact run of contrasting, text-sized components at the outer
-    # margin as a possible scan credit. Keep broad contours and isolated highlights.
+
+    # Step 1: Strip ONLY thin, solid black original outer panel-frame lines (<= 10px) so
+    # corner scanlation boxes detach cleanly without ever eating dark sky/artwork or extruding
+    # halftone dots into barcode stripes along the edges.
+    if min(im.size) >= 80:
+        full_gray = np.asarray(im.convert("L"), dtype=np.int16)
+        fw, fh = im.size
+        edge_limit = min(10, max(3, int(round(min(fw, fh) * 0.022))))
+        full_arr = np.asarray(im, dtype=np.uint8).copy()
+        smooth_arr = np.asarray(im.filter(ImageFilter.GaussianBlur(radius=2.0)), dtype=np.uint8)
+
+        def _solid_ink_run(lines_gray: Any) -> int:
+            run = 0
+            for idx in range(edge_limit):
+                if float((lines_gray[idx] < 75).mean()) >= 0.88:
+                    run = idx + 1
+                elif run > 0:
+                    break
+            # If the dark region continues right through `edge_limit`, it is dark artwork/sky, NOT a frame line!
+            if run >= edge_limit:
+                return 0
+            return run
+
+        top_run = _solid_ink_run([full_gray[i, :] for i in range(edge_limit)])
+        if 1 <= top_run < edge_limit and top_run + 3 < fh:
+            full_arr[: top_run + 1, :] = smooth_arr[top_run + 2 : top_run + 3, :]
+        bot_run = _solid_ink_run([full_gray[fh - 1 - i, :] for i in range(edge_limit)])
+        if 1 <= bot_run < edge_limit and fh - bot_run - 4 >= 0:
+            full_arr[fh - bot_run - 1 :, :] = smooth_arr[fh - bot_run - 3 : fh - bot_run - 2, :]
+        left_run = _solid_ink_run([full_gray[:, i] for i in range(edge_limit)])
+        if 1 <= left_run < edge_limit and left_run + 3 < fw:
+            full_arr[:, : left_run + 1] = smooth_arr[:, left_run + 2 : left_run + 3]
+        right_run = _solid_ink_run([full_gray[:, fw - 1 - i] for i in range(edge_limit)])
+        if 1 <= right_run < edge_limit and fw - right_run - 4 >= 0:
+            full_arr[:, fw - right_run - 1 :] = smooth_arr[:, fw - right_run - 3 : fw - right_run - 2]
+        im = Image.fromarray(full_arr, mode="RGB")
+
+    # Step 2: Detect & completely erase closed rectangular corner scanlation stamp boxes BEFORE
+    # bubble suppression blurs their interiors!
+    if min(im.size) >= 80:
+        from mangaflow.director.manga_redraw import _connected_components_bboxes
+
+        preview = im.copy()
+        preview.thumbnail((900, 900))
+        w, h = preview.size
+        gray_preview = np.asarray(preview.convert("L"), dtype=np.int16)
+        dark = gray_preview < 96
+        corner_mask = np.zeros((h, w), dtype=np.uint8)
+        # Scan corner regions explicitly for rectangular dark-bordered scanlation stamp boxes
+        # (even when the inner logo/mascot splits the white interior into multiple pockets).
+        def _find_corner_stamp_box(q_x0: int, q_y0: int, q_x1: int, q_y1: int, corner_lr: str, corner_tb: str) -> tuple[int, int, int, int] | None:
+            sub = dark[q_y0:q_y1, q_x0:q_x1]
+            sub_g = gray_preview[q_y0:q_y1, q_x0:q_x1]
+            sh, sw = sub.shape
+            if sh < 24 or sw < 24:
+                return None
+            # Find strong straight horizontal & vertical border lines inside this corner quadrant
+            row_dens = sub.mean(axis=1)
+            col_dens = sub.mean(axis=0)
+            # Inner border line facing into the panel (top wall for bottom corners, bottom wall for top corners)
+            h_cands = [i for i in range(sh) if row_dens[i] >= 0.45]
+            v_cands = [j for j in range(sw) if col_dens[j] >= 0.45]
+            if not h_cands or not v_cands:
+                return None
+            # Walk outward-facing walls to find a tight rectangular box flush toward the corner
+            best_box: tuple[int, int, int, int] | None = None
+            h_iter = h_cands if corner_tb == "bottom" else list(reversed(h_cands))
+            v_iter = v_cands if corner_lr == "right" else list(reversed(v_cands))
+            for hi in h_iter:
+                for vi in v_iter:
+                    bx0, bx1 = (vi, sw) if corner_lr == "right" else (0, vi + 1)
+                    by0, by1 = (hi, sh) if corner_tb == "bottom" else (0, hi + 1)
+                    bw, bh = bx1 - bx0, by1 - by0
+                    if not (w * 0.08 <= bw <= w * 0.48 and h * 0.08 <= bh <= h * 0.36):
+                        continue
+                    if bw * bh > w * h * 0.16:
+                        continue
+                    # Verify the two interior-facing walls are razor-straight dark strokes (>=86% dark on 2px band)
+                    wall_h = (
+                        float(sub[hi : min(sh, hi + 2), bx0:bx1].any(axis=0).mean())
+                        if corner_tb == "bottom"
+                        else float(sub[max(0, hi - 1) : hi + 1, bx0:bx1].any(axis=0).mean())
+                    )
+                    wall_v = (
+                        float(sub[by0:by1, vi : min(sw, vi + 2)].any(axis=1).mean())
+                        if corner_lr == "right"
+                        else float(sub[by0:by1, max(0, vi - 1) : vi + 1].any(axis=1).mean())
+                    )
+                    if wall_h < 0.86 or wall_v < 0.86:
+                        continue
+                    # Verify a clean uniform bright interior margin immediately inside BOTH straight walls
+                    # (real scanlation boxes have a clean light margin around their logo/text, whereas
+                    # shaded manga rubble/anatomy has chaotic dark hatching right behind any edge).
+                    pad = max(3, min(6, int(round(min(bw, bh) * 0.06))))
+                    in_h = (
+                        sub_g[min(sh - 1, hi + 3) : min(sh, hi + 9), bx0 + pad : max(bx0 + pad + 1, bx1 - pad)]
+                        if corner_tb == "bottom"
+                        else sub_g[max(0, hi - 8) : max(1, hi - 2), bx0 + pad : max(bx0 + pad + 1, bx1 - pad)]
+                    )
+                    in_v = (
+                        sub_g[by0 + pad : max(by0 + pad + 1, by1 - pad), min(sw - 1, vi + 3) : min(sw, vi + 9)]
+                        if corner_lr == "right"
+                        else sub_g[by0 + pad : max(by0 + pad + 1, by1 - pad), max(0, vi - 8) : max(1, vi - 2)]
+                    )
+                    in_h_bright = float((in_h >= 185).mean(axis=1).max()) if in_h.size else 0.0
+                    in_v_bright = float((in_v >= 185).mean(axis=0).max()) if in_v.size else 0.0
+                    if in_h_bright < 0.72 or in_v_bright < 0.72:
+                        continue
+                    # Verify bright white stamp interior with small text/mascot ink (not dark character body)
+                    inner = sub_g[by0 + pad : max(by0 + pad + 1, by1 - pad), bx0 + pad : max(bx0 + pad + 1, bx1 - pad)]
+                    if inner.size == 0:
+                        continue
+                    white_r = float((inner >= 190).mean())
+                    dark_r = float((inner < 105).mean())
+                    if white_r >= 0.48 and 0.05 <= dark_r <= 0.45:
+                        cand = (q_x0 + bx0, q_y0 + by0, q_x0 + bx1, q_y0 + by1)
+                        if best_box is None or (bw * bh) > ((best_box[2] - best_box[0]) * (best_box[3] - best_box[1])):
+                            best_box = cand
+            return best_box
+
+        qw, qh = int(round(w * 0.50)), int(round(h * 0.38))
+        for q_args in (
+            (0, 0, qw, qh, "left", "top"),
+            (w - qw, 0, w, qh, "right", "top"),
+            (0, h - qh, qw, h, "left", "bottom"),
+            (w - qw, h - qh, w, h, "right", "bottom"),
+        ):
+            found_box = _find_corner_stamp_box(*q_args)
+            if found_box is not None:
+                fx0, fy0, fx1, fy1 = found_box
+                pad_x = max(5, int(round((fx1 - fx0) * 0.06)))
+                pad_y = max(5, int(round((fy1 - fy0) * 0.06)))
+                corner_mask[max(0, fy0 - pad_y):min(h, fy1 + pad_y), max(0, fx0 - pad_x):min(w, fx1 + pad_x)] = 255
+        if corner_mask.any():
+            full_cmask = Image.fromarray(corner_mask, mode="L").resize(im.size, Image.Resampling.NEAREST)
+            im = _fill_mask_from_boundary(im, full_cmask)
+
+    # Step 3: Suppress remaining verified closed speech bubbles on the border-cleaned image
+    pre_buf = io.BytesIO()
+    im.save(pre_buf, format="PNG")
+    cleaned: bytes | None = None
+    with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tf:
+        tf.write(pre_buf.getvalue())
+        tmp_path = tf.name
+    try:
+        cleaned = ComfyUIProvider._suppress_source_bubbles_for_depth(tmp_path)
+    finally:
+        try:
+            Path(tmp_path).unlink(missing_ok=True)
+        except OSError:
+            pass
+    if cleaned:
+        with Image.open(io.BytesIO(cleaned)) as opened2:
+            im = opened2.convert("RGB")
+
+    # Step 4: Remove compact outer-margin scan credit strings (e.g. colored corner URLs)
     if min(im.size) >= 80:
         from mangaflow.director.manga_redraw import _connected_components_bboxes
 
@@ -286,8 +525,6 @@ def clean_redraw_source(source: Path) -> bytes:
         for top in (0, h - band):
             diff = contrast[top:top + band]
             rgb = arr[top:top + band]
-            # Saturated corner stamps (e.g. red/blue/green scanlation watermarks) are always targeted.
-            # Neutral B&W credits are ONLY targeted when sitting on a uniform flat strip, never dense manga rubble/hatching.
             sat_ink = (diff > 62) & (np.ptp(rgb, axis=2) > 95)
             neutral_ink = (diff > 62) & ((rgb.max(axis=2) < 85) | (rgb.min(axis=2) > 184)) & ~sat_ink
             for is_sat, ink in ((True, sat_ink), (False, neutral_ink)):
@@ -295,7 +532,6 @@ def clean_redraw_source(source: Path) -> bytes:
                     ink, min_pixel_area=4, min_bbox_area=6,
                 ) if 2 <= b[2] <= w * 0.10 and 3 <= b[3] <= h * 0.065]
                 if not is_sat and len(letters) > 28:
-                    # Dense cross-hatching / debris texture along margin, not a compact scan credit
                     continue
                 for x, y, cw, ch in letters:
                     if x > w * 0.36 and x + cw < w * 0.64:
@@ -304,7 +540,6 @@ def clean_redraw_source(source: Path) -> bytes:
                              and abs(b[0] - x) < ch * 5 and ch * 0.5 <= b[3] <= ch * 1.8]
                     if len(peers) >= 3:
                         if not is_sat:
-                            # Require compact cluster & low surrounding texture variance so rubble lineart is untouched
                             px0 = max(0, min(b[0] for b in peers) - 4)
                             px1 = min(w, max(b[0] + b[2] for b in peers) + 4)
                             py0 = max(0, min(b[1] for b in peers) - 4)
@@ -317,17 +552,80 @@ def clean_redraw_source(source: Path) -> bytes:
                         patch = mask[top + y:top + y + ch, x:x + cw]
                         patch[ink[y:y + ch, x:x + cw]] = 255
         if mask.any():
-            dilated = Image.fromarray(mask).filter(ImageFilter.MaxFilter(5))
-            smooth = preview.filter(ImageFilter.GaussianBlur(max(4, min(w, h) / 44)))
-            im.paste(smooth.resize(im.size), (0, 0), dilated.resize(im.size))
+            full_mask = Image.fromarray(mask, mode="L").resize(im.size, Image.Resampling.NEAREST)
+            im = _fill_mask_from_boundary(im, full_mask)
+
+    # Step 5: Conservative outer vertical-margin katakana SFX removal on white-paper B&W manga/webcomics.
+    # Strictly requires low-chroma white-paper page (`mean_chroma < 14`, `white_ratio >= 0.35`) and
+    # >= 2 vertically stacked isolated ink glyphs floating on bright paper inside outer 15% left/right strips,
+    # guaranteeing zero false positives on faces, full-bleed color frames, or character artwork.
+    if min(im.size) >= 160:
+        from mangaflow.director.manga_redraw import _connected_components_bboxes
+
+        preview5 = im.copy()
+        preview5.thumbnail((900, 900))
+        w5, h5 = preview5.size
+        arr5 = np.asarray(preview5, dtype=np.float32)
+        chroma5 = float(np.mean(arr5.max(axis=2) - arr5.min(axis=2)))
+        gray5 = np.asarray(preview5.convert("L"), dtype=np.int16)
+        white5 = float((gray5 >= 232).mean())
+        if chroma5 < 14.0 and white5 >= 0.35:
+            sfx_mask = np.zeros((h5, w5), dtype=np.uint8)
+            strip_w = max(16, int(round(w5 * 0.15)))
+            for sx0, sx1 in ((0, strip_w), (w5 - strip_w, w5)):
+                sub_g = gray5[:, sx0:sx1]
+                if float((sub_g >= 232).mean()) < 0.68:
+                    continue
+                ink5 = sub_g < 105
+                comps = [
+                    b for b in _connected_components_bboxes(ink5, min_pixel_area=10, min_bbox_area=20)
+                    if max(6, w5 * 0.012) <= b[2] <= w5 * 0.115
+                    and max(8, h5 * 0.015) <= b[3] <= h5 * 0.095
+                ]
+                if len(comps) < 2 or len(comps) > 22:
+                    continue
+                isolated: list[tuple[int, int, int, int]] = []
+                for bx, by, bw, bh in comps:
+                    gx0, gy0, gx1, gy1 = sx0 + bx, by, sx0 + bx + bw, by + bh
+                    # Must not touch the interior artwork seam of the strip
+                    if sx0 == 0 and gx1 >= sx1 - 3:
+                        continue
+                    if sx0 > 0 and gx0 <= sx0 + 3:
+                        continue
+                    rx0, ry0 = max(0, gx0 - 4), max(0, gy0 - 4)
+                    rx1, ry1 = min(w5, gx1 + 4), min(h5, gy1 + 4)
+                    ring = gray5[ry0:ry1, rx0:rx1].copy()
+                    inner_mask = np.zeros_like(ring, dtype=bool)
+                    inner_mask[gy0 - ry0 : gy1 - ry0, gx0 - rx0 : gx1 - rx0] = True
+                    ring_px = ring[~inner_mask]
+                    if ring_px.size < 12 or float((ring_px >= 228).mean()) < 0.80:
+                        continue
+                    isolated.append((gx0, gy0, bw, bh))
+                for gx0, gy0, bw, bh in isolated:
+                    cx = gx0 + bw * 0.5
+                    cy = gy0 + bh * 0.5
+                    peers = [
+                        o for o in isolated
+                        if abs((o[0] + o[2] * 0.5) - cx) <= max(bw, o[2], 14) * 1.15
+                        and abs((o[1] + o[3] * 0.5) - cy) <= max(bh, o[3], 16) * 4.5
+                    ]
+                    if len(peers) >= 2:
+                        px0, py0 = max(0, gx0 - 3), max(0, gy0 - 3)
+                        px1, py1 = min(w5, gx0 + bw + 3), min(h5, gy0 + bh + 3)
+                        sfx_mask[py0:py1, px0:px1] = 255
+            if sfx_mask.any():
+                full_smask = Image.fromarray(sfx_mask, mode="L").resize(im.size, Image.Resampling.NEAREST)
+                im = _fill_mask_from_boundary(im, full_smask)
     buf = io.BytesIO()
     im.save(buf, format="PNG")
     return buf.getvalue()
 
 
 def _sparse_manga_source(source: bytes | str) -> bool:
-    """Measure local contrast at a bounded resolution, excluding artificial frame edges."""
+    """Measure local contrast at a bounded resolution, catching both pure-white sparse sketches
+    and minimalist halftone-screentone crops (where halftone dots inflate raw pixel edges)."""
     import numpy as np
+    from PIL import ImageFilter
 
     try:
         with Image.open(io.BytesIO(source) if isinstance(source, bytes) else source) as image:
@@ -339,7 +637,18 @@ def _sparse_manga_source(source: bytes | str) -> bool:
     edges = np.zeros(values.shape, dtype=bool)
     edges[:, 1:] |= np.abs(np.diff(values, axis=1)) > 32
     edges[1:, :] |= np.abs(np.diff(values, axis=0)) > 32
-    return bool((values < 160).mean() < 0.035 or (edges.mean() < 0.035 and (values > 225).mean() > 0.70))
+    if (values < 160).mean() < 0.035 or (edges.mean() < 0.035 and (values > 225).mean() > 0.70):
+        return True
+    # Halftone-robust structural sparsity check: when dense 1-2px screentone dots inflate raw edges
+    # on a minimalist gray-toned sky/background (`edges>=0.25` & `white<0.65`), blur out dots to measure true macro contours.
+    if edges.mean() >= 0.25 and (values > 225).mean() < 0.65:
+        smooth = np.asarray(gray.filter(ImageFilter.GaussianBlur(radius=2.0)), dtype=np.int16)
+        s_edges = np.zeros(smooth.shape, dtype=bool)
+        s_edges[:, 1:] |= np.abs(np.diff(smooth, axis=1)) > 24
+        s_edges[1:, :] |= np.abs(np.diff(smooth, axis=0)) > 24
+        if s_edges.mean() < 0.006 and (smooth < 110).mean() < 0.08:
+            return True
+    return False
 
 
 def _build_comfyui_workflow(
@@ -378,8 +687,11 @@ def _build_comfyui_workflow(
     source_image_bytes: bytes | None = None,
     moss_structure_retry: bool = False,
     moss_depth_control_lora: str = "",
+    moss_depth_strength: float | None = None,
+    moss_depth_end: float | None = None,
     anima_lllite_model: str = "",
     is_monochrome: bool = False,
+    moss_commercial_redraw: bool = False,
 ) -> dict[str, Any]:
     """Construct a ComfyUI API workflow supporting Anima, MOSS-Image (v0.49 native CharRef + SLG + AuraFlow), Flux, SDXL, Custom, LoRAs, I2I, and Inpaint."""
     arch = (architecture or "anima").lower()
@@ -409,7 +721,10 @@ def _build_comfyui_workflow(
     )
     if use_depth:
         loras = [l for l in loras or [] if l.get("name") != moss_depth_control_lora]
-        loras.append({"name": moss_depth_control_lora, "strength": 1.0})
+        loras.append({
+            "name": moss_depth_control_lora,
+            "strength": 0.88 if moss_commercial_redraw else 1.0,
+        })
     is_sdxl = arch == "sdxl" or (
         arch in ("auto", "custom")
         and "anima" not in model_name.lower()
@@ -573,9 +888,10 @@ def _build_comfyui_workflow(
             },
         }
         if moss_edit_format == "Moss-Image-Edit":
-            # Moss-Image-Edit (vision=False) requires unconditioned CLIPTextEncode("") negative
-            # so CFG doesn't subtract Picture 1's ref_kv out!
-            wf["5"] = {"class_type": "CLIPTextEncode", "inputs": {"text": "", "clip": clip_ref}}
+            # Moss-Image-Edit (vision=False): use text-only CLIPTextEncode (NO `images` / NO `ref_kv`)
+            # so CFG never subtracts Picture 1's spatial `ref_kv` out, while still applying concise
+            # negative text suppression (against rough sketches, baked katakana, corner boxes, washout)!
+            wf["5"] = {"class_type": "CLIPTextEncode", "inputs": {"text": negative, "clip": clip_ref}}
         else:
             wf["5"] = {
                 "class_type": "TextEncodeMOSSImageEdit",
@@ -612,46 +928,59 @@ def _build_comfyui_workflow(
             "class_type": "ImageScale",
             "inputs": {"image": ["10", 0], "upscale_method": "lanczos", "width": w, "height": h, "crop": "disabled"},
         }
-        if vae_tiled:
-            wf["6"] = {
-                "class_type": "VAEEncodeTiled",
-                "inputs": {
-                    "pixels": ["11", 0],
-                    "vae": vae_ref,
-                    "tile_size": 512,
-                    "overlap": 64,
-                    "temporal_size": 64,
-                    "temporal_overlap": 8,
-                },
-            }
+        if use_depth and moss_commercial_redraw and mode == "i2i":
+            # Commercial rough-sketch redraw via DepthControl: feed source strictly to DepthAnythingV2,
+            # while starting the sampler from pure EmptyFlux2LatentImage (denoise=1.0) so rough sketch pixels
+            # never leak into the rendered anime lineart!
+            wf["6"] = {"class_type": "EmptyFlux2LatentImage", "inputs": {"width": w, "height": h, "batch_size": 1}}
+            latent_ref = ["6", 0]
+            eff_denoise = 1.0
         else:
-            wf["6"] = {"class_type": "VAEEncode", "inputs": {"pixels": ["11", 0], "vae": vae_ref}}
-        latent_ref: list[Any] = ["6", 0]
-
-        if mode == "inpaint" and uploaded_mask_name:
-            wf["12"] = {"class_type": "LoadImage", "inputs": {"image": uploaded_mask_name}}
-            wf["13"] = {
-                "class_type": "ImageScale",
-                "inputs": {"image": ["12", 0], "upscale_method": "nearest-exact", "width": w, "height": h, "crop": "disabled"},
-            }
-            wf["14"] = {"class_type": "ImageToMask", "inputs": {"image": ["13", 0], "channel": "red"}}
-            exp_px = max(0, min(64, int(mask_expand)))
-            if exp_px > 0:
-                wf["15"] = {
-                    "class_type": "GrowMask",
-                    "inputs": {"mask": ["14", 0], "expand": exp_px, "tapered_corners": True},
+            if vae_tiled:
+                wf["6"] = {
+                    "class_type": "VAEEncodeTiled",
+                    "inputs": {
+                        "pixels": ["11", 0],
+                        "vae": vae_ref,
+                        "tile_size": 512,
+                        "overlap": 64,
+                        "temporal_size": 64,
+                        "temporal_overlap": 8,
+                    },
                 }
-                mask_ref: list[Any] = ["15", 0]
             else:
-                mask_ref = ["14", 0]
-            wf["16"] = {
-                "class_type": "SetLatentNoiseMask",
-                "inputs": {"samples": latent_ref, "mask": mask_ref},
-            }
-            latent_ref = ["16", 0]
-        eff_denoise = max(0.05, min(1.0, float(denoise)))
-    elif scaled_source is not None and (moss_structure_retry or _sparse_manga_source(source_image_bytes or source_panel_path)):
-        # Share the exact token grid used by TextEncodeMOSSImageEdit.
+                wf["6"] = {"class_type": "VAEEncode", "inputs": {"pixels": ["11", 0], "vae": vae_ref}}
+            latent_ref = ["6", 0]
+
+            if mode == "inpaint" and uploaded_mask_name:
+                wf["12"] = {"class_type": "LoadImage", "inputs": {"image": uploaded_mask_name}}
+                wf["13"] = {
+                    "class_type": "ImageScale",
+                    "inputs": {"image": ["12", 0], "upscale_method": "nearest-exact", "width": w, "height": h, "crop": "disabled"},
+                }
+                wf["14"] = {"class_type": "ImageToMask", "inputs": {"image": ["13", 0], "channel": "red"}}
+                exp_px = max(0, min(64, int(mask_expand)))
+                if exp_px > 0:
+                    wf["15"] = {
+                        "class_type": "GrowMask",
+                        "inputs": {"mask": ["14", 0], "expand": exp_px, "tapered_corners": True},
+                    }
+                    mask_ref: list[Any] = ["15", 0]
+                else:
+                    mask_ref = ["14", 0]
+                wf["16"] = {
+                    "class_type": "SetLatentNoiseMask",
+                    "inputs": {"samples": latent_ref, "mask": mask_ref},
+                }
+                latent_ref = ["16", 0]
+            eff_denoise = max(0.05, min(1.0, float(denoise)))
+    elif (
+        scaled_source is not None
+        and not moss_commercial_redraw
+        and (moss_structure_retry or _sparse_manga_source(source_image_bytes or source_panel_path))
+    ):
+        # Share the exact token grid used by TextEncodeMOSSImageEdit (only for exact-lineart colorize,
+        # NEVER for rough-sketch commercial redraw where EmptyFlux2LatentImage is needed to redraw lineart!).
         wf["6"] = {"class_type": "VAEEncode", "inputs": {"pixels": scaled_source, "vae": vae_ref}}
         latent_ref = ["6", 0]
         eff_denoise = 0.72 if moss_structure_retry else 0.78
@@ -674,14 +1003,24 @@ def _build_comfyui_workflow(
             "class_type": "ImageScale",
             "inputs": {**wf["11"]["inputs"], "image": ["depth", 0]},
         }
+        eff_depth_str = (
+            float(moss_depth_strength)
+            if moss_depth_strength is not None
+            else (0.50 if moss_commercial_redraw else 0.85)
+        )
+        eff_depth_end = (
+            float(moss_depth_end)
+            if moss_depth_end is not None
+            else (0.52 if moss_commercial_redraw else 0.78)
+        )
         wf["depth_control"] = {
             "class_type": "MOSSImageControl",
             "inputs": {"positive": positive, "negative": negative_ref, "vae": vae_ref,
-                       "depth_map": ["depth_scale", 0], "strength": 0.85,
-                       "start_percent": 0.0, "end_percent": 0.78},
+                       "depth_map": ["depth_scale", 0], "strength": eff_depth_str,
+                       "start_percent": 0.0, "end_percent": eff_depth_end},
         }
         positive, negative_ref = ["depth_control", 0], ["depth_control", 1]
-        eff_denoise = max(eff_denoise, 0.72)
+        eff_denoise = 1.0 if moss_commercial_redraw else max(eff_denoise, 0.72)
     if arch == "anima" and mode == "i2i" and anima_lllite_model:
         ctrl = {"model": model_ref, "image": ["11", 0], "strength": 0.8,
                 "start_percent": 0.0, "end_percent": 0.9}
@@ -764,7 +1103,7 @@ def _extract_comfy_combo_options(input_def: Any) -> list[str]:
 
 
 def _match_comfy_lora_name(requested: str, available_loras: set[str], loras_probed: bool) -> str | None:
-    """Resolve a requested LoRA against ComfyUI's live LoRA list (handles Windows `\\` vs POSIX `/`)."""
+    """Resolve a requested LoRA against ComfyUI's live LoRA list (handles Windows `\\` vs POSIX `/` and `-ComfyUI` suffix)."""
     req = str(requested or "").strip()
     if not req:
         return None
@@ -772,15 +1111,9 @@ def _match_comfy_lora_name(requested: str, available_loras: set[str], loras_prob
         return req
     if not available_loras:
         return None
-    req_norm = req.replace("\\", "/").lower()
-    req_base = Path(req_norm).name
-    for cand in available_loras:
-        if cand.replace("\\", "/").lower() == req_norm:
-            return cand
-    base_matches = [cand for cand in available_loras if Path(cand.replace("\\", "/")).name.lower() == req_base]
-    if len(base_matches) == 1:
-        return base_matches[0]
-    return None
+    from mangaflow.providers.comfyui import resolve_comfyui_lora_name
+
+    return resolve_comfyui_lora_name(req, sorted(available_loras))
 
 
 async def _probe_comfy_moss_nodes(session: aiohttp.ClientSession, base: str) -> tuple[set[str], set[str], bool]:
@@ -1263,6 +1596,192 @@ async def run_comfyui_bg_dedetail(
     return out_bytes, meta
 
 
+_PINK_ELEPHANT_POSITIVE_RE = re.compile(
+    r"(?:,?\s*\b(?:no|zero|without|free\s+of|remove|removing)\s+"
+    r"(?:any\s+|printed\s+)?(?:text|letters?|lettering|words?|watermarks?|stamps?|logos?|signatures?|"
+    r"speech\s+bubbles?|word\s+balloons?|captions?|caption\s+boxes?|dialogue\s+boxes?|sfx|onomatopoeia|"
+    r"katakana|kanji|hiragana|credits?|book\s+covers?|page\s+numbers?)\b[^,.;\n]*)",
+    re.I,
+)
+
+
+def _strip_pink_elephant_text_words(text: str) -> str:
+    """Remove negated text/bubble/watermark/stamp phrases from positive MOSS prompts (preventing pink-elephant hallucination)."""
+    if not text:
+        return ""
+    cleaned = _PINK_ELEPHANT_POSITIVE_RE.sub("", text)
+    cleaned = re.sub(r"\s*,\s*,+", ", ", cleaned)
+    cleaned = re.sub(r"\s{2,}", " ", cleaned).strip(" ,.;")
+    return cleaned
+
+
+def _inject_prompt_directive(prompt_text: str, directive: str) -> str:
+    """Inject a positive visual directive into either MOSS JSON (`summary.caption`) or plain-text prompt."""
+    d = _strip_pink_elephant_text_words(str(directive or "").strip())
+    if not d:
+        return prompt_text
+    if d.lower() in prompt_text.lower():
+        return prompt_text
+    if prompt_text.lstrip().startswith("{"):
+        try:
+            parsed = json.loads(prompt_text)
+            if isinstance(parsed, dict) and isinstance(parsed.get("summary"), dict):
+                cur = str(parsed["summary"].get("caption") or "").strip()
+                parsed["summary"]["caption"] = f"{cur} {d}".strip() if cur else d
+                return json.dumps(parsed, ensure_ascii=False)
+        except Exception:
+            pass
+    return f"{prompt_text}, {d}".strip(", ") if prompt_text else d
+
+
+def build_defect_repair_overrides(
+    panel_plan: dict[str, Any],
+    base_params: dict[str, Any],
+    attempt: int,
+    *,
+    is_redraw: bool = False,
+    scene_env_lock: str = "",
+) -> dict[str, Any]:
+    """Map structured Visual QA / Style Lock defects into targeted, bounded repair generation overrides."""
+    dtypes: set[str] = set()
+    for d in (panel_plan.get("defects") or []):
+        if isinstance(d, dict):
+            dt = str(d.get("defect_type") or d.get("type") or "").strip().lower()
+            if dt:
+                dtypes.add(dt)
+        elif isinstance(d, str) and d.strip():
+            dtypes.add(d.strip().lower())
+    for flag in (panel_plan.get("p0_flags") or []):
+        if str(flag).strip():
+            dtypes.add(str(flag).strip().lower())
+    for flag in (panel_plan.get("p1_flags") or []):
+        if str(flag).strip():
+            dtypes.add(str(flag).strip().lower())
+
+    base_seed = int(base_params.get("seed") or 0)
+    if base_seed <= 0:
+        base_seed = 1001
+    new_seed = int((base_seed + 104729 * max(1, int(attempt))) % (2**31 - 1)) or 104729
+
+    pos_cues: list[str] = []
+    neg_cues: list[str] = []
+    overrides: dict[str, Any] = {"seed": new_seed}
+
+    rec_pos = str(panel_plan.get("recommended_repair_prompt") or "").strip()
+    if rec_pos:
+        pos_cues.append(_strip_pink_elephant_text_words(rec_pos))
+    rec_neg = str(panel_plan.get("recommended_repair_negative") or "").strip()
+    if rec_neg:
+        neg_cues.append(rec_neg)
+    for d in (panel_plan.get("defects") or []):
+        if not isinstance(d, dict):
+            continue
+        dp = _strip_pink_elephant_text_words(str(d.get("repair_prompt") or "").strip())
+        if dp:
+            pos_cues.append(dp)
+        dn = str(d.get("repair_negative") or d.get("negative_additions") or "").strip()
+        if dn:
+            neg_cues.append(dn)
+        cov = d.get("conditioning_overrides")
+        if isinstance(cov, dict):
+            if cov.get("force_monochrome"):
+                overrides["monochrome"] = True
+            if cov.get("recommended_denoise") is not None:
+                try:
+                    overrides["denoise"] = max(0.35, min(0.95, float(cov["recommended_denoise"])))
+                except (TypeError, ValueError):
+                    pass
+
+    if dtypes & {"ai_baked_text_or_bubble", "text_artifact", "corner_watermark_artifact", "baked_text"}:
+        pos_cues.append(
+            "clean unobstructed full-bleed 2D anime illustration with continuous natural background across every corner and margin"
+        )
+        neg_cues.append(
+            "speech bubble, word balloon, dashed speech bubble, caption box, corner text box, faux japanese text, "
+            "katakana sfx, hiragana, kanji, chinese text, watermark, corner stamp, logo, signature, page number"
+        )
+
+    if dtypes & {"highlight_washout", "blown_highlights"}:
+        pos_cues.append(
+            "balanced rich midtone exposure, grounded deep ink shadows, soft controlled specular highlights, "
+            "richly tinted atmospheric sky and grounded environment depth"
+        )
+        neg_cues.append(
+            "overexposed whiteout, washed out highlights, bleached blank white background, blown out glare, pale low-contrast haze"
+        )
+
+    if dtypes & {"foreground_translucency_bleed", "translucency_bleed"}:
+        pos_cues.append(
+            "100% solid opaque foreground character body, dense opaque hair and garments cleanly separated from background"
+        )
+        neg_cues.append(
+            "translucent body, semi-transparent character, ghostly figure, background bleeding through hair or clothes"
+        )
+        overrides["bg_dedetail_enabled"] = False
+
+    drift_sigma = float(panel_plan.get("drift_sigma") or 0.0)
+    if (
+        dtypes & {"style_drift", "airbrush_otome_drift", "intra_page_style_jump", "style_signature_drift", "style_realism_drift"}
+        or drift_sigma >= 2.2
+    ):
+        pos_cues.append(
+            "strictly match Master Style Anchor 2D Japanese anime G-pen ink linework, crisp flat-to-soft cel shading, "
+            "consistent warm skin palette and unified line weight"
+        )
+        neg_cues.append(
+            "otome airbrush, soft painterly portrait, semi-realistic 3D shading, oil painting, glossy digital portrait, "
+            "heavy western comic cross-hatching"
+        )
+
+    if dtypes & {"scene_palette_drift", "scene_prop_drift"}:
+        if scene_env_lock:
+            pos_cues.append(f"maintain continuous scene lighting and palette: {scene_env_lock}")
+        pos_cues.append("match exact ambient lighting temperature and background color palette of the continuous scene")
+
+    if "source_structure_mismatch" in dtypes:
+        pos_cues.append("faithfully preserve exact original subject poses, silhouettes, camera framing, and spatial layout without adding new figures")
+        if is_redraw:
+            # Keep visual `clean_source` conditioning via Moss-Image-Edit + VAEEncode lock (NEVER drop visual source!)
+            overrides["_force_depth_control"] = False
+            overrides["_moss_structure_retry"] = True
+            overrides["denoise"] = 0.68 if int(attempt) <= 1 else 0.58
+
+    if "monochrome_color_bleed" in dtypes:
+        overrides["monochrome"] = True
+        pos_cues.append("strict pure monochrome black and white Japanese manga ink lineart with clean gray halftone screentones")
+        neg_cues.append("color, full color, pastel tint, sepia tint, chromatic tint")
+
+    if "blank_or_low_entropy_panel" in dtypes:
+        pos_cues.append(
+            "clear richly composed focal subject with crisp dark ink outlines, distinct foreground-background contrast, "
+            "and grounded environmental depth"
+        )
+        neg_cues.append("blank frame, empty solid color, featureless fog, low-contrast washout")
+
+    if dtypes & {"clone_defect", "duplicate_character"}:
+        pos_cues.append("single unified focal composition with distinct unique character posing and clean uncluttered framing")
+        neg_cues.append(
+            "duplicate character, clone person, twin copy, two identical people, mirrored character, split screen, turnaround sheet"
+        )
+
+    def _dedup_join(items: list[str], sep: str) -> str:
+        seen_k: set[str] = set()
+        out_l: list[str] = []
+        for it in items:
+            s = str(it or "").strip(" ,.;")
+            if not s or s.lower() in seen_k:
+                continue
+            seen_k.add(s.lower())
+            out_l.append(s)
+        return sep.join(out_l)
+
+    if pos_cues:
+        overrides["repair_prompt"] = _dedup_join(pos_cues, "; ")
+    if neg_cues:
+        overrides["repair_negative"] = _dedup_join(neg_cues, ", ")
+    return overrides
+
+
 async def run_comfyui_generation(
     session: aiohttp.ClientSession,
     comfy_url: str,
@@ -1307,6 +1826,18 @@ async def run_comfyui_generation(
     else:
         prompt_text = str(params.get("prompt_danbooru") or params.get("prompt") or params.get("prompt_natural") or "").strip()
     negative_text = str(params.get("negative_prompt") or "low quality, worst quality, blurry, watermark, text, speech bubble").strip()
+    repair_prompt_text = str(params.get("repair_prompt") or "").strip()
+    repair_negative_text = str(params.get("repair_negative") or "").strip()
+    if repair_negative_text:
+        try:
+            from .style_lock import union_negative_prompts
+
+            negative_text = union_negative_prompts(negative_text, repair_negative_text)
+        except Exception:
+            if repair_negative_text.lower() not in negative_text.lower():
+                negative_text = f"{negative_text}, {repair_negative_text}".strip(", ")
+    if repair_prompt_text:
+        prompt_text = _inject_prompt_directive(prompt_text, repair_prompt_text)
 
     # Apply visual prompt lock BEFORE MOSS Picture-N reference bindings so raw prose is stripped
     # while explicit user inpaint edit_instruction and MOSS Picture-to-Character bindings stay intact.
@@ -1356,16 +1887,86 @@ async def run_comfyui_generation(
     except Exception:
         pass
 
+    is_sketch_commercial_redraw = False
+    prefer_depth_redraw = False
     if architecture == "moss_image":
         found_nodes, avail_loras, _loras_probed = await _probe_comfy_moss_nodes(session, base)
         moss_nodes = found_nodes
+        # Reconcile every user/preset LoRA against ComfyUI's exact live enum strings (preserves Windows `\`)
+        if _loras_probed and loras_list:
+            reconciled_loras: list[dict[str, Any]] = []
+            for entry in loras_list:
+                if entry.get("enabled", True) is False:
+                    reconciled_loras.append(entry)
+                    continue
+                req_name = str(entry.get("name") or "").strip()
+                if not req_name:
+                    continue
+                matched = _match_comfy_lora_name(req_name, avail_loras, _loras_probed)
+                if matched:
+                    reconciled_loras.append({**entry, "name": matched})
+                else:
+                    LOGGER.warning("Skipping unavailable ComfyUI LoRA '%s' (not found in %d installed LoRAs)", req_name, len(avail_loras))
+            loras_list = reconciled_loras
         edit_mode = str(params.get("moss_edit_node_mode") or "auto").lower()
-        # Prefer native MOSS-Image-Edit (Qwen3.5-9B multimodal vision + Edit LoRA) for comic redraws when installed!
-        # Unlike blind depth-only ControlNet, MOSS-Image-Edit sees the exact B&W/3D source panel pixels and colorizes/redraws
-        # in-place with near-100% lineart & silhouette fidelity and zero hallucinated scenery.
+        rm_id = str(params.get("redraw_mode_id") or "").lower().strip()
+        rm_low = str(params.get("redraw_mode") or "").lower().strip()
+        is_sketch_commercial_redraw = (
+            bool(source_path)
+            and mode == "i2i"
+            and not bool(params.get("monochrome"))
+            and (rm_id == "webcomic_to_anime_color" or rm_low in ("remaster", "artist_style"))
+        )
+        # Auto-attach recommended Anime Style LoRA for commercial color redraws when installed and no style LoRA is active
+        if source_path and mode == "i2i" and not bool(params.get("monochrome")) and _loras_probed and avail_loras:
+            _utility_lora_keys = ("edit", "depth", "control", "charref", "detail")
+            has_style_lora = any(
+                l.get("enabled", True) is not False
+                and not any(uk in str(l.get("name") or "").lower() for uk in _utility_lora_keys)
+                for l in loras_list
+            )
+            if not has_style_lora:
+                try:
+                    from .pro_presets import resolve_comic_redraw_loras
+
+                    for rec_l in resolve_comic_redraw_loras(rm_id or rm_low, architecture="moss_image"):
+                        m_rec = _match_comfy_lora_name(str(rec_l.get("name") or ""), avail_loras, _loras_probed)
+                        if m_rec and not any(str(x.get("name") or "").lower() == m_rec.lower() for x in loras_list):
+                            loras_list.append({
+                                "name": m_rec,
+                                "strength": float(rec_l.get("strength", 0.40)),
+                                "enabled": True,
+                            })
+                except Exception:
+                    pass
+
+        # Check DepthControl availability as fallback or explicit `_force_depth_control`,
+        # while ALWAYS preferring native `Moss-Image-Edit` (visual `clean_source` 1:1 `ref_kv`!)
+        # for ALL manga/webcomic redraws (`webcomic_to_anime_color`, `bw_to_full_color`, `bw_remaster_hd`)
+        # because monocular depth on flat 2D B&W sketches loses all semantic silhouette information!
+        has_depth_nodes = {"MOSSImageControl", "DepthAnythingV2Preprocessor"}.issubset(found_nodes)
+        requested_depth = str(params.get("moss_depth_control_lora") or "moss_image_color_depth_control.safetensors")
+        matched_depth_lora = _match_comfy_lora_name(requested_depth, avail_loras, _loras_probed) or ""
+        if not matched_depth_lora and _loras_probed:
+            matched_depth_lora = next(
+                (name for name in sorted(avail_loras) if all(k in name.lower() for k in ("moss", "depth", "control"))),
+                "",
+            )
+        prefer_depth_redraw = bool(
+            source_path
+            and mode == "i2i"
+            and uploaded_img
+            and has_depth_nodes
+            and matched_depth_lora
+            and bool(params.get("_force_depth_control"))
+        )
+
+        # Prefer native MOSS-Image-Edit (visual clean_source `ref_kv` + Edit LoRA + Anime Style LoRA +
+        # concise text-only negative CFG) for BOTH rough-sketch commercial redraw AND published manga colorization!
         moss_source_edit_lora = ""
         if (
-            source_path
+            not prefer_depth_redraw
+            and source_path
             and mode == "i2i"
             and uploaded_img
             and edit_mode != "none"
@@ -1387,40 +1988,117 @@ async def run_comfyui_generation(
             moss_edit_backend = "native"
             moss_edit_format = "Moss-Image-Edit"
             uploaded_moss_refs.append((uploaded_img, "source", "Original Manga Panel", 0))
+            edit_strength = 0.64 if is_sketch_commercial_redraw else 1.0
             if not any(str(l.get("name") or "").lower() == moss_source_edit_lora.lower() for l in loras_list):
-                loras_list.append({"name": moss_source_edit_lora, "strength": 1.0, "enabled": True})
-            # Moss-Image-Edit uses vision=False (source pixels live purely in VAE ref_kv), so keep the edit prompt
-            # concise & direct without generic character-description buzzwords that hallucinate people into landscapes!
-            rm_low = str(params.get("redraw_mode") or "").lower()
-            if bool(params.get("monochrome")) or rm_low in ("monochrome_ink", "bw_remaster_hd", "remaster"):
+                loras_list.append({"name": moss_source_edit_lora, "strength": edit_strength, "enabled": True})
+            env_cue = _strip_pink_elephant_text_words(str(params.get("scene_environment_lock") or "").strip())
+            rep_cue = _strip_pink_elephant_text_words(repair_prompt_text)
+            extra_cues = ". ".join(x for x in (env_cue, rep_cue) if x)
+            is_sparse_src = _sparse_manga_source(source_image_bytes or source_path)
+            if is_sketch_commercial_redraw:
+                # Commercial rough-sketch-to-anime redraw via visual `clean_source` + Anime Style LoRA (0.48)
+                # + calibrated Edit LoRA (0.64) + concise text negative!
+                # Zero pink-elephant text nouns, zero "heroic anatomy" sky-hallucination triggers,
+                # and explicit facial-refinement + matte-lip discipline so doodles upgrade cleanly.
+                prompt_text = (
+                    "Redraw and completely elevate this rough monochrome sketch into a polished commercial Japanese "
+                    "theatrical full-color 2D anime illustration with crisp clean thin G-pen ink linework, refined "
+                    "professional anime facial structure, sharp expressive anime eyes, natural uncolored matte lips, "
+                    "polished cel shading on existing drawn subjects only, rich sunset-amber and slate-blue atmospheric "
+                    "clouds, grounded deep ink shadows, balanced rich midtone exposure, and cinematic smoke and debris. "
+                    "Faithfully preserve the exact layout, poses, silhouettes, and perspective of the existing subjects "
+                    "without adding any new characters or figures, replacing raw sketch scribbles and floating black "
+                    "brush strokes in the sky and margins with clean continuous atmospheric anime scenery in one "
+                    "borderless unlettered full-bleed frame."
+                )
+                negative_text = (
+                    "rough amateur sketch, wobbly sketchy lines, goofy doodle face, unfinished webcomic, monochrome sketch, "
+                    "lipstick, glossy red lips, feminine makeup, rouge, blush, "
+                    "speech bubble, word balloon, caption box, corner text box, faux japanese text, katakana, "
+                    "hiragana, kanji, chinese text, watermark, corner stamp, overexposed whiteout, washed out highlights, "
+                    "extra added characters, unrelated figures, blurry"
+                )
+            elif bool(params.get("monochrome")) or rm_low in ("monochrome_ink", "bw_remaster_hd", "remaster"):
                 prompt_text = (
                     "Redraw this comic panel into crisp authentic Japanese black-and-white manga ink lineart with "
-                    "clean halftone screentones. Keep every ink line, subject, pose, composition, and background "
-                    "detail completely identical to the original image while removing any printed text or watermarks."
+                    "clean halftone screentones and balanced deep black contrast. Keep every ink line, subject, pose, "
+                    "composition, and background detail completely identical to the original image in one clean borderless frame."
                 )
-            elif rm_low in ("colorize", "bw_to_full_color", "webcomic_to_anime_color", "auto", ""):
-                prompt_text = (
-                    "Colorize this black and white manga panel into a vibrant full-color Japanese anime illustration "
-                    "with rich cel shading and dramatic atmospheric lighting. Keep every ink line, subject, anatomy, "
-                    "expression, and background detail completely identical to the original image."
+                negative_text = (
+                    "color, full color, speech bubble, caption box, corner text box, katakana, watermark, blurry, "
+                    "extra added characters, unrelated figures"
+                )
+            elif rm_low in ("colorize", "bw_to_full_color", "auto", ""):
+                if is_sparse_src:
+                    # Minimalist / halftone-sky / non-figure crop: zero character/pose buzzwords so MOSS never invents people,
+                    # while actively replacing flat gray halftone dots with vibrant sunset-amber & twilight-violet anime color!
+                    prompt_text = (
+                        "Colorize this black and white manga panel into a vivid, richly saturated full-color Japanese "
+                        "anime illustration: replace flat gray halftone screentone dots with a lush warm amber-gold and "
+                        "twilight-violet atmospheric anime sky gradient, rich vibrant cel coloring on the existing drawn "
+                        "objects, crisp clean G-pen ink outlines, grounded deep shadows, and luminous warm rim highlights. "
+                        "Keep every existing shape, object, silhouette, and spatial layout completely identical to the "
+                        "original image without adding any new characters, people, or objects in one clean borderless frame."
+                    )
+                else:
+                    prompt_text = (
+                        "Colorize this black and white manga panel into a vibrant full-color Japanese anime illustration "
+                        "with crisp G-pen ink, rich cel shading, grounded deep shadows, balanced midtone exposure, and dramatic "
+                        "atmospheric lighting. Keep every ink line, existing subject, silhouette, composition, and background "
+                        "detail completely identical to the original image without adding any new figures in one clean borderless frame."
+                    )
+                negative_text = (
+                    "speech bubble, word balloon, caption box, corner text box, faux japanese text, katakana, "
+                    "chinese text, watermark, corner stamp, overexposed whiteout, washed out highlights, "
+                    "extra added characters, unrelated figures, anime group portrait, blurry"
                 )
             else:
                 prompt_text = (
-                    "Redraw this comic panel into polished full-color Japanese anime manga artwork with clean lineart "
-                    "and cinematic lighting. Keep every subject, pose, composition, and background detail completely "
-                    "identical to the original image while removing any printed text or watermarks."
+                    "Redraw this comic panel into polished full-color Japanese anime manga artwork with clean G-pen lineart, "
+                    "balanced midtone exposure, and cinematic cel lighting. Keep every existing subject, silhouette, "
+                    "composition, and background detail completely identical to the original image without adding new figures "
+                    "in one clean borderless frame."
                 )
+                negative_text = (
+                    "speech bubble, caption box, corner text box, katakana, chinese text, watermark, "
+                    "overexposed whiteout, extra added characters, unrelated figures, blurry"
+                )
+            if extra_cues:
+                prompt_text = f"{prompt_text} {extra_cues}."
+            if repair_negative_text:
+                negative_text = f"{negative_text}, {repair_negative_text}".strip(", ")
         elif source_path and mode == "i2i":
-            requested = str(params.get("moss_depth_control_lora") or "moss_image_color_depth_control.safetensors")
-            depth_lora = _match_comfy_lora_name(requested, avail_loras, _loras_probed) or ""
-            if not _loras_probed and not params.get("moss_depth_control_lora"):
-                depth_lora = ""
-            if not depth_lora and not params.get("moss_depth_control_lora"):
-                depth_lora = next((name for name in sorted(avail_loras)
-                                   if all(k in name.lower() for k in ("moss", "depth", "control"))), "")
+            if prefer_depth_redraw:
+                depth_lora = matched_depth_lora
+                if is_sketch_commercial_redraw:
+                    env_cue = _strip_pink_elephant_text_words(str(params.get("scene_environment_lock") or "").strip())
+                    rep_cue = _strip_pink_elephant_text_words(repair_prompt_text)
+                    base_clean = _strip_pink_elephant_text_words(prompt_text)
+                    commercial_core = (
+                        "Modern Japanese theatrical full-color anime manga illustration, crisp controlled G-pen ink linework, "
+                        "refined anime anatomy and facial proportions matching the depth composition, dynamic cel shading, "
+                        "grounded deep ink shadows, balanced rich midtone exposure, atmospheric lighting and cinematic depth, "
+                        "single continuous borderless full-bleed unlettered artwork"
+                    )
+                    prompt_text = ". ".join(x for x in (commercial_core, env_cue, rep_cue, base_clean[:320]) if x)
+                depth_neg_boost = (
+                    "rough amateur sketch, wobbly sketchy lines, unfinished webcomic, faux japanese caption box, "
+                    "corner text box, speech bubble, word balloon, katakana sfx, chinese text, watermark, corner stamp, "
+                    "overexposed whiteout, washed out highlights, bleached blank background"
+                )
+                try:
+                    from .style_lock import union_negative_prompts
+
+                    negative_text = union_negative_prompts(depth_neg_boost, negative_text)
+                except Exception:
+                    if "rough amateur sketch" not in negative_text.lower():
+                        negative_text = f"{depth_neg_boost}, {negative_text}".strip(", ")
+            else:
+                depth_lora = matched_depth_lora if (_loras_probed or params.get("moss_depth_control_lora")) else ""
         if not moss_source_edit_lora and edit_mode != "none" and (
             mode == "t2i"
             or (mode == "inpaint" and bool(params.get("moss_inpaint_use_charref", True)))
+            or prefer_depth_redraw
         ):
             if edit_mode in ("auto", "native") and "TextEncodeMOSSImageEdit" in found_nodes:
                 moss_edit_backend = "native"
@@ -1507,7 +2185,15 @@ async def run_comfyui_generation(
         enable_scene_chain = bool(style_bible_in.get("enable_scene_chain_ref", True))
         scene_chain_px = max(256, min(768, int(style_bible_in.get("scene_chain_size") or 384)))
 
-        has_active_moss_refs = bool(char_refs) if mode == "inpaint" else bool(char_refs or style_refs or scene_chain_refs)
+        has_active_moss_refs = (
+            bool(char_refs)
+            if mode == "inpaint"
+            else (
+                False
+                if moss_source_edit_lora
+                else bool(char_refs or style_refs or scene_chain_refs)
+            )
+        )
         if moss_edit_backend != "none" and has_active_moss_refs:
             crop_single = bool(params.get("moss_charref_crop_single_view", True))
             panel_role = str(params.get("role") or params.get("panel_role") or "").lower()
@@ -1527,7 +2213,7 @@ async def run_comfyui_generation(
                 # target_scale_px=0 -> ~1MP FluxKontextImageScale (4096 tokens) for razor-sharp character identity!
                 uploaded_moss_refs.append((up_n, "character", rname, 0))
 
-            # Style Lock v2: Master Style Anchor ACTIVE on character panels too at 512x512 (1024 VAE tokens)!
+            # Style Lock v2: Master Style Anchor ACTIVE on character panels & depth-redraw panels at 512x512!
             max_total_slots = 4 if moss_edit_backend == "native" else 3
             style_pic_idx: int | None = None
             if enable_style_anchor and len(uploaded_moss_refs) < max_total_slots and style_refs:
@@ -1540,7 +2226,7 @@ async def run_comfyui_generation(
 
             # Optional Previous Approved Same-Scene Panel at 384x384 (576 VAE tokens) for seamless lighting/palette!
             scene_pic_idx: int | None = None
-            if enable_scene_chain and mode == "t2i" and len(uploaded_moss_refs) < max_total_slots and scene_chain_refs:
+            if enable_scene_chain and (mode == "t2i" or prefer_depth_redraw) and len(uploaded_moss_refs) < max_total_slots and scene_chain_refs:
                 sc_r = scene_chain_refs[0]
                 sc_path = str(sc_r["path"])
                 sc_name = str(sc_r.get("name") or "Previous Scene Anchor")
@@ -1551,6 +2237,14 @@ async def run_comfyui_generation(
             char_only_refs = [(u, rl, nm) for (u, rl, nm, _sc) in uploaded_moss_refs if rl == "character"]
             if char_only_refs and bind_moss_json_picture_refs is not None:
                 prompt_text = bind_moss_json_picture_refs(prompt_text, [(u, rl, nm) for (u, rl, nm, _sc) in uploaded_moss_refs])
+
+            # Strip raw CJK character/location names from base/JSON prompt AFTER Picture N binding
+            # and BEFORE single_guard (matching comfyui.py:1381) so Qwen3.5-9B never typesets CJK names.
+            if mode != "inpaint" and ComfyUIProvider is not None:
+                try:
+                    prompt_text = ComfyUIProvider._strip_cjk_for_moss_textless_prompt(prompt_text)
+                except Exception:
+                    pass
 
             if style_pic_idx is not None:
                 style_guard = (
@@ -1578,8 +2272,8 @@ async def run_comfyui_generation(
                 if scene_env_lock and not avatar and "CONTINUOUS SCENE & LIGHTING LOCK" not in prompt_text:
                     prompt_text = f"CONTINUOUS SCENE & LIGHTING LOCK: {scene_env_lock}\n\n{prompt_text}"
                 single_guard = (
-                    "SINGLE UNDIVIDED FULL-BLEED FRAME: render strictly ONE continuous borderless illustration filling 100% of the canvas edge-to-edge "
-                    "with ZERO internal panel borders, ZERO comic gutters, ZERO split-screen lines, ZERO speech bubbles, and ZERO printed text/letters/SFX."
+                    "SINGLE UNDIVIDED FULL-BLEED FRAME: render strictly ONE continuous borderless unlettered illustration "
+                    "filling 100% of the canvas edge-to-edge with unified single-camera framing and clean open margins."
                 )
                 _crowd_or_bg_people_re = re.compile(
                     r"\b(?:crowd|commuters?|passengers?|coworkers?|colleagues?|other\s+androids?|companion\s+androids?|"
@@ -1685,10 +2379,16 @@ async def run_comfyui_generation(
             charref_lora = str(params.get("moss_charref_lora") if params.get("moss_charref_lora") is not None else "moss_image_charref_v2.safetensors").strip()
             existing_l = {str(l.get("name") or "").lower() for l in loras_list}
             if charref_lora and charref_lora.lower() not in existing_l:
-                if not avail_loras or any(al.replace("\\", "/").lower() == charref_lora.replace("\\", "/").lower() for al in avail_loras):
+                matched_cr = _match_comfy_lora_name(charref_lora, avail_loras, _loras_probed)
+                if matched_cr or not avail_loras:
+                    eff_cr_str = (
+                        0.65
+                        if (prefer_depth_redraw and not char_only_refs)
+                        else float(params.get("moss_charref_strength") if params.get("moss_charref_strength") is not None else 0.90)
+                    )
                     loras_list.append({
-                        "name": charref_lora,
-                        "strength": float(params.get("moss_charref_strength") if params.get("moss_charref_strength") is not None else 0.90),
+                        "name": matched_cr or charref_lora,
+                        "strength": eff_cr_str,
                         "enabled": True,
                     })
 
@@ -1700,11 +2400,32 @@ async def run_comfyui_generation(
             else:
                 moss_edit_format = "ai-toolkit" if bool(params.get("moss_kv_cache", True)) else "ai-toolkit (kv_cache off)"
 
+        # Also strip raw CJK tokens when running without active MOSS refs (e.g. Panel-1 depth redraw or ref-less T2I)
+        if mode != "inpaint" and not (moss_edit_backend != "none" and has_active_moss_refs):
+            try:
+                from mangaflow.providers.comfyui import ComfyUIProvider
+
+                prompt_text = ComfyUIProvider._strip_cjk_for_moss_textless_prompt(prompt_text)
+            except Exception:
+                pass
+
+        # Prepend high-priority anti-bubble/anti-text/anti-washout tokens at the FRONT of negative_text
+        # on all non-Moss-Image-Edit MOSS paths for maximum Qwen3.5-9B negative CFG suppression.
+        if moss_edit_format != "Moss-Image-Edit" and "dashed speech bubble" not in negative_text.lower():
+            front_neg = (
+                "speech bubble, word balloon, dashed speech bubble, thought bubble, caption box, corner text box, "
+                "dialogue text, japanese text, hiragana, katakana, kanji, chinese text, sfx text, onomatopoeia, "
+                "watermark, signature, overexposed whiteout, bleached highlights"
+            )
+            negative_text = f"{front_neg}, {negative_text}".strip(", ")
+
     # On multi-character MOSS-Image scenes, calibrate image_strength when at default >=1.0:
     # - 2 characters: x0.90 preserves hand-drawn watercolor softness without white-BG turnaround flattening;
     # - 3+ characters: x0.95 counteracts 3-way Qwen3.5-9B vision attention dilution so costume cuts stay faithful!
     raw_img_str = float(params.get("moss_image_strength") if params.get("moss_image_strength") is not None else 1.0)
-    if architecture == "moss_image" and raw_img_str >= 0.98 and len(uploaded_moss_refs) >= 3:
+    if architecture == "moss_image" and is_sketch_commercial_redraw and raw_img_str >= 0.90:
+        eff_moss_img_str = 0.68 if moss_edit_format == "Moss-Image-Edit" else 0.80
+    elif architecture == "moss_image" and raw_img_str >= 0.98 and len(uploaded_moss_refs) >= 3:
         eff_moss_img_str = round(max(0.80, raw_img_str * 0.95), 3)
     elif architecture == "moss_image" and raw_img_str >= 0.98 and len(uploaded_moss_refs) == 2:
         eff_moss_img_str = round(max(0.75, raw_img_str * 0.90), 3)
@@ -1719,7 +2440,7 @@ async def run_comfyui_generation(
         seed=seed,
         steps=int(params.get("steps") or (36 if architecture == "moss_image" else 28)),
         cfg=float(
-            min(2.5, float(params.get("cfg") or 2.5))
+            (3.0 if is_sketch_commercial_redraw else min(2.5, float(params.get("cfg") or 2.5)))
             if (architecture == "moss_image" and moss_edit_format == "Moss-Image-Edit" and source_path)
             else (params.get("cfg") or (3.0 if architecture == "moss_image" else 4.5))
         ),
@@ -1749,8 +2470,11 @@ async def run_comfyui_generation(
         source_image_bytes=source_image_bytes,
         moss_structure_retry=bool(params.get("_moss_structure_retry")),
         moss_depth_control_lora=depth_lora,
+        moss_depth_strength=params.get("_depth_strength"),
+        moss_depth_end=params.get("_depth_end"),
         anima_lllite_model=lllite,
         is_monochrome=bool(params.get("monochrome")),
+        moss_commercial_redraw=is_sketch_commercial_redraw or bool(params.get("_force_depth_control")),
     )
 
     if source_path and mode == "i2i" and architecture == "moss_image":

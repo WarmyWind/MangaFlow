@@ -128,6 +128,7 @@ from .pro_presets import (
     list_starter_stories,
 )
 from .project_service import (
+    IncompleteArtwork,
     _resolve_project_dir,
     apply_director_chips_to_panel,
     bind_character_reference,
@@ -151,6 +152,7 @@ from .project_service import (
     update_project_style_overrides,
 )
 from .scene_store import (
+    SceneRevisionConflict,
     add_page_sticker,
     apply_layout_template_to_page,
     apply_project_lettering_font,
@@ -409,7 +411,7 @@ async def wb_tools_invoke(request: web.Request) -> web.Response:
 async def wb_bootstrap(request: web.Request) -> web.Response:
     comfy_cat = await fetch_comfyui_catalog(request.app[KEY_SESSION], request.app[KEY_COMFY_URL])
     caps = get_backend_capabilities(comfy_cat)
-    projects = list_all_projects(request.app[KEY_PROJECTS_DIR])
+    projects = await asyncio.to_thread(list_all_projects, request.app[KEY_PROJECTS_DIR])
     sources = discover_workspace_sources()
     jm: WorkbenchJobManager = request.app[KEY_JOB_MANAGER]
     hub: WorkbenchEventHub = request.app[KEY_EVENT_HUB]
@@ -1043,7 +1045,7 @@ async def wb_project_source_page_get(request: web.Request) -> web.Response:
 # ============================================================================
 
 async def wb_list_projects(request: web.Request) -> web.Response:
-    return _no_cache_json({"projects": list_all_projects(request.app[KEY_PROJECTS_DIR])})
+    return _no_cache_json({"projects": await asyncio.to_thread(list_all_projects, request.app[KEY_PROJECTS_DIR])})
 
 
 async def wb_create_project(request: web.Request) -> web.Response:
@@ -1164,7 +1166,7 @@ async def wb_project_pages_generate(request: web.Request) -> web.Response:
 async def wb_project_detail(request: web.Request) -> web.Response:
     pid = request.match_info["project_id"]
     try:
-        detail = get_project_detail(request.app[KEY_PROJECTS_DIR], pid)
+        detail = await asyncio.to_thread(get_project_detail, request.app[KEY_PROJECTS_DIR], pid)
         return _no_cache_json(detail)
     except FileNotFoundError as exc:
         return _json_error(str(exc), status=404)
@@ -1245,7 +1247,14 @@ async def wb_page_scene_put(request: web.Request) -> web.Response:
     page_num = int(request.match_info["page_num"])
     payload = await _read_json_body(request)
     try:
-        scene = load_page_scene(request.app[KEY_PROJECTS_DIR], pid, page_num, refresh_panels=True)
+        scene = await asyncio.to_thread(load_page_scene, request.app[KEY_PROJECTS_DIR], pid, page_num)
+        # Legacy clients without a revision still get protection between this read and commit.
+        expected = payload.get("base_revision", payload.get("revision"))
+        if expected is not None:
+            if type(expected) is not int or expected < 0:
+                return _json_error("base_revision must be a non-negative integer", status=400)
+            if expected != int(scene.get("revision") or 0):
+                raise SceneRevisionConflict(int(scene.get("revision") or 0))
         if isinstance(payload.get("bubbles"), list):
             marked_bubbles: list[dict[str, Any]] = []
             for b in payload["bubbles"]:
@@ -1316,15 +1325,19 @@ async def wb_page_scene_put(request: web.Request) -> web.Response:
                             ]
                             sp["rect"] = [rx_p, ry_p, rw_p, rh_p]
                             sp["base_rect"] = [rx_p, ry_p, rw_p, rh_p]
-        updated = save_page_scene(request.app[KEY_PROJECTS_DIR], pid, page_num, scene)
+        updated = await asyncio.to_thread(save_page_scene, request.app[KEY_PROJECTS_DIR], pid, page_num, scene)
         return _no_cache_json(
             {
                 "ok": True,
                 "revision": updated["revision"],
                 "bubbles_count": len(updated.get("bubbles") or []),
                 "stickers_count": len(updated.get("stickers") or []),
+                "bubbles": updated["bubbles"],
+                "stickers": updated.get("stickers", []),
             }
         )
+    except SceneRevisionConflict as exc:
+        return _no_cache_json({"error": str(exc), "code": "scene_conflict", "revision": exc.revision}, status=409)
     except FileNotFoundError as exc:
         return _json_error(str(exc), status=404)
     except (ValueError, KeyError) as exc:
@@ -1368,7 +1381,7 @@ async def wb_project_reletter(request: web.Request) -> web.Response:
     pid = request.match_info["project_id"]
     try:
         res = await asyncio.to_thread(reletter_project_offline, request.app[KEY_PROJECTS_DIR], pid)
-        detail = get_project_detail(request.app[KEY_PROJECTS_DIR], pid)
+        detail = await asyncio.to_thread(get_project_detail, request.app[KEY_PROJECTS_DIR], pid)
         for pg in detail.get("pages") or []:
             rebuild_scene_from_manifest(request.app[KEY_PROJECTS_DIR], pid, int(pg["page"]))
         hub: WorkbenchEventHub = request.app[KEY_EVENT_HUB]
@@ -2362,6 +2375,7 @@ async def wb_project_export_suite(request: web.Request) -> web.Response:
             export_project_publishing_suite,
             request.app[KEY_PROJECTS_DIR],
             pid,
+            allow_draft=payload.get("allow_draft") is True,
             formats=raw_formats if isinstance(raw_formats, list) else ["pdf", "webtoon", "cbz"],
             webtoon_width=int(payload.get("webtoon_width") or 800),
             webtoon_gutter=int(payload["webtoon_gutter"]) if payload.get("webtoon_gutter") is not None else 36,
@@ -2388,6 +2402,8 @@ async def wb_project_export_suite(request: web.Request) -> web.Response:
             origin="desktop",
         )
         return _no_cache_json(res)
+    except IncompleteArtwork as exc:
+        return _no_cache_json({"error": str(exc), "code": "incomplete_artwork", "artwork": exc.report}, status=409)
     except FileNotFoundError as exc:
         return _json_error(str(exc), status=404)
     except (ValueError, KeyError) as exc:
@@ -3518,6 +3534,9 @@ async def wb_get_job(request: web.Request) -> web.Response:
 async def wb_cancel_job(request: web.Request) -> web.Response:
     _check_ipc_auth(request)
     jm: WorkbenchJobManager = request.app[KEY_JOB_MANAGER]
+    job = jm.get_job(request.match_info["job_id"])
+    if job and job.get("status") != "running":
+        return _no_cache_json({"status": job["status"]})
     ok = jm.cancel_job(request.match_info["job_id"])
     if not ok:
         return _json_error("Job not found", status=404)

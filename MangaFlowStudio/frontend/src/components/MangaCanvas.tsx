@@ -1113,14 +1113,14 @@ export const MangaCanvas = forwardRef<MangaCanvasHandle, MangaCanvasProps>(
       if (!c || !sc || !box) return;
       const vw = box.clientWidth || 800;
       const vh = box.clientHeight || 600;
-      const padX = 56;
-      const padTop = 18;
+      const padX = 28;
+      const padTop = 12;
       // Reserve clean vertical clearance for both CanvasFloatingBar & DirectorTimelineStrip so the manga page NEVER gets covered!
-      const padBottom = 132;
-      const availH = Math.max(240, vh - padTop - padBottom);
+      const padBottom = 112;
+      const availH = Math.max(260, vh - padTop - padBottom);
       const cw = sc.canvas_width || 1240;
       const ch = sc.canvas_height || 1754;
-      const z = Math.max(0.15, Math.min(1.2, Math.min((vw - padX) / cw, availH / ch)));
+      const z = Math.max(0.15, Math.min(1.35, Math.min((vw - padX) / cw, availH / ch)));
       const tx = (vw - cw * z) / 2;
       const ty = Math.max(padTop, padTop + (availH - ch * z) / 2);
       c.setViewportTransform([z, 0, 0, z, tx, ty]);

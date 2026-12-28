@@ -34,6 +34,7 @@ interface StyleLockStudioCardProps {
   project: ProjectDetail;
   activePanel: ScenePanel | null;
   currentPage: number;
+  isEasy?: boolean;
   styleBible?: StyleBibleConfig | null;
   onStyleBibleChange?: (bible: StyleBibleConfig) => void;
   onJumpToPanel?: (page: number, panelId: string) => void;
@@ -63,6 +64,13 @@ const FLAG_LABELS_ZH: Record<string, string> = {
   watercolor_washout: '水彩过淡失线',
   intra_page_style_jump: '同页画风跳变',
   intra_page_jump: '同页画风跳变',
+  style_signature_drift: '画风特征漂移',
+  ai_baked_text_or_bubble: '疑似烤字/伪气泡',
+  corner_watermark_artifact: '角落水印残留',
+  source_structure_mismatch: '原图结构偏移',
+  monochrome_color_bleed: '黑白串色漂移',
+  blank_or_low_entropy_panel: '画面欠细节/过空',
+  source_aspect_drift: '画幅比例偏移',
   stacked_inpaint_drift: '多次重绘累积漂移',
   airbrush_outlier: '柔焦过重',
   light_ink_outlier: '墨线过浅',
@@ -72,6 +80,13 @@ function formatFlagZh(flag: string): string {
   const key = (flag || '').trim().toLowerCase();
   if (FLAG_LABELS_ZH[key]) return FLAG_LABELS_ZH[key];
   if (key.includes('jump')) return '同页画风跳变';
+  if (key.includes('signature')) return '画风特征漂移';
+  if (key.includes('baked_text') || key.includes('bubble')) return '疑似烤字/伪气泡';
+  if (key.includes('watermark')) return '角落水印残留';
+  if (key.includes('structure')) return '原图结构偏移';
+  if (key.includes('color_bleed')) return '黑白串色漂移';
+  if (key.includes('blank') || key.includes('entropy')) return '画面欠细节';
+  if (key.includes('aspect')) return '画幅比例偏移';
   if (key.includes('airbrush') || key.includes('otome')) return '柔焦乙女漂移';
   if (key.includes('translucen') || key.includes('ghost') || key.includes('bleed')) return '前景穿透风险';
   if (key.includes('neg')) return '负向词缺失';
@@ -81,6 +96,7 @@ function formatFlagZh(flag: string): string {
   if (key.includes('wash') || key.includes('pale')) return '墨线偏浅淡化';
   if (key.includes('ref')) return '参考图画风不一致';
   if (key.includes('real') || key.includes('tex')) return '写实纹理漂移';
+  if (key.includes('drift')) return '画风轻微漂移';
   return flag;
 }
 
@@ -97,6 +113,7 @@ export const StyleLockStudioCard: React.FC<StyleLockStudioCardProps> = ({
   project,
   activePanel,
   currentPage,
+  isEasy = false,
   styleBible: controlledBible,
   onStyleBibleChange,
   onJumpToPanel,
@@ -304,9 +321,11 @@ export const StyleLockStudioCard: React.FC<StyleLockStudioCardProps> = ({
                     <Anchor className="w-3 h-3 studio-accent-text shrink-0" />
                     <span>主画风视觉锚点</span>
                   </span>
-                  <span className="text-[10px] font-mono text-studio-muted shrink-0">
-                    {bible?.style_anchor_size || 512}px
-                  </span>
+                  {!isEasy && (
+                    <span className="text-[10px] font-mono text-studio-muted shrink-0">
+                      {bible?.style_anchor_size || 512}px
+                    </span>
+                  )}
                 </div>
                 <div
                   data-testid="style-lock-anchor-path"
@@ -400,8 +419,8 @@ export const StyleLockStudioCard: React.FC<StyleLockStudioCardProps> = ({
             className="rounded-lg bg-studio-panel/75 border border-studio-border p-2 space-y-1.5 text-[11px]"
           >
             <label className="flex items-center justify-between gap-2 cursor-pointer">
-              <span className="text-studio-text truncate" title="所有生图与局部精修均自动挂载 512px 主画风参考图">
-                主画风视觉锚点 ({bible?.style_anchor_size || 512}px)
+              <span className="text-studio-text truncate" title="所有生图与局部精修均自动挂载主画风参考图">
+                {isEasy ? '全本主画风锁定' : `主画风视觉锚点 (${bible?.style_anchor_size || 512}px)`}
               </span>
               <input
                 type="checkbox"
@@ -417,7 +436,7 @@ export const StyleLockStudioCard: React.FC<StyleLockStudioCardProps> = ({
 
             <label className="flex items-center justify-between gap-2 cursor-pointer">
               <span className="text-studio-text truncate" title="自动参考同场景上一张已通过分格，保持光线与氛围连贯">
-                同场景连贯锚点 ({bible?.scene_chain_size || 384}px)
+                {isEasy ? '同场景光线连贯' : `同场景连贯锚点 (${bible?.scene_chain_size || 384}px)`}
               </span>
               <input
                 type="checkbox"

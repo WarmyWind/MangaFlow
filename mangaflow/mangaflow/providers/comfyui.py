@@ -53,6 +53,56 @@ def _align16(v: int) -> int:
     return max(64, int(round(v / 16.0)) * 16)
 
 
+def normalize_comfyui_lora_path(value: str) -> str:
+    """Normalize a LoRA name to the slash form accepted by ComfyUI."""
+    return re.sub(r"/+", "/", str(value or "").strip().replace("\\", "/")).strip("/")
+
+
+def _compact_lora_key(value: str) -> str:
+    normalized = normalize_comfyui_lora_path(value).lower()
+    stem, dot, suffix = normalized.rpartition(".")
+    if dot and suffix == "safetensors":
+        normalized = stem
+    normalized = re.sub(r"(?:[-_ ]?comfyui)$", "", normalized)
+    return re.sub(r"[\\/_.\-\s]+", "", normalized)
+
+
+def resolve_comfyui_lora_name(
+    requested: str,
+    available: list[str] | tuple[str, ...] | set[str] | None,
+) -> str | None:
+    """Resolve a requested LoRA against ComfyUI's live or cached model enum.
+
+    Matching ignores slash style (`/` vs `\\`), case, and optional `-ComfyUI` suffix,
+    while returning the exact verbatim enum string from `available` (required by
+    Windows ComfyUI `/prompt` validation).
+    """
+    raw_req = str(requested or "").strip()
+    wanted = normalize_comfyui_lora_path(raw_req)
+    if not wanted or available is None:
+        return raw_req or None
+    pairs = [
+        (str(item).strip(), normalize_comfyui_lora_path(str(item)))
+        for item in available
+        if str(item).strip()
+    ]
+    exact = next((raw for raw, norm in pairs if norm.lower() == wanted.lower()), None)
+    if exact:
+        return exact
+    compact = _compact_lora_key(wanted)
+    matches = [(raw, norm) for raw, norm in pairs if _compact_lora_key(norm) == compact]
+    if not matches:
+        req_base = _compact_lora_key(wanted.rsplit("/", 1)[-1])
+        matches = [
+            (raw, norm)
+            for raw, norm in pairs
+            if _compact_lora_key(norm.rsplit("/", 1)[-1]) == req_base
+        ]
+    if not matches:
+        return None
+    return sorted(matches, key=lambda pair: (len(pair[1]), pair[1].lower()))[0][0]
+
+
 _PREPROCESSOR_NODES: dict[str, tuple[str, dict[str, Any]]] = {
     "manga_lineart": ("Manga2Anime_LineArt_Preprocessor", {}),
     "anime_lineart": ("AnimeLineArtPreprocessor", {}),
@@ -100,6 +150,7 @@ class ComfyUIProvider(ImageProvider):
             return self._caps_cache
         base = self.cfg.base_url.rstrip("/")
         caps: dict[str, Any] = {
+            "object_info_ok": False,
             "nodes": set(),
             "diffusion_models": [],
             "checkpoints": [],
@@ -115,6 +166,7 @@ class ComfyUIProvider(ImageProvider):
             async with session.get(f"{base}/object_info", headers=self._headers()) as resp:
                 if resp.status == 200:
                     info = await resp.json()
+                    caps["object_info_ok"] = True
                     caps["nodes"] = set(info.keys())
                     def _extract_enum(node_name: str, field_name: str) -> list[str]:
                         node = info.get(node_name) or {}
@@ -183,6 +235,9 @@ class ComfyUIProvider(ImageProvider):
 
         meta = request.metadata or {}
         mode_tag = str(meta.get("workflow_mode", "")).lower().strip()
+        redraw_mode = str(meta.get("redraw_mode", "auto")).lower().strip()
+        redraw_mode_id = str(meta.get("redraw_mode_id", "")).lower().strip()
+        commercial_redraw = redraw_mode in ("remaster",) or redraw_mode_id == "webcomic_to_anime_color"
         if mode_tag in ("edit", "whole_page"):
             return None
         panel_role = str(meta.get("panel_role", "")).lower().strip()
@@ -414,12 +469,22 @@ class ComfyUIProvider(ImageProvider):
             "is_dual": dual_ref_paths is not None,
         }
 
-    def _collect_loras(self, request: ImageGenRequest) -> list[dict[str, Any]]:
+    def _collect_loras(
+        self,
+        request: ImageGenRequest,
+        available_loras: list[str] | tuple[str, ...] | set[str] | None = None,
+    ) -> list[dict[str, Any]]:
         merged: list[dict[str, Any]] = []
         seen: set[str] = set()
         for entry in list(self.cfg.default_loras) + list(request.loras):
-            name = str(entry.get("name", "")).strip()
-            if not name or name in seen:
+            requested_name = str(entry.get("name", "")).strip()
+            if not requested_name:
+                continue
+            name = resolve_comfyui_lora_name(requested_name, available_loras)
+            if name is None:
+                logger.warning("[ComfyUI] LoRA 未安装，已跳过: %s", requested_name)
+                continue
+            if name in seen:
                 continue
             seen.add(name)
             merged.append(
@@ -472,6 +537,7 @@ class ComfyUIProvider(ImageProvider):
 
         # Smart "auto" routing empirically calibrated for manga2manga on Anima:
         redraw_mode = str(meta.get("redraw_mode", "auto")).lower().strip()
+        redraw_mode_id = str(meta.get("redraw_mode_id", "")).lower().strip()
         layout_mode = str(meta.get("redraw_layout_mode", "preserve")).lower().strip()
         pose_fidelity = str(meta.get("pose_fidelity", "balanced")).lower().strip()
 
@@ -717,17 +783,18 @@ class ComfyUIProvider(ImageProvider):
                 return None
 
         redraw_mode = str(meta.get("redraw_mode", "auto")).lower().strip()
+        redraw_mode_id = str(meta.get("redraw_mode_id", "")).lower().strip()
         layout_mode = str(meta.get("redraw_layout_mode", "preserve")).lower().strip()
         pose_fidelity = str(meta.get("pose_fidelity", "balanced")).lower().strip()
         base_str = float(self.cfg.moss_depth_control_strength)
         base_end = float(self.cfg.moss_depth_control_end)
 
-        if redraw_mode in ("colorize", "monochrome_ink", "artist_style"):
+        if redraw_mode_id == "bw_to_full_color" or (redraw_mode == "colorize" and redraw_mode_id != "webcomic_to_anime_color"):
             return lora_name, min(0.82, max(0.78, base_str + 0.06)), min(0.64, max(0.58, base_end))
-        if redraw_mode == "remaster":
-            if layout_mode == "recompose" or pose_fidelity == "creative":
-                return lora_name, min(0.54, max(0.46, base_str * 0.74)), min(0.50, max(0.44, base_end * 0.78))
-            return lora_name, min(0.66, max(0.56, base_str * 0.88)), min(0.56, max(0.50, base_end * 0.88))
+        if redraw_mode == "remaster" or redraw_mode_id == "webcomic_to_anime_color":
+            # Commercial redraw uses depth only as a light composition hint. It must retain enough
+            # denoising freedom to replace rough lines, SFX and scanlation artifacts completely.
+            return lora_name, min(0.50, max(0.38, base_str * 0.66)), min(0.48, max(0.38, base_end * 0.72))
         if redraw_mode in ("3d_to_2d", "2d_to_3d", "genre_shift", "auto"):
             return lora_name, min(0.72, base_str), min(0.56, base_end - 0.04)
         return lora_name, base_str, base_end
@@ -760,8 +827,8 @@ class ComfyUIProvider(ImageProvider):
             s_arr = np.asarray(small, dtype=np.float32)
             gray = 0.299 * s_arr[:, :, 0] + 0.587 * s_arr[:, :, 1] + 0.114 * s_arr[:, :, 2]
             chroma = s_arr.max(axis=2) - s_arr.min(axis=2)
-            # Strictly achromatic bright/light-gray fill (chroma <= 22 excludes ALL warm human skin tones!)
-            bright = (gray >= 205.0) & (chroma <= 22.0)
+            # Strictly bright white achromatic paper fill (gray >= 225, chroma <= 18 excludes shaded gray characters & skin tones!)
+            bright = (gray >= 225.0) & (chroma <= 18.0)
 
             visited = np.zeros((ah, aw), dtype=np.bool_)
             bubble_small = np.zeros((ah, aw), dtype=np.bool_)
@@ -816,7 +883,7 @@ class ComfyUIProvider(ImageProvider):
                 sub_gray = gray[min_y : max_y + 1, min_x : max_x + 1]
                 interior_vals = sub_gray[comp]
                 interior_mean = float(interior_vals.mean())
-                if float(interior_vals.std()) > 16.0:
+                if interior_mean < 228.0 or float(interior_vals.std()) > 16.0:
                     continue
 
                 # Flood-fill exterior around a 1px border to isolate strictly interior holes (floating dark text glyphs!)
@@ -838,9 +905,10 @@ class ComfyUIProvider(ImageProvider):
                 hole_pixels = int(holes.sum())
                 if filled_area < 40:
                     continue
-                # Compactness / rectangularity gate (oval ~0.78, rect ~1.0, starburst ~0.52; sprawling B&W rubble <0.42!)
+                # Compactness / rectangularity gate (oval ~0.78, rect ~1.0, starburst ~0.70;
+                # ragged character faces/shoulders & sprawling B&W rubble <=0.54!)
                 bbox_fill_ratio = filled_area / float(bw * bh)
-                if bbox_fill_ratio < 0.48:
+                if bbox_fill_ratio < 0.56:
                     continue
                 hole_ratio = hole_pixels / float(filled_area)
                 if not (0.005 <= hole_ratio <= 0.45):
@@ -887,11 +955,15 @@ class ComfyUIProvider(ImageProvider):
                     ga = len(g_pts)
                     if 2 <= ga <= max_glyph_area:
                         g_mean = float(np.mean([sub_gray[py, px] for py, px in g_pts]))
-                        if g_mean < 145.0:
+                        if g_mean < 130.0:
                             dark_glyphs += 1
 
                 aspect_elong = max(bh / max(1.0, bw), bw / max(1.0, bh))
-                if dark_glyphs >= 2 or (dark_glyphs >= 1 and aspect_elong >= 1.35):
+                if (
+                    dark_glyphs >= 3
+                    or (dark_glyphs >= 2 and bbox_fill_ratio >= 0.65)
+                    or (dark_glyphs >= 1 and aspect_elong >= 1.45 and bbox_fill_ratio >= 0.62)
+                ):
                     bubble_small[min_y : max_y + 1, min_x : max_x + 1] |= filled
                     found_any = True
 
@@ -937,9 +1009,10 @@ class ComfyUIProvider(ImageProvider):
             if not found_any:
                 return None
 
-            # Upscale mask to full resolution and dilate cleanly to swallow black bubble borders & jagged starburst tips
+            # Upscale mask to full resolution with tight dilation so black bubble outlines are
+            # cleanly swallowed without expanding 15-30px into dark roofs, faces, or neighboring ink!
             mask_img = Image.fromarray((bubble_small.astype(np.uint8) * 255), mode="L").resize((w, h), Image.Resampling.NEAREST)
-            dilate_k = max(13, int(round(min(w, h) * 0.032)) | 1)
+            dilate_k = max(5, min(11, int(round(min(w, h) * 0.016)) | 1))
             rem = dilate_k
             while rem > 1:
                 step_k = min(9, rem if rem % 2 == 1 else rem + 1)
@@ -950,39 +1023,53 @@ class ComfyUIProvider(ImageProvider):
             if not mask_bool.any():
                 return None
 
-            # Seamless 2D directional boundary interpolation (eliminates flat oval depth blobs for DepthAnythingV2!)
+            # Seamless 2D directional boundary interpolation (eliminates flat oval depth blobs AND
+            # prevents pitch-black bubble-border/roof ink from bleeding dark smudges into B&W fills!)
             orig_arr = np.asarray(im, dtype=np.float32)
             valid = ~mask_bool
-            fallback_rgb = orig_arr[valid].mean(axis=0) if valid.any() else np.array([128.0, 128.0, 128.0], dtype=np.float32)
+            fallback_rgb = orig_arr[valid].mean(axis=0) if valid.any() else np.array([235.0, 235.0, 235.0], dtype=np.float32)
 
             # Work on a <=512px grid for instant (<15ms) 4-way boundary color + distance propagation, then upscale smoothly
             iw = min(w, 512)
             ih = max(32, int(round(h * iw / float(w))))
-            small_rgb = np.asarray(im.resize((iw, ih), Image.Resampling.BILINEAR), dtype=np.float32)
+            small_im = im.resize((iw, ih), Image.Resampling.BILINEAR)
+            small_raw = np.asarray(small_im, dtype=np.float32)
+            small_rgb = np.asarray(small_im.filter(ImageFilter.GaussianBlur(radius=1.2)), dtype=np.float32)
             small_m = np.asarray(mask_img.resize((iw, ih), Image.Resampling.NEAREST), dtype=np.uint8) > 127
             small_v = ~small_m
+            if not is_colored_source:
+                # On monochrome B&W manga panels, skip dark ink borders/hatched roof edges (<185) as color
+                # donors so erased speech bubbles fill cleanly with surrounding bright paper/ceiling tone
+                # instead of dark charcoal/brown smudges!
+                small_g = 0.299 * small_raw[:, :, 0] + 0.587 * small_raw[:, :, 1] + 0.114 * small_raw[:, :, 2]
+                light_v = small_v & (small_g >= 185.0)
+                if light_v.any():
+                    small_v = light_v
+                    small_rgb = small_raw
+                    fallback_rgb = np.array([242.0, 242.0, 242.0], dtype=np.float32)
 
+            prop_m = ~small_v
             inf_d = float(iw + ih)
             # Horizontal left->right & right->left nearest-boundary propagation
             l_col = small_rgb.copy(); l_dist = np.where(small_v, 0.0, inf_d)
             for x in range(1, iw):
-                m_x = small_m[:, x]
+                m_x = prop_m[:, x]
                 l_col[m_x, x] = l_col[m_x, x - 1]
                 l_dist[m_x, x] = l_dist[m_x, x - 1] + 1.0
             r_col = small_rgb.copy(); r_dist = np.where(small_v, 0.0, inf_d)
             for x in range(iw - 2, -1, -1):
-                m_x = small_m[:, x]
+                m_x = prop_m[:, x]
                 r_col[m_x, x] = r_col[m_x, x + 1]
                 r_dist[m_x, x] = r_dist[m_x, x + 1] + 1.0
             # Vertical top->bottom & bottom->top nearest-boundary propagation
             t_col = small_rgb.copy(); t_dist = np.where(small_v, 0.0, inf_d)
             for y in range(1, ih):
-                m_y = small_m[y, :]
+                m_y = prop_m[y, :]
                 t_col[y, m_y] = t_col[y - 1, m_y]
                 t_dist[y, m_y] = t_dist[y - 1, m_y] + 1.0
             b_col = small_rgb.copy(); b_dist = np.where(small_v, 0.0, inf_d)
             for y in range(ih - 2, -1, -1):
-                m_y = small_m[y, :]
+                m_y = prop_m[y, :]
                 b_col[y, m_y] = b_col[y + 1, m_y]
                 b_dist[y, m_y] = b_dist[y + 1, m_y] + 1.0
 
@@ -1032,6 +1119,9 @@ class ComfyUIProvider(ImageProvider):
         meta = request.metadata or {}
         mode_tag = str(meta.get("workflow_mode", "")).lower().strip()
         panel_role = str(meta.get("panel_role", "")).lower().strip()
+        redraw_mode = str(meta.get("redraw_mode", "auto")).lower().strip()
+        redraw_mode_id = str(meta.get("redraw_mode_id", "")).lower().strip()
+        commercial_redraw = redraw_mode == "remaster" or redraw_mode_id == "webcomic_to_anime_color"
         if panel_role == "character_sheet":
             return []
 
@@ -1062,7 +1152,7 @@ class ComfyUIProvider(ImageProvider):
 
         # When MOSSImageControl(depth_map) handles source composition, NEVER feed source_image_path into
         # TextEncodeMOSSImageEdit (prevents legacy bubble copying and duplicate character clones!).
-        if request.source_image_path and depth_ctrl is None and (ctrl_spec is not None or mode_tag in ("edit", "whole_page")):
+        if request.source_image_path and not commercial_redraw and depth_ctrl is None and (ctrl_spec is not None or mode_tag in ("edit", "whole_page")):
             _add(request.source_image_path, "source", "source panel" if mode_tag != "whole_page" else "page blueprint")
 
         if has_charref or ctrl_spec is not None or mode_tag == "edit":
@@ -1125,6 +1215,11 @@ class ComfyUIProvider(ImageProvider):
                 return s
             # Remove parenthetical wrappers that only held CJK (e.g. "(噬魂（主角）)" or "(贝微微 / 芦苇微微)")
             out = re.sub(r"\(\s*[\u3000-\u303f\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uff00-\uffef/\s_-]*\)", "", s)
+            # A free-form CJK scene description is the content, not an English prompt's name label.
+            # Keep descriptive prose when stripping the labels would leave no visual instruction.
+            prose = re.findall(r"[\u3040-\u30ff\u3400-\u9fff]", out)
+            if len(prose) >= 6 and len(prose) > len(re.findall(r"[a-zA-Z]", out)):
+                return out.strip()
             # Remove remaining CJK spans and clean orphaned punctuation/whitespace
             out = cjk_re.sub("", out)
             out = re.sub(r"\(\s*\)", "", out)
@@ -1157,6 +1252,7 @@ class ComfyUIProvider(ImageProvider):
         uploaded_moss_refs: list[tuple[str, str, str]] | None = None,
         resolved_seed: int,
         available_nodes: set[str] | None = None,
+        available_loras: list[str] | tuple[str, ...] | set[str] | None = None,
     ) -> dict[str, Any]:
         """Construct ComfyUI API graph for MOSS-Image (5B single-stream DiT + Qwen3.5-9B + FLUX.2 VAE).
 
@@ -1169,6 +1265,9 @@ class ComfyUIProvider(ImageProvider):
         """
         meta = request.metadata or {}
         mode_tag = str(meta.get("workflow_mode", "")).lower().strip()
+        redraw_mode = str(meta.get("redraw_mode", "auto")).lower().strip()
+        redraw_mode_id = str(meta.get("redraw_mode_id", "")).lower().strip()
+        commercial_redraw = redraw_mode == "remaster" or redraw_mode_id == "webcomic_to_anime_color"
         if mode_tag == "whole_page":
             w, h = _align16(request.width), _align16(request.height)
         else:
@@ -1200,6 +1299,13 @@ class ComfyUIProvider(ImageProvider):
         # Prompt selection: prefer rich MOSS JSON/BBox layout or natural language (never compress to Danbooru tags!)
         moss_prompt_raw = str(meta.get("moss_json_prompt", "")).strip()
         base_prompt = moss_prompt_raw or request.prompt_natural.strip() or request.prompt_danbooru.strip()
+        if commercial_redraw:
+            base_prompt = (
+                "COMMERCIAL ANIME REDRAW: freely reconstruct the rough source into clean professional Japanese anime manga artwork, "
+                "crisp controlled G-pen lineart, refined anatomy, theatrical cel and volumetric lighting with grounded deep ink shadows "
+                "and balanced midtone exposure, preserve only the story beat, camera intent and major silhouettes. "
+                "Do not trace or pixel-lock the source lines.\n" + base_prompt
+            ).strip()
 
         # When MOSSImageControl(depth_map) drives comic2manga composition while Picture 1..N are strictly character sheets,
         # rewrite legacy Nano-Banana "Image 1" source-crop references so MOSS never mistakes Picture 1's standing sheet for the scene pose!
@@ -1274,9 +1380,11 @@ class ComfyUIProvider(ImageProvider):
                 single_frame_guard += (
                     " STRICTLY NO HUMANS & NO INSETS: depict ONLY the described environment/object cleanly as one unified scenic shot."
                 )
-            elif use_edit_refs and char_ref_count == 1:
+            elif (use_edit_refs and char_ref_count == 1) or (
+                num_chars_meta == 1 and panel_role_l not in ("group", "crowd", "establishing")
+            ):
                 single_frame_guard += (
-                    " SOLO SINGLE CHARACTER ONLY: depict strictly ONE person drawn ONCE in the entire frame — "
+                    " SOLO SINGLE CHARACTER ONLY: solo, single main character focus, depict strictly ONE person drawn ONCE in the entire frame — "
                     "never draw a second background figure, full-body echo, or split foreground+background pose."
                 )
             elif use_edit_refs and char_ref_count >= 2:
@@ -1316,10 +1424,23 @@ class ComfyUIProvider(ImageProvider):
             )
             if "dashed speech bubble" not in neg_text.lower():
                 neg_text = f"{extra_single_neg}, {neg_text}".strip(", ")
+        if commercial_redraw:
+            redraw_neg = (
+                "rough amateur sketch, wobbly doodle lines, uneven ink borders, japanese katakana sfx, "
+                "faux japanese caption box, corner text box, scanlation credit box, copied source lineart, "
+                "pixel-locked tracing, muddy watercolor wash, overexposed whiteout, washed out highlights, "
+                "bleached blank background, unfinished anatomy, duplicate character, clone, multiple identical people"
+            )
+            if "rough amateur sketch" not in neg_text.lower():
+                neg_text = f"{redraw_neg}, {neg_text}".strip(", ")
         if use_edit_refs and char_ref_count > 0:
             extra_ref_neg = "multiple views, character turnaround sheet, duplicate clone person, two identical people, background figure echo, double exposure"
             if "turnaround sheet" not in neg_text.lower():
                 neg_text = f"{neg_text}, {extra_ref_neg}".strip(", ")
+        if num_chars_meta == 1 and panel_role_l not in ("group", "crowd", "establishing"):
+            solo_neg = "duplicate character, clone, multiple identical people, twin copy, crowd of identical outfits"
+            if "twin copy" not in neg_text.lower():
+                neg_text = f"{neg_text}, {solo_neg}".strip(", ")
         if is_no_human_panel:
             extra_nohuman_neg = "1boy, 1girl, human face, anime face, character portrait, picture in picture, inset panel, floating frames, comic collage"
             if "picture in picture" not in neg_text.lower():
@@ -1352,7 +1473,7 @@ class ComfyUIProvider(ImageProvider):
         vae_ref: list[Any] = ["3", 0]
 
         # 2) Model-only LoRA chain (protects Qwen3.5-9B CLIP): default/style/character LoRAs + DepthControl / Edit / CharRef LoRA
-        loras = list(self._collect_loras(request))
+        loras = list(self._collect_loras(request, available_loras))
         existing_lora_names = {l["name"] for l in loras}
         ctrl_spec = self._resolve_moss_control_lora(request)
         if use_depth_control and depth_ctrl is not None and depth_ctrl[0] not in existing_lora_names:
@@ -1386,6 +1507,17 @@ class ComfyUIProvider(ImageProvider):
                 )
                 loras.append({"name": c_name, "strength": eff_cr_str, "strength_clip": eff_cr_str})
                 existing_lora_names.add(c_name)
+
+        # Resolve injected control/edit/CharRef LoRAs as well as user-configured ones.
+        resolved_loras: list[dict[str, Any]] = []
+        for lora in loras:
+            requested_name = str(lora.get("name", "")).strip()
+            resolved_name = resolve_comfyui_lora_name(requested_name, available_loras)
+            if resolved_name is None:
+                logger.warning("[ComfyUI] LoRA 未安装，已跳过: %s", requested_name)
+                continue
+            resolved_loras.append({**lora, "name": resolved_name})
+        loras = resolved_loras
 
         next_id = 10
         for lora in loras:
@@ -1475,6 +1607,8 @@ class ComfyUIProvider(ImageProvider):
                 img_refs_for_encode[f"images.image_{idx_r}"] = img_out_ref
 
             img_str = float(self.cfg.moss_image_strength)
+            if char_ref_count == 1 and float(request.width) / max(1.0, float(request.height)) >= 1.35:
+                img_str = min(img_str, 0.86)
             wf["4"] = {
                 "class_type": "TextEncodeMOSSImageEdit",
                 "inputs": {
@@ -1659,6 +1793,7 @@ class ComfyUIProvider(ImageProvider):
         uploaded_control_name: str | None = None,
         resolved_seed: int | None = None,
         available_nodes: set[str] | None = None,
+        available_loras: list[str] | tuple[str, ...] | set[str] | None = None,
         visual_ref_inputs: dict[str, Any] | None = None,
         uploaded_ref_adapter_name: str | None = None,
         uploaded_moss_refs: list[tuple[str, str, str]] | None = None,
@@ -1676,7 +1811,7 @@ class ComfyUIProvider(ImageProvider):
             if resolved_seed is not None
             else (request.seed if request.seed > 0 else int(time.time() * 1000) % (2**31 - 1))
         )
-        loras = self._collect_loras(request)
+        loras = self._collect_loras(request, available_loras)
         prefix = f"mangaflow/{request.panel_id}"
 
         # Custom workflow template substitution mode (supports edit / whole_page / i2i / t2i + {{var:default}} syntax!)
@@ -1726,6 +1861,7 @@ class ComfyUIProvider(ImageProvider):
                 uploaded_moss_refs=uploaded_moss_refs,
                 resolved_seed=seed,
                 available_nodes=available_nodes,
+                available_loras=available_loras,
             )
 
         wf: dict[str, Any] = {}
@@ -2560,6 +2696,7 @@ class ComfyUIProvider(ImageProvider):
                 uploaded_source_name=uploaded_src,
                 resolved_seed=resolved_seed,
                 available_nodes=nodes_set,
+                available_loras=(caps.get("loras") if caps.get("object_info_ok") else None),
                 visual_ref_inputs=visual_ref_inputs,
                 uploaded_ref_adapter_name=uploaded_ref_adapter,
                 uploaded_moss_refs=uploaded_moss_refs,
@@ -2619,7 +2756,13 @@ class ComfyUIProvider(ImageProvider):
                 raise TimeoutError(f"ComfyUI generation timed out after {self.cfg.timeout_seconds}s ({prompt_uuid})")
 
             if (entry.get("status") or {}).get("status_str") == "error":
-                raise RuntimeError(f"ComfyUI execution error: {json.dumps(entry.get('status'), ensure_ascii=False)[:400]}")
+                errors = (entry["status"].get("messages") or [])
+                error = next((msg[1] for msg in reversed(errors)
+                              if isinstance(msg, (tuple, list)) and len(msg) > 1
+                              and msg[0] == "execution_error" and isinstance(msg[1], dict)), {})
+                detail = str(error.get("exception_message") or "No error details").strip()[:500]
+                node = f"{error.get('node_type', '?')} #{error.get('node_id', '?')}"
+                raise RuntimeError(f"ComfyUI execution error ({prompt_uuid}, {node}): {detail}")
 
             # Download first saved image
             for node_out in (entry.get("outputs") or {}).values():

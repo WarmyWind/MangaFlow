@@ -523,6 +523,11 @@ def _estimate_bubble_half_extents(
             box = _measure_bubble_box(ImageDraw.Draw(scratch), panel, item, style, scale=1)
             hw = min(0.42, max(0.06, float(box["clamp_hw"]) / pw))
             hh = min(0.42, max(0.06, float(box["clamp_hh"]) / ph))
+            # The shout renderer extends beyond its nominal ellipse. Include
+            # the complete starburst footprint in every face/salient collision.
+            if item.kind == BubbleKind.SHOUT:
+                hw = min(0.44, hw * 1.16)
+                hh = min(0.44, hh * 1.16)
             return hw, hh
         except Exception:
             pass
@@ -730,7 +735,11 @@ def _infer_offline_protected_faces(panel: PanelSpec) -> list[dict[str, Any]]:
                 )
 
     if panel.character_ids:
-        if panel.role == PanelRole.CLOSEUP:
+        if len(panel.character_ids) >= 3:
+            # 3+ person group shot: protect the upper-center ensemble head band so bubbles dock to far
+            # upper corners or bottom margins instead of sitting on the middle character's forehead/eyes!
+            protected.append({"name": "center_subject:ensemble_heads", "box": (0.22, 0.14, 0.78, 0.54), "synthetic": True})
+        elif panel.role == PanelRole.CLOSEUP:
             protected.append({"name": "center_subject:closeup", "box": (0.28, 0.16, 0.72, 0.76), "synthetic": True})
         elif panel.role in (PanelRole.MEDIUM, PanelRole.IMPACT):
             protected.append({"name": f"center_subject:{panel.role.value}", "box": (0.33, 0.20, 0.67, 0.70), "synthetic": True})
@@ -838,7 +847,7 @@ def enforce_face_and_order_safety(
     non_sfx_items = [t for t in sorted(panel.texts, key=lambda x: x.reading_order) if t.kind not in (BubbleKind.TITLE, BubbleKind.SFX)]
     dialogue_ordered = [t for t in non_sfx_items if t.kind in dialogue_kinds]
     sfx_items = [t for t in sorted(panel.texts, key=lambda x: x.reading_order) if t.kind == BubbleKind.SFX]
-    edge_grid = _compute_panel_edge_density_grid(panel) if sfx_items else None
+    edge_grid = _compute_panel_edge_density_grid(panel) if (sfx_items or non_sfx_items) else None
 
     def _hard_and_soft_penalty(
         t: TextOverlay,
@@ -925,6 +934,9 @@ def enforce_face_and_order_safety(
         # Soft preferences (NEVER trigger relocation on their own — only rank safe candidates when hard > 0!)
         if t.kind == BubbleKind.SFX:
             soft += _region_edge_density(edge_grid, b_rect) * 5.5
+        elif edge_grid is not None:
+            # Prefer calm negative space (sky, empty wall) over busy foreground linework when relocating dialogue/narration
+            soft += _region_edge_density(edge_grid, b_rect) * 2.2
         if t.tail_target:
             dist_tail = math.hypot(px - t.tail_target[0], py - t.tail_target[1])
             soft += dist_tail * 1.35

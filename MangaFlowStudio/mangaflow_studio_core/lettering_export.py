@@ -15,15 +15,17 @@ from pathlib import Path
 from typing import Any
 from xml.sax.saxutils import escape as _xml_escape
 
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
 from mangaflow.postprocess.compositor import (
     TITLE_BAND,
+    _inject_pdf_manga_metadata,
     _tokenize_cjk_atomic,
     _vertical_token_cells,
     _wrap_text_columns_vertical,
     draw_vertical_ascii_run,
     reserve_title_band,
+    smart_cover_crop_resize,
 )
 from mangaflow.postprocess.ink_normalize import trim_baked_panel_borders
 
@@ -91,6 +93,25 @@ KINSOKU_NO_END = frozenset({
 _NARRATION_AFTER_QUOTE_RE = re.compile(r'^(?P<spoken>[^”」』"]+)[”」』"]\s*(?P<tail>.+)$')
 _FONT_CACHE: dict[tuple[str, int, int], ImageFont.FreeTypeFont | ImageFont.ImageFont] = {}
 
+_WEB_MIXED_SPELLINGS = {
+    "知Xing": "知性",
+    "知xing": "知性",
+    "MeiYan": "眉眼",
+    "meiyan": "眉眼",
+    "人Yao": "人妖",
+    "人yao": "人妖",
+    "SeLangChuiXian": "色狼垂涎",
+    "selangchuixian": "色狼垂涎",
+}
+# Mixed-script web-novel name spelling (`小雨YaoYao` -> `小雨妖妖`) without ASCII-after-CJK `\b` boundary bugs.
+_WEB_MIXED_YAOYAO_RE = re.compile(r"(?<![A-Za-z])YaoYao(?![A-Za-z])", re.I)
+_TRAILING_ORPHAN_CONNECTOR_RE = re.compile(
+    r"(?<=[。！？!?…])\s*(?:另外|而且|但是|不过|可是|然而|所以|于是|然后|接着|还有|其实|顺便|因为|虽然|此外|总之|甚至|不仅|不但)\s*$"
+)
+_WEB_CHANNEL_PREFIX_RE = re.compile(r"[『【]\s*(?:世界|地区|帮派|队伍)\s*[』】]\s*\[[^\]]{1,32}\]\s*[:：]?\s*")
+_WEB_SPAM_SUFFIX_RE = re.compile(r"(?P<phrase>不要脸|抢亲|抢新郎)\d{1,6}(?=$|[\s，。！？!?,])")
+_WEB_NOISE_RE = re.compile(r"[◎￥％%※×]|吙煋攵|莪愛伱|看見叻|鈈起仫|煋浗歧視|怎仫|地浗攵")
+
 
 def _windows_safe_replace(src: Path, dst: Path, retries: int = 8) -> None:
     """Retry `os.replace` briefly on Windows transient `PermissionError` (AV scanner / concurrent reader)."""
@@ -144,17 +165,100 @@ def atomic_save_image(img: Image.Image, path: Path, fmt: str = "PNG", **kwargs: 
     return path
 
 
-def sanitize_bubble_text(text: str, *, kind: str = "speech") -> str:
+_AUTHOR_POSTSCRIPT_LINE_RE = re.compile(
+    r"(?:作者有话要说|作者的话|名词解释|PS\s*[:：]|P\.S\.|^[_\-—=＝★☆＊*]{4,}\s*$|"
+    r"今天刚写[，,]?\s*冲动的发了|情节启发了我|求收藏|求推荐|求月票|书友群|"
+    r"码字|捉虫|加更|补更|更文|亲们|么么哒|感谢.*(?:打赏|支持|订阅)|谢谢大家|"
+    r"您下载的该电子书来自|TXT书库|更多TXT小说|欢迎访问\s*[:：]|欢迎加入论坛讨论|"
+    r"该章节的地址\s*[:：]|https?://|www\.[A-Za-z0-9\-]+\.[A-Za-z]{2,}|"
+    r"^(?:小说名称|书名|作者|内容简介)\s*[:：])",
+    re.I,
+)
+
+
+def clean_web_novel_text(text: str, *, kind: str = "summary", preserve_mixed_latin: bool = False) -> str:
+    """Remove common web-novel noise while preserving story-bearing dialogue and IDs.
+
+    This pass deliberately stays independent from punctuation normalization so it can be
+    reused for page summaries, beat extraction, and bubble text before either horizontal
+    or vertical layout is selected.
+    """
+    if not text:
+        return ""
+    value = str(text).replace("\r\n", "\n").replace("\r", "\n")
+    for source, replacement in _WEB_MIXED_SPELLINGS.items():
+        value = value.replace(source, replacement)
+    if not preserve_mixed_latin:
+        value = _WEB_MIXED_YAOYAO_RE.sub("妖妖", value)
+    value = _WEB_CHANNEL_PREFIX_RE.sub("", value)
+    value = _WEB_SPAM_SUFFIX_RE.sub(r"\g<phrase>", value)
+    # Keep at most two copies of a crowd chant. The second copy gives the lettering
+    # enough energy without filling a panel with mechanical chat spam.
+    for phrase in ("支持芦苇微微抢亲！", "支持芦苇微微抢新郎！", "不要脸！"):
+        value = re.sub(rf"(?:{re.escape(phrase)}\s*){{3,}}", f"{phrase}{phrase}", value)
+
+    cleaned_lines: list[str] = []
+    postscript_budget = 0
+    for raw_line in value.split("\n"):
+        line = re.sub(r"[ \t]+", " ", raw_line).strip()
+        if not line:
+            continue
+        # Strip download-site boilerplate and cut author postscripts without swallowing subsequent chapters!
+        if (
+            re.match(r"^(?:第[零〇一二三四五六七八九十百千\d]+[章回卷节]|楔子|序章)(?:$|[\s:：·\-—]|[^\s。！？!?“”]{1,20}$)", line)
+            and not re.search(r'[。！？!?“”「」]', line)
+        ):
+            postscript_budget = 0
+            continue
+        if re.search(r"(?:作者有话要说|作者的话|名词解释|飞卢小说网|欢迎广大书友|最新最快最火)", line):
+            postscript_budget = 2
+            continue
+        if _AUTHOR_POSTSCRIPT_LINE_RE.search(line):
+            stripped_post = re.sub(
+                r"^[^。！？\n]*(?:今天刚写[，,]?\s*冲动的发了|情节启发了我)[^。！？\n]*[，,。！？!\s]*(?:嘿嘿[，,。！？!\s]*)?",
+                "",
+                line,
+            ).strip()
+            if not stripped_post or stripped_post == line:
+                postscript_budget = max(0, postscript_budget - 1)
+                continue
+            line = stripped_post
+            postscript_budget = 0
+        elif postscript_budget > 0:
+            # Drop at most 1-2 short author-note follow-up lines lacking story dialogue or narrative action
+            if not re.search(r'[“「『"]', line) and len(line) <= 40 and not re.search(r"[。！？!?]", line):
+                postscript_budget -= 1
+                continue
+            postscript_budget = 0
+        if _WEB_NOISE_RE.search(line):
+            line = _WEB_NOISE_RE.sub("", line).strip()
+            # A line that was only a fire-text/symbol burst carries no visual beat.
+            if len(re.sub(r"[^\u4e00-\u9fffA-Za-z0-9]", "", line)) < 3:
+                continue
+        cleaned_lines.append(line)
+    result = "\n".join(cleaned_lines)
+    # Collapse identical sentence spam that arrived without line breaks.
+    result = re.sub(
+        r"(?P<phrase>支持芦苇微微抢(?:亲|新郎)[！!]?)\s*(?:\1\s*){2,}",
+        r"\1 \1",
+        result,
+    )
+    return result.strip()
+
+
+def sanitize_bubble_text(text: str, *, kind: str = "speech", _preserve_mixed_latin: bool = False) -> str:
     """Clean raw novel/dialogue text into commercial CJK manga lettering copy:
     - Converts 2+/3+/4+ ASCII dots (`...`, `....`) and solitary `…` into standard double Chinese ellipsis `……`
     - Collapses `…….` / `……·` artifacts into clean `……`
+    - Collapses repeated wave-tildes (`~~~` / `～～～`) into a single crisp `～` with no blank gaps
+    - Strips orphaned trailing connectors after terminal punctuation (`。 另外` -> `。`)
     - Strips orphan leading dots/commas/middle-dots (`.` `·` `,` `。` `，` `、` `”`)
     - For spoken bubbles, strips leaked post-quote narration prose (`修不好的。” 这就是...` -> `修不好的。`)
       and removes stray unmatched quotation marks.
     """
     if not text:
         return ""
-    s = str(text).replace("\r\n", "\n").replace("\r", "\n").strip()
+    s = clean_web_novel_text(text, kind=kind, preserve_mixed_latin=_preserve_mixed_latin)
 
     # For spoken bubbles, if a closing quote is followed by narrator prose, keep ONLY the clean spoken part
     if kind in ("speech", "shout", "thought", "whisper"):
@@ -199,7 +303,12 @@ def sanitize_bubble_text(text: str, *, kind: str = "speech") -> str:
         s = s.replace("?", "？").replace("!", "！").replace(";", "；")
         s = _HALFWIDTH_COMMA_RE.sub("，", s)
         s = _HALFWIDTH_COLON_RE.sub("：", s)
-    # Collapse redundant horizontal whitespace per line
+        # Collapse runs of tildes (`~~~`, `～～～`) into one crisp `～` & remove stray spaces before CJK punctuation
+        s = re.sub(r"[~～]{2,}", "～", s)
+        s = re.sub(r"[ \t]+([，。！？；：、～])", r"\1", s)
+        # Strip orphaned transition connectors left hanging after terminal punctuation at truncation bounds
+        s = _TRAILING_ORPHAN_CONNECTOR_RE.sub("", s)
+    # Collapse redundant horizontal whitespace & blank lines per line
     lines = [re.sub(r"[ \t]+", " ", ln).strip() for ln in s.split("\n")]
     return "\n".join(ln for ln in lines if ln).strip()
 
@@ -280,7 +389,7 @@ def to_vertical_cjk(ch: str) -> str:
 
 def layout_vertical_columns(text: str, max_chars_per_col: int = 8, *, kind: str = "speech") -> list[list[str]]:
     """Lay out text into right-to-left vertical CJK columns with strict kinsoku & indivisible `……`."""
-    clean = sanitize_bubble_text(text, kind=kind)
+    clean = sanitize_bubble_text(text, kind=kind, _preserve_mixed_latin=True)
     if not clean:
         return [[]]
     cols: list[list[str]] = []
@@ -321,7 +430,7 @@ def _line_visual_em(line: str) -> float:
 
 def layout_horizontal_lines(text: str, max_chars_per_line: int = 11, *, kind: str = "speech") -> list[str]:
     """Lay out horizontal CJK, Korean, and Latin/English text lines cleanly (word-aware for spaces, kinsoku for CJK)."""
-    clean = sanitize_bubble_text(text, kind=kind)
+    clean = sanitize_bubble_text(text, kind=kind, _preserve_mixed_latin=True)
     if not clean:
         return [""]
     max_em = float(max(4, int(max_chars_per_line)))
@@ -359,14 +468,8 @@ def layout_horizontal_lines(text: str, max_chars_per_line: int = 11, *, kind: st
             continue
 
         cur = ""
-        i = 0
-        while i < len(para):
-            if para[i : i + 2] == "……":
-                tok = "……"
-                i += 2
-            else:
-                tok = para[i]
-                i += 1
+        tokens = _tokenize_cjk_atomic(para)
+        for tok in tokens:
             if not cur and tok[0] in KINSOKU_NO_START and lines:
                 lines[-1] += tok
                 continue
@@ -512,6 +615,7 @@ def measure_bubble_shell(
     orient: str,
     fs: int,
     max_col_chars: int = 8,
+    max_line_chars: int | None = None,
 ) -> tuple[float, float, float, float]:
     """Return `(rx, ry, text_w, text_h)` with generous ellipse-safe margins so glyphs NEVER touch outlines."""
     clean = sanitize_bubble_text(text, kind=kind)
@@ -521,7 +625,8 @@ def measure_bubble_shell(
     if orient == "vertical" and kind not in ("sfx", "title"):
         _, text_w, text_h = _vertical_geometry(clean, max_col_chars, fs, kind)
     else:
-        max_line = 10 if kind in ("speech", "thought", "shout", "whisper") else 14
+        default_max_line = 10 if kind in ("speech", "thought", "shout", "whisper") else 11
+        max_line = max(5, int(max_line_chars)) if max_line_chars is not None else default_max_line
         lines = layout_horizontal_lines(clean, max_chars_per_line=max_line, kind=kind)
         line_step = fs * 1.30
         widest_em = max((_line_visual_em(ln) for ln in lines), default=1.0)
@@ -529,10 +634,9 @@ def measure_bubble_shell(
         text_h = max(float(fs), len(lines) * line_step)
 
     if kind in ("speech", "thought", "shout", "whisper"):
-        # Ellipse-safe padding factor keeping glyphs comfortably clear of the outer stroke without bloat
-        # Fit the corners of the complete glyph rectangle inside an oval.
-        rx = text_w * 0.72 + max(5.0, fs * 0.51)
-        ry = text_h * 0.72 + max(6.0, fs * 0.55)
+        # Compact ellipse-safe padding keeping glyphs comfortably clear of the outer stroke without bloat
+        rx = text_w * 0.66 + max(5.0, fs * 0.48)
+        ry = text_h * 0.68 + max(6.0, fs * 0.52)
     elif kind in ("narration", "system_ui"):
         rx = text_w * 0.5 + 16.0
         ry = text_h * 0.5 + 14.0
@@ -837,18 +941,31 @@ def solve_panel_bubble_layout(
             orient = str(b.get("orientation") or "vertical").lower()
             base_fs = max(16, int(b.get("font_size") or 28))
             fs = max(16, base_fs - scale_step * 2)
-            # Adjust vertical column length to fit panel height comfortably
+            # Adjust vertical column length / horizontal line wrap so bubbles stay compact enough to dock
+            # cleanly into outer corners without spanning across center character foreheads!
             spike_mult = 1.16 if kind == "shout" else 1.0
             max_col = max(4, min(9, int(max(4, (avail_h * 0.56) / max(14.0, fs * 1.15)))))
-            rx, ry, tw, th = measure_bubble_shell(str(b.get("text") or ""), kind=kind, orient=orient, fs=fs, max_col_chars=max_col)
-            # Shrink individual oversized bubble to fit inside panel (accounting for shout spikes)
+            max_line_cap = (8 if avail_w < 680.0 else 10) if kind in ("speech", "thought", "shout", "whisper") else (9 if avail_w < 680.0 else 11)
+            rx, ry, tw, th = measure_bubble_shell(str(b.get("text") or ""), kind=kind, orient=orient, fs=fs, max_col_chars=max_col, max_line_chars=max_line_cap)
+            # Shrink individual oversized bubble to fit inside panel AND respect horizontal face-safe width ceiling
             height_limit = min(avail_h, ph * TITLE_BAND) if kind == "title" else avail_h
-            while (rx * 2.0 * spike_mult > avail_w * 0.96 or ry * 2.0 * spike_mult > height_limit * 0.96) and fs > 7:
+            width_cap = avail_w * (0.96 if kind == "title" else (0.58 if (avoid_face_zone and avail_w >= 460.0 and kind in ("speech", "thought", "shout", "whisper")) else 0.88))
+            while (rx * 2.0 * spike_mult > width_cap or ry * 2.0 * spike_mult > height_limit * 0.90) and fs > (15 if kind != "title" else 7):
                 fs -= 1
                 max_col = max(4, min(9, int(max(4, (avail_h * 0.56) / max(14.0, fs * 1.15)))))
-                rx, ry, tw, th = measure_bubble_shell(str(b.get("text") or ""), kind=kind, orient=orient, fs=fs, max_col_chars=max_col)
+                rx, ry, tw, th = measure_bubble_shell(str(b.get("text") or ""), kind=kind, orient=orient, fs=fs, max_col_chars=max_col, max_line_chars=max_line_cap)
             rx = min(rx, (avail_w * 0.48) / spike_mult)
             ry = min(ry, (avail_h * 0.48) / spike_mult)
+            # Keep a single bubble from swallowing a panel. The starburst's
+            # external spikes count toward this footprint as well.
+            area_limit = avail_w * avail_h * (0.24 if kind == "shout" else 0.38)
+            occupied_area = (rx * spike_mult) * (ry * spike_mult)
+            if occupied_area > area_limit > 0:
+                area_scale = math.sqrt(area_limit / occupied_area)
+                rx *= area_scale
+                ry *= area_scale
+                if kind == "shout":
+                    fs = max(14, int(round(fs * area_scale)))
             erx = rx * spike_mult
             ery = ry * spike_mult
             cx = float(b.get("x") if b.get("x") is not None else (px0 + pw * 0.5))
@@ -860,7 +977,7 @@ def solve_panel_bubble_layout(
             cy = max(y_lo + ery, min(y_hi - ery, cy))
             if poly_pts_eff is not None:
                 cx, cy = clamp_bubble_inside_polygon(cx, cy, erx, ery, poly_pts_eff, pad=pad)
-            out.append({"b": b, "idx": idx, "fs": fs, "max_col": max_col, "rx": rx, "ry": ry, "erx": erx, "ery": ery, "cx": cx, "cy": cy})
+            out.append({"b": b, "idx": idx, "fs": fs, "max_col": max_col, "max_line": max_line_cap, "rx": rx, "ry": ry, "erx": erx, "ery": ery, "cx": cx, "cy": cy})
         return out
 
     def _clamp(s: dict[str, Any]) -> None:
@@ -916,25 +1033,25 @@ def solve_panel_bubble_layout(
             return False
         if str(b_obj.get("kind") or "speech").lower() == "title":
             return False
-        # Only trigger on panels large enough to hold an outer-margin slot outside the head zone
-        if avail_w < s["erx"] * 2.2 or avail_h < s["ery"] * 2.1:
+        # Allow relocation even when wide bubbles need to slide to bottom/top slim margins outside head zone
+        if avail_h < s["ery"] * 1.9:
             return False
-        return bubble_face_zone_overlap_ratio(s["cx"], s["cy"], s["erx"], s["ery"], panel_rect) > 0.22
+        return bubble_face_zone_overlap_ratio(s["cx"], s["cy"], s["erx"], s["ery"], panel_rect) > 0.16
 
     def _place_greedy_slots(state: list[dict[str, Any]], eff_gap: float) -> bool:
-        # Outer-margin candidate anchors safely avoiding upper-center portrait head zone [28%..72% x, 12%..52% y]
+        # Outer-margin candidate anchors safely avoiding upper-center portrait & 3-person group head zones!
         rtl = str(reading_direction).lower() != "ltr"
         anchors_frac = (
             [
-                (0.86, 0.14), (0.14, 0.14), (0.86, 0.86), (0.14, 0.86),
-                (0.88, 0.52), (0.12, 0.52), (0.50, 0.88), (0.72, 0.84),
-                (0.28, 0.84), (0.86, 0.30), (0.14, 0.30), (0.50, 0.12),
+                (0.88, 0.11), (0.12, 0.11), (0.88, 0.89), (0.12, 0.89),
+                (0.50, 0.90), (0.88, 0.54), (0.12, 0.54), (0.74, 0.88),
+                (0.26, 0.88), (0.88, 0.30), (0.12, 0.30), (0.50, 0.08),
             ]
             if rtl
             else [
-                (0.14, 0.14), (0.86, 0.14), (0.14, 0.86), (0.86, 0.86),
-                (0.12, 0.52), (0.88, 0.52), (0.50, 0.88), (0.28, 0.84),
-                (0.72, 0.84), (0.14, 0.30), (0.86, 0.30), (0.50, 0.12),
+                (0.12, 0.11), (0.88, 0.11), (0.12, 0.89), (0.88, 0.89),
+                (0.50, 0.90), (0.12, 0.54), (0.88, 0.54), (0.26, 0.88),
+                (0.74, 0.88), (0.12, 0.30), (0.88, 0.30), (0.50, 0.08),
             ]
         )
         placed: list[dict[str, Any]] = []
@@ -999,21 +1116,41 @@ def solve_panel_bubble_layout(
             placed.append(s)
         return not _has_any_overlap(state, eff_gap)
 
+    def _face_metrics(state: list[dict[str, Any]]) -> tuple[float, float]:
+        if not avoid_face_zone:
+            return (0.0, 0.0)
+        ovs = [
+            bubble_face_zone_overlap_ratio(s["cx"], s["cy"], s["erx"], s["ery"], panel_rect)
+            for s in state
+            if not bool(s["b"].get("manual_position", False))
+            and str(s["b"].get("kind") or "speech").lower() != "title"
+        ]
+        return (max(ovs) if ovs else 0.0, sum(ovs))
+
     chosen_state: list[dict[str, Any]] = []
+    best_rank: tuple[int, int, float, float, int] | None = None
     for scale_step in range(0, 7):
         st = _compute_shells(scale_step)
         eff_gap = gap if scale_step < 4 else 6.0
         any_face_hit = any(_needs_face_relocation(s) for s in st)
-        if not _has_any_overlap(st, eff_gap) and not any_face_hit:
+        if _has_any_overlap(st, eff_gap) or any_face_hit:
+            if not _place_greedy_slots(st, eff_gap):
+                _separate_iterative(st, eff_gap)
+        has_ov = _has_any_overlap(st, eff_gap)
+        still_face_hit = any(_needs_face_relocation(s) for s in st)
+        max_fov, sum_fov = _face_metrics(st)
+        rank = (
+            1 if has_ov else 0,
+            1 if still_face_hit else 0,
+            round(max_fov, 3),
+            round(sum_fov, 3),
+            scale_step,
+        )
+        if best_rank is None or rank < best_rank:
+            best_rank = rank
             chosen_state = st
+        if not has_ov and not still_face_hit:
             break
-        if _place_greedy_slots(st, eff_gap):
-            chosen_state = st
-            break
-        if _separate_iterative(st, eff_gap):
-            chosen_state = st
-            break
-        chosen_state = st
 
     resolved: list[dict[str, Any]] = []
     for s in chosen_state:
@@ -1024,6 +1161,7 @@ def solve_panel_bubble_layout(
         nb["height"] = round(s["ry"] * 2.0, 2)
         nb["font_size"] = int(s["fs"])
         nb["_max_col_chars"] = int(s["max_col"])
+        nb["_max_line_chars"] = int(s.get("max_line") or 10)
         nb["pos"] = [
             round(max(0.04, min(0.96, (s["cx"] - px0) / max(1.0, pw))), 4),
             round(max(0.04, min(0.96, (s["cy"] - py0) / max(1.0, ph))), 4),
@@ -1114,6 +1252,34 @@ def _tail_angle_rad(tail_dir: str) -> float:
     }.get(tail_dir, math.radians(138.0))
 
 
+def _parse_color_rgba(color_str: str, alpha: int = 255) -> tuple[int, int, int, int]:
+    s = str(color_str or "#111111").strip().lstrip("#")
+    if len(s) == 3:
+        s = "".join(c * 2 for c in s)
+    if len(s) >= 6:
+        try:
+            return (int(s[0:2], 16), int(s[2:4], 16), int(s[4:6], 16), max(0, min(255, int(alpha))))
+        except ValueError:
+            pass
+    return (17, 17, 17, max(0, min(255, int(alpha))))
+
+
+def _quadratic_bezier_pts(
+    p0: tuple[float, float],
+    ctrl: tuple[float, float],
+    p2: tuple[float, float],
+    steps: int = 10,
+) -> list[tuple[float, float]]:
+    pts: list[tuple[float, float]] = []
+    for k in range(steps + 1):
+        t = k / float(steps)
+        mt = 1.0 - t
+        x = mt * mt * p0[0] + 2.0 * mt * t * ctrl[0] + t * t * p2[0]
+        y = mt * mt * p0[1] + 2.0 * mt * t * ctrl[1] + t * t * p2[1]
+        pts.append((x, y))
+    return pts
+
+
 def _draw_seamless_speech_bubble(
     draw: ImageDraw.ImageDraw,
     *,
@@ -1128,57 +1294,134 @@ def _draw_seamless_speech_bubble(
     panel_rect: list[float] | None,
     img_w: int,
     img_h: int,
+    target_img: Image.Image | None = None,
+    tail_target_px: tuple[float, float] | None = None,
+    drop_shadow: bool = False,
 ) -> None:
-    """2-Pass Print Bubble Compositing:
-    Pass 1 draws outer black contour (tail + oval); Pass 2 fills interior white (oval + inset tail)
-    so ZERO black tail stroke can EVER enter the ellipse interior or slice through Chinese glyphs!
+    """2× SSAA Print-Grade Speech Bubble Compositor with curved tapered Bezier tail & subtle editorial shadow.
+
+    Pass 1 draws outer contour (curved tail + oval); Pass 2 fills interior cleanly so ZERO tail stroke
+    can ever slice through glyphs. Falls back directly to `draw` when `target_img` is omitted.
     """
     sw = max(2, int(stroke_w))
-    if tail_dir not in VALID_TAIL_DIRS:
+
+    # Compute tail geometry (curved tapered Bezier when `tail_dir` is valid)
+    tail_outer_poly: list[tuple[float, float]] = []
+    tail_inner_poly: list[tuple[float, float]] = []
+    has_tail = tail_dir in VALID_TAIL_DIRS
+    if has_tail:
+        if tail_target_px is not None:
+            theta = math.atan2(tail_target_px[1] - cy, tail_target_px[0] - cx)
+        else:
+            theta = _tail_angle_rad(tail_dir)
+        d_ang = math.radians(11.5)
+        r_in = max(0.84, 1.0 - 3.0 / max(20.0, min(rx, ry)))
+        p1 = (cx + rx * r_in * math.cos(theta - d_ang), cy + ry * r_in * math.sin(theta - d_ang))
+        p2 = (cx + rx * r_in * math.cos(theta + d_ang), cy + ry * r_in * math.sin(theta + d_ang))
+
+        tail_len = min(32.0, max(18.0, min(rx, ry) * 0.34))
+        tip_x = cx + (rx + tail_len) * math.cos(theta)
+        tip_y = cy + (ry + tail_len) * math.sin(theta)
+        if panel_rect and len(panel_rect) == 4:
+            prx, pry, prw, prh = [float(v) for v in panel_rect]
+            tip_x = max(prx + 6.0, min(prx + prw - 6.0, tip_x))
+            tip_y = max(pry + 6.0, min(pry + prh - 6.0, tip_y))
+        tip_x = max(12.0, min(img_w - 12.0, tip_x))
+        tip_y = max(12.0, min(img_h - 12.0, tip_y))
+        tip = (tip_x, tip_y)
+
+        # Gentle organic print manga tail curve perpendicular to bisector
+        perp_x = -math.sin(theta)
+        perp_y = math.cos(theta)
+        bend = min(7.0, tail_len * 0.18) * (1.0 if math.cos(theta) >= 0 else -1.0)
+        c1 = ((p1[0] + tip[0]) * 0.5 + perp_x * bend, (p1[1] + tip[1]) * 0.5 + perp_y * bend)
+        c2 = ((p2[0] + tip[0]) * 0.5 + perp_x * (bend * 0.55), (p2[1] + tip[1]) * 0.5 + perp_y * (bend * 0.55))
+        edge1 = _quadratic_bezier_pts(p1, c1, tip, steps=8)
+        edge2 = _quadratic_bezier_pts(tip, c2, p2, steps=8)
+        tail_outer_poly = edge1 + edge2[1:]
+
+        irx = max(8.0, rx - sw)
+        iry = max(8.0, ry - sw)
+        d_in = math.radians(8.5)
+        ip1 = (cx + irx * 0.93 * math.cos(theta - d_in), cy + iry * 0.93 * math.sin(theta - d_in))
+        ip2 = (cx + irx * 0.93 * math.cos(theta + d_in), cy + iry * 0.93 * math.sin(theta + d_in))
+        vx, vy = tip[0] - cx, tip[1] - cy
+        vlen = math.hypot(vx, vy) or 1.0
+        pull = min(vlen * 0.36, sw * 2.1)
+        itip = (tip[0] - (vx / vlen) * pull, tip[1] - (vy / vlen) * pull)
+        ic1 = ((ip1[0] + itip[0]) * 0.5 + perp_x * (bend * 0.85), (ip1[1] + itip[1]) * 0.5 + perp_y * (bend * 0.85))
+        ic2 = ((ip2[0] + itip[0]) * 0.5 + perp_x * (bend * 0.45), (ip2[1] + itip[1]) * 0.5 + perp_y * (bend * 0.45))
+        tail_inner_poly = _quadratic_bezier_pts(ip1, ic1, itip, steps=8) + _quadratic_bezier_pts(itip, ic2, ip2, steps=8)[1:]
+
+    if target_img is not None:
+        # 2x supersampled tight-bbox RGBA tile for razor-sharp anti-aliased bubble contours + subtle editorial shadow
+        ss = 2
+        all_xs = [cx - rx, cx + rx] + [p[0] for p in tail_outer_poly]
+        all_ys = [cy - ry, cy + ry] + [p[1] for p in tail_outer_poly]
+        pad = sw + 10
+        x0 = max(0, int(math.floor(min(all_xs) - pad)))
+        y0 = max(0, int(math.floor(min(all_ys) - pad)))
+        x1 = min(target_img.width, int(math.ceil(max(all_xs) + pad)))
+        y1 = min(target_img.height, int(math.ceil(max(all_ys) + pad)))
+        bw_box, bh_box = x1 - x0, y1 - y0
+        if bw_box >= 8 and bh_box >= 8:
+            fill_rgba = _parse_color_rgba(fill, 255)
+            stroke_rgba = _parse_color_rgba(stroke, 255)
+            hi = Image.new("RGBA", (bw_box * ss, bh_box * ss), (0, 0, 0, 0))
+            hdraw = ImageDraw.Draw(hi)
+            lcx, lcy = (cx - x0) * ss, (cy - y0) * ss
+            lrx, lry = rx * ss, ry * ss
+            lsw = sw * ss
+
+            if drop_shadow:
+                sh_layer = Image.new("RGBA", (bw_box * ss, bh_box * ss), (0, 0, 0, 0))
+                sh_draw = ImageDraw.Draw(sh_layer)
+                sh_col = (15, 23, 42, 36)
+                sdx, sdy = 2 * ss, 3 * ss
+                if tail_outer_poly:
+                    sh_draw.polygon([((px - x0) * ss + sdx, (py - y0) * ss + sdy) for px, py in tail_outer_poly], fill=sh_col)
+                sh_draw.ellipse([lcx - lrx + sdx, lcy - lry + sdy, lcx + lrx + sdx, lcy + lry + sdy], fill=sh_col)
+                sh_layer = sh_layer.filter(ImageFilter.GaussianBlur(radius=2.6 * ss))
+                hi = Image.alpha_composite(hi, sh_layer)
+                hdraw = ImageDraw.Draw(hi)
+
+            # Pass 1: Outer contour
+            if tail_outer_poly:
+                t_pts = [((px - x0) * ss, (py - y0) * ss) for px, py in tail_outer_poly]
+                hdraw.polygon(t_pts, fill=stroke_rgba)
+                hdraw.line(t_pts + [t_pts[0]], fill=stroke_rgba, width=lsw * 2, joint="curve")
+            hdraw.ellipse([lcx - lrx, lcy - lry, lcx + lrx, lcy + lry], fill=stroke_rgba)
+
+            # Pass 2: Crisp seamless interior fill
+            irx_s = max(8.0, lrx - lsw)
+            iry_s = max(8.0, lry - lsw)
+            hdraw.ellipse([lcx - irx_s, lcy - iry_s, lcx + irx_s, lcy + iry_s], fill=fill_rgba)
+            if tail_inner_poly:
+                ti_pts = [((px - x0) * ss, (py - y0) * ss) for px, py in tail_inner_poly]
+                hdraw.polygon(ti_pts, fill=fill_rgba)
+
+            ov = hi.resize((bw_box, bh_box), Image.Resampling.LANCZOS)
+            if target_img.mode == "RGBA":
+                base_crop = target_img.crop((x0, y0, x1, y1))
+                target_img.paste(Image.alpha_composite(base_crop, ov), (x0, y0))
+            else:
+                base_crop = target_img.crop((x0, y0, x1, y1)).convert("RGBA")
+                target_img.paste(Image.alpha_composite(base_crop, ov).convert("RGB"), (x0, y0))
+            return
+
+    if not has_tail:
         draw.ellipse([cx - rx, cy - ry, cx + rx, cy + ry], fill=stroke)
         draw.ellipse([cx - rx + sw, cy - ry + sw, cx + rx - sw, cy + ry - sw], fill=fill)
         return
 
-    theta = _tail_angle_rad(tail_dir)
-    d_ang = math.radians(12.0)
-    # Anchor base STRICTLY on outer ellipse perimeter (tiny 3px inset only to avoid corner gap)
-    r_in = max(0.85, 1.0 - 3.0 / max(20.0, min(rx, ry)))
-    p1 = (cx + rx * r_in * math.cos(theta - d_ang), cy + ry * r_in * math.sin(theta - d_ang))
-    p2 = (cx + rx * r_in * math.cos(theta + d_ang), cy + ry * r_in * math.sin(theta + d_ang))
-
-    tail_len = min(30.0, max(18.0, min(rx, ry) * 0.34))
-    tip_x = cx + (rx + tail_len) * math.cos(theta)
-    tip_y = cy + (ry + tail_len) * math.sin(theta)
-    # Keep tail tip cleanly inside page & panel bounds
-    if panel_rect and len(panel_rect) == 4:
-        prx, pry, prw, prh = [float(v) for v in panel_rect]
-        tip_x = max(prx + 6.0, min(prx + prw - 6.0, tip_x))
-        tip_y = max(pry + 6.0, min(pry + prh - 6.0, tip_y))
-    tip_x = max(12.0, min(img_w - 12.0, tip_x))
-    tip_y = max(12.0, min(img_h - 12.0, tip_y))
-    tip = (tip_x, tip_y)
-
-    # Pass 1: Outer black silhouette (tail outer + outer oval)
-    draw.polygon([p1, tip, p2], fill=stroke)
-    draw.line([p1, tip, p2], fill=stroke, width=sw * 2, joint="curve")
+    draw.polygon(tail_outer_poly, fill=stroke)
+    draw.line(tail_outer_poly + [tail_outer_poly[0]], fill=stroke, width=sw * 2, joint="curve")
     draw.ellipse([cx - rx, cy - ry, cx + rx, cy + ry], fill=stroke)
-
-    # Pass 2: Clean interior fill (oval inner + shrunk tail inner) — completely erases any seam!
     irx = max(8.0, rx - sw)
     iry = max(8.0, ry - sw)
     draw.ellipse([cx - irx, cy - iry, cx + irx, cy + iry], fill=fill)
-
-    # Compute inset white tail triangle aligned along tail bisector
-    d_in = math.radians(9.0)
-    ip1 = (cx + irx * 0.94 * math.cos(theta - d_in), cy + iry * 0.94 * math.sin(theta - d_in))
-    ip2 = (cx + irx * 0.94 * math.cos(theta + d_in), cy + iry * 0.94 * math.sin(theta + d_in))
-    # Pull inner tip back slightly toward ellipse perimeter by sw*1.8 so outer black stroke wraps tip crisply
-    vx = tip[0] - cx
-    vy = tip[1] - cy
-    vlen = math.hypot(vx, vy) or 1.0
-    pull = min(vlen * 0.35, sw * 2.1)
-    itip = (tip[0] - (vx / vlen) * pull, tip[1] - (vy / vlen) * pull)
-    draw.polygon([ip1, itip, ip2], fill=fill)
+    if tail_inner_poly:
+        draw.polygon(tail_inner_poly, fill=fill)
 
 
 def _draw_rotated_glyph(
@@ -1349,7 +1592,8 @@ def _draw_bubble_on_image(
     )
 
     max_col = int(bubble.get("_max_col_chars") or (8 if len(text) <= 24 else 10))
-    rx, ry, _tw, _th = measure_bubble_shell(text, kind=kind, orient=orient, fs=fs, max_col_chars=max_col)
+    max_line_hint = bubble.get("_max_line_chars")
+    rx, ry, _tw, _th = measure_bubble_shell(text, kind=kind, orient=orient, fs=fs, max_col_chars=max_col, max_line_chars=max_line_hint)
     if bubble.get("width"):
         rx = max(rx, float(bubble["width"]) * 0.5)
     if bubble.get("height"):
@@ -1390,6 +1634,10 @@ def _draw_bubble_on_image(
 
     # Pass 1 & Pass 2: Draw bubble shape cleanly
     if kind in ("speech", "whisper"):
+        tt_px: tuple[float, float] | None = None
+        raw_tt = bubble.get("tail_target")
+        if isinstance(raw_tt, (list, tuple)) and len(raw_tt) == 2 and panel_rect and len(panel_rect) == 4:
+            tt_px = (float(panel_rect[0]) + float(raw_tt[0]) * float(panel_rect[2]), float(panel_rect[1]) + float(raw_tt[1]) * float(panel_rect[3]))
         _draw_seamless_speech_bubble(
             draw,
             cx=cx,
@@ -1403,7 +1651,11 @@ def _draw_bubble_on_image(
             panel_rect=panel_rect,
             img_w=img.width,
             img_h=img.height,
+            target_img=img,
+            tail_target_px=tt_px,
+            drop_shadow=(str(color_mode or "").lower() != "monochrome" and not inverted),
         )
+        draw = ImageDraw.Draw(img)
     elif kind == "shout":
         pts: list[tuple[float, float]] = []
         spikes = 18
@@ -1476,7 +1728,8 @@ def _draw_bubble_on_image(
                     gy = ch_cy - gh / 2.0 - bbox[1]
                     draw.text((gx, gy), ch, font=font, fill=text_color)
     else:
-        max_line = 10 if kind in ("speech", "thought", "shout", "whisper") else 14
+        default_ml = 10 if kind in ("speech", "thought", "shout", "whisper") else 11
+        max_line = max(5, int(bubble.get("_max_line_chars") or default_ml))
         lines = layout_horizontal_lines(text, max_chars_per_line=max_line, kind=kind)
         sfx_style = str(bubble.get("sfx_style") or "").strip().lower()
         if kind in ("sfx", "title") and sfx_style in SFX_STYLE_MAP:
@@ -1624,14 +1877,14 @@ def render_scene_page_image(
                     art = reserve_title_band(
                         art, (rw, rh), bottom=float(titles[pid].get("y") or 0) > ry + rh * 0.65,
                     )
-                sx = max(1, rw) / max(1, art.width)
-                sy = max(1, rh) / max(1, art.height)
-                sc = max(sx, sy)
-                nw, nh = max(1, int(round(art.width * sc))), max(1, int(round(art.height * sc)))
-                art = art.resize((nw, nh), Image.Resampling.LANCZOS)
-                ox = max(0, (nw - rw) // 2)
-                oy = max(0, (nh - rh) // 2)
-                cropped = art.crop((ox, oy, ox + max(1, rw), oy + max(1, rh)))
+                cropped = smart_cover_crop_resize(
+                    art,
+                    max(1, rw),
+                    max(1, rh),
+                    polygon=poly_pts if is_diag else None,
+                    rect=(rx, ry, max(1, rw), max(1, rh)),
+                    has_characters=(str(pnl.get("role") or "").lower() != "scenery"),
+                )
             except Exception:
                 cropped = None
 
@@ -1763,29 +2016,39 @@ def render_scene_bubbles_overlay_rgba(
     return ov
 
 
-def export_pages_to_pdf(page_paths: list[Path], out_pdf: Path) -> Path:
-    """Atomically assemble composed RGB manga pages into a multi-page publication PDF."""
-    imgs: list[Image.Image] = []
-    for p in page_paths:
-        if p.is_file():
-            with Image.open(p) as im:
-                imgs.append(im.convert("RGB").copy())
-    if not imgs:
-        raise ValueError("No rendered page images available for PDF export")
+def export_pages_to_pdf(
+    page_paths: list[Path], out_pdf: Path, *, style: dict[str, Any] | None = None,
+    title: str = "", language: str | None = None,
+) -> Path:
+    """Publish the canvas rendering with the core engine's print geometry and reading direction."""
+    from mangaflow.core.models import ReadingDirection
+
+    if not page_paths or not all(p.is_file() for p in page_paths):
+        raise ValueError("PDF 导出缺少合页图片，请重新合页。")
+    style = style or {}
+    direction = "ltr" if language in ("en", "ko") else style.get("reading_direction", "rtl")
+    reading_direction = ReadingDirection.LTR if direction == "ltr" else ReadingDirection.RTL
+    width_mm = float(style.get("page_width_mm") or 210)
+    if width_mm <= 0:
+        raise ValueError("印刷页宽必须大于零。")
     out_pdf.parent.mkdir(parents=True, exist_ok=True)
     tmp = out_pdf.parent / f".{out_pdf.name}.tmp.{os.getpid()}.{uuid.uuid4().hex[:6]}.pdf"
+    imgs: list[Image.Image] = []
     try:
-        first, rest = imgs[0], imgs[1:]
-        first.save(tmp, format="PDF", resolution=150.0, save_all=True, append_images=rest)
+        for path in page_paths:
+            with Image.open(path) as im:
+                imgs.append(im.convert("RGB"))
+        dpi = imgs[0].width * 25.4 / width_mm
+        imgs[0].save(tmp, format="PDF", resolution=dpi, quality=95, subsampling=0,
+                     title=title or out_pdf.stem, author="MangaFlow", save_all=True, append_images=imgs[1:])
+        labels = [f"第 {i:02d} 页" for i in range(1, len(imgs) + 1)]
+        _inject_pdf_manga_metadata(tmp, title=title or out_pdf.stem, page_labels=labels,
+                                   reading_direction=reading_direction)
         _windows_safe_replace(tmp, out_pdf)
     finally:
         for im in imgs:
             im.close()
-        if tmp.exists():
-            try:
-                tmp.unlink(missing_ok=True)
-            except OSError:
-                pass
+        tmp.unlink(missing_ok=True)
     return out_pdf
 
 

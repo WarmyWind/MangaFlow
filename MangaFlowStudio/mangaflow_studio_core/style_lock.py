@@ -181,9 +181,22 @@ def compute_image_style_fingerprint(img_or_path: Image.Image | Path | str) -> di
         flat_cel = 0.0
         airbrush = 0.0
 
-    # Ink crispness & dark ink line density
+    # Ink crispness & edge-gated true ink line density (invariant to dark night-sky fills!)
     ink_p95 = float(np.percentile(gmag, 95)) if gmag.size else 0.0
-    # Dark ink pixels (L < 30 & near-neutral or deep sepia ink), normalized to [0..1] via * 4.5 clamp
+    p02_l = float(np.percentile(L, 2.0)) if L.size else 0.0
+    p98_l = float(np.percentile(L, 98.0)) if L.size else 100.0
+    l_span = max(1.0, p98_l - p02_l)
+    # Normalize ink crispness on dim low-key scenes (e.g. midnight/TV rooms) so sharp dark ink isn't penalized
+    dr_scale = max(0.45, min(1.0, l_span / 72.0))
+    ink_p95_norm = ink_p95 / dr_scale
+
+    # Edge-gated dark-stroke ink line density: counts ONLY dark pixels sitting on actual sharp contours
+    # (never saturates at 1.0 on flat dark night skies or shadow fills!).
+    L_inner = L[:-1, :-1]
+    ink_stroke_raw = float(((L_inner < 38.0) & (gmag >= 9.0)).mean()) if gmag.size else 0.0
+    ink_line_density = min(1.0, ink_stroke_raw * 6.5)
+
+    # Legacy dark-area metric retained for backward compatibility in ref sheet telemetry
     dark_mask = L < 30.0
     dark_ink_raw = float(dark_mask.mean())
     dark_ink = min(1.0, dark_ink_raw * 3.0)
@@ -203,6 +216,8 @@ def compute_image_style_fingerprint(img_or_path: Image.Image | Path | str) -> di
         "flat_cel": round(flat_cel, 4),
         "airbrush": round(airbrush, 4),
         "ink_p95": round(ink_p95, 2),
+        "ink_p95_norm": round(ink_p95_norm, 2),
+        "ink_line_density": round(ink_line_density, 4),
         "dark_ink": round(dark_ink, 4),
         "highlight_wash": round(highlight_wash, 4),
         "sat_median": round(sat_median, 4),
@@ -215,6 +230,10 @@ def compute_image_style_fingerprint(img_or_path: Image.Image | Path | str) -> di
             _FINGERPRINT_CACHE.clear()
         _FINGERPRINT_CACHE[cache_key] = dict(sig)
     return sig
+
+
+# Convenient alias for callers expecting the shorter name
+compute_style_fingerprint = compute_image_style_fingerprint
 
 
 def is_portrait_ref_style_compatible(portrait_path: Path, turnaround_path: Path) -> bool:
@@ -319,7 +338,7 @@ def select_cast_compatible_style_anchor(
 
     had_incompatible_explicit = False
     blocked_anchor_cids: list[str] = []
-    for raw_ap in explicit_cands:
+    for idx_ex, raw_ap in enumerate(explicit_cands):
         res_ap = resolve_project_asset(pdir, raw_ap, [pdir / raw_ap])
         if res_ap is None or not res_ap.is_file():
             continue
@@ -330,7 +349,7 @@ def select_cast_compatible_style_anchor(
                 "rel_path": _rel_asset_str(pdir, res_ap),
                 "name": f"Master Style Anchor ({res_ap.stem})",
                 "anchor_char_ids": anc_cids,
-                "fallback_used": False,
+                "fallback_used": bool(had_incompatible_explicit or idx_ex > 0),
                 "skipped_reason": "",
             }
         had_incompatible_explicit = True
@@ -373,6 +392,44 @@ def select_cast_compatible_style_anchor(
         chosen = scenery_pick or subset_pick
         if chosen is not None:
             return chosen
+        # Fallback 3: Style-compatible 0-char location establishing ref (`references/ref_loc_*.png`)
+        # Only used when a location ref actually exists AND matches the pinned anchor's 2D cel style!
+        ref_dir = pdir / "references"
+        if ref_dir.is_dir():
+            anchor_ref_fp = sb.get("style_signature") if isinstance(sb.get("style_signature"), dict) else {}
+            best_loc_pick: tuple[float, dict[str, Any]] | None = None
+            for loc_p in sorted(ref_dir.glob("ref_loc_*.png")):
+                if not loc_p.is_file():
+                    continue
+                try:
+                    lfp = compute_image_style_fingerprint(loc_p)
+                except Exception:
+                    continue
+                if lfp["highlight_wash"] > 0.45 and lfp["ink_line_density"] < 0.12:
+                    continue
+                if anchor_ref_fp and anchor_ref_fp.get("ink_p95_norm"):
+                    anc_air = float(anchor_ref_fp.get("airbrush", 0.35))
+                    anc_ink = float(anchor_ref_fp.get("ink_p95_norm", anchor_ref_fp.get("ink_p95", 20.0)))
+                    if lfp["airbrush"] > max(0.32, anc_air * 1.95) and lfp["ink_p95_norm"] < anc_ink * 0.72:
+                        continue
+                    dist = (
+                        abs(lfp["flat_cel"] - float(anchor_ref_fp.get("flat_cel", lfp["flat_cel"])))
+                        + abs(lfp["airbrush"] - anc_air)
+                    )
+                else:
+                    dist = lfp["airbrush"]
+                cand_obj = {
+                    "path": str(loc_p),
+                    "rel_path": _rel_asset_str(pdir, loc_p),
+                    "name": f"Master Style Anchor ({loc_p.stem})",
+                    "anchor_char_ids": [],
+                    "fallback_used": True,
+                    "skipped_reason": "",
+                }
+                if best_loc_pick is None or dist < best_loc_pick[0]:
+                    best_loc_pick = (dist, cand_obj)
+            if best_loc_pick is not None:
+                return best_loc_pick[1]
         return {
             "path": "",
             "rel_path": "",
@@ -552,20 +609,32 @@ def measure_foreground_translucency_bleed(
     warm_haze_ratio = float(((L > 92.5) & (a_ch < 4.5) & (b_ch > 9.0)).mean())
     center_ink_p95 = float(np.percentile(gmag, 95)) if gmag.size else 0.0
     center_dark_ink = float((L < 28.0).mean())
+    center_l_median = float(np.median(L)) if L.size else 50.0
 
-    # Score combines alpha uncertainty (if available) + bleached low-ink center signal
+    # Gate BiRefNet `mid_alpha_ratio` against dark non-backlit scenes (`L_median < 50` & low highlight ratio):
+    # a dark night interior (`v2_final_weiwei/p1_1`, L=13.2, dark_ink=85%) can have noisy cached BiRefNet alpha
+    # without ANY backlit white-dress ghosting!
+    bright_backlit_context = (
+        (center_l_median >= 50.0)
+        or (high_lum_ratio >= 0.08)
+        or (warm_haze_ratio >= 0.12)
+    )
+    eff_mid_alpha = mid_alpha_ratio if bright_backlit_context else 0.0
+
+    # Score combines alpha uncertainty (in bright/backlit scenes) + bleached low-ink center signal
     bleed_score = 0.0
-    if mid_alpha_ratio > 0.22:
-        bleed_score = max(bleed_score, min(1.0, mid_alpha_ratio * 2.2))
+    if eff_mid_alpha > 0.22:
+        bleed_score = max(bleed_score, min(1.0, eff_mid_alpha * 2.2))
     if high_lum_ratio >= 0.42 and center_ink_p95 < 14.5 and center_dark_ink < 0.025:
         bleed_score = max(bleed_score, min(1.0, high_lum_ratio * 0.95 + (14.5 - center_ink_p95) * 0.03))
     elif warm_haze_ratio >= 0.48 and center_ink_p95 < 13.0 and center_dark_ink < 0.02:
         bleed_score = max(bleed_score, min(1.0, warm_haze_ratio * 0.90))
 
-    has_bleed = bool(mid_alpha_ratio > 0.28 or bleed_score >= 0.52)
+    has_bleed = bool(eff_mid_alpha > 0.28 or bleed_score >= 0.52)
     return {
         "translucency_score": round(bleed_score, 4),
         "mid_alpha_ratio": round(mid_alpha_ratio, 4),
+        "center_l_median": round(center_l_median, 2),
         "center_high_lum_ratio": round(high_lum_ratio, 4),
         "center_warm_haze_ratio": round(warm_haze_ratio, 4),
         "center_ink_p95": round(center_ink_p95, 2),
@@ -692,40 +761,121 @@ def _rel_asset_str(pdir: Path, path: Path) -> str:
         return str(path)
 
 
-_FEATURE_FLOORS = {
-    "flat_cel": 0.08, "airbrush": 0.05, "ink_p95": 6.5, "dark_ink": 0.14,
-    "highlight_wash": 0.09, "sat_median": 0.09, "lab_l": 10.0,
+# Rendering-medium features ONLY (lighting/palette `lab_l` & `sat_median` are decoupled into
+# same-location atmosphere checks so legitimate night↔day scene cuts never false-trigger style drift!).
+_MEDIUM_FEATURE_FLOORS = {
+    "flat_cel": 0.09,
+    "airbrush": 0.075,
+    "ink_p95_norm": 7.5,
+    "ink_line_density": 0.16,
+    "highlight_wash": 0.11,
 }
+_FEATURE_FLOORS = _MEDIUM_FEATURE_FLOORS
+
+
+def _fp_val(fp: dict[str, float], key: str, default: float = 0.0) -> float:
+    """Read fingerprint feature with backward-compatible fallback for older cached style_signature dicts."""
+    if key in fp:
+        return float(fp[key])
+    if key == "ink_p95_norm" and "ink_p95" in fp:
+        return float(fp["ink_p95"])
+    if key == "ink_line_density" and "dark_ink" in fp:
+        return float(fp["dark_ink"])
+    return float(default)
 
 
 def _style_distribution(fps: list[dict[str, float]]) -> tuple[dict[str, float], dict[str, float]]:
     """Median absolute deviation resists a few washed-out or heavily painted frames."""
     center, scales = {}, {}
     for k, floor in _FEATURE_FLOORS.items():
-        values = np.asarray([fp[k] for fp in fps])
+        values = np.asarray([_fp_val(fp, k) for fp in fps], dtype=np.float32)
         center[k] = float(np.median(values))
         scales[k] = max(floor, 1.4826 * float(np.median(np.abs(values - center[k]))))
     return center, scales
 
 
+def _compute_ref_content_fingerprint(path: Path) -> dict[str, float]:
+    """Compute style fingerprint excluding blank white turnaround canvas (`L>96.5 & S<0.05`) for fair ref comparison."""
+    with Image.open(path) as raw:
+        im = raw.convert("RGB")
+        im.thumbnail((256, 256), Image.Resampling.BILINEAR)
+        arr = np.asarray(im, dtype=np.uint8)
+    full_fp = compute_image_style_fingerprint(path)
+    lab = rgb_u8_to_lab(arr)
+    L = lab[..., 0]
+    rf = arr[..., 0].astype(np.float32) / 255.0
+    gf = arr[..., 1].astype(np.float32) / 255.0
+    bf = arr[..., 2].astype(np.float32) / 255.0
+    cmax = np.maximum(np.maximum(rf, gf), bf)
+    cmin = np.minimum(np.minimum(rf, gf), bf)
+    sat = np.where(cmax > 1e-4, (cmax - cmin) / np.maximum(cmax, 1e-4), 0.0)
+    gx = np.abs(L[:, 1:] - L[:, :-1])
+    gy = np.abs(L[1:, :] - L[:-1, :])
+    gmag = np.sqrt(gx[:-1, :] ** 2 + gy[:, :-1] ** 2)
+    L_in = L[:-1, :-1]
+    sat_in = sat[:-1, :-1]
+    content_mask = ~((L_in > 96.5) & (sat_in < 0.05))
+    if float(content_mask.mean()) < 0.08:
+        return {**full_fp, "content_ink_line_density": full_fp["ink_line_density"], "content_airbrush": full_fp["airbrush"]}
+    ne = content_mask & (gmag < 10.0)
+    c_air = float(((gmag[ne] >= 1.4) & (gmag[ne] <= 7.5)).mean()) if bool(ne.any()) else full_fp["airbrush"]
+    c_ink = min(1.0, float(((L_in[content_mask] < 38.0) & (gmag[content_mask] >= 9.0)).mean()) * 5.0)
+    return {
+        **full_fp,
+        "content_ink_line_density": round(c_ink, 4),
+        "content_airbrush": round(c_air, 4),
+    }
+
+
 def _analyze_style_panel(
     pdir: Path, manifest: dict[str, Any], pg: dict[str, Any], pnl: dict[str, Any], path: Path,
 ) -> dict[str, Any]:
-    from .visual_qa_agent import load_qa_image, measure_panel_quality
+    from .visual_qa_agent import load_qa_image, measure_panel_quality, resolve_panel_source_image
 
     image = load_qa_image(path)
     quality = measure_panel_quality(image, manifest=manifest, page=pg, panel=pnl, pdir=pdir)
     fp = compute_image_style_fingerprint(image) if image is not None else {}
+    # For faithful `manga2manga` redraws (`source_status == "compared"` & `source_corr >= 0.55` & no mismatch),
+    # capture the source crop's style fingerprint so Style Lock measures redraw transform consistency rather
+    # than falsely penalizing faithfully preserved halftone skies or original thick/sparse panel lineart!
+    source_fp: dict[str, float] | None = None
+    qm = quality.get("metrics") if isinstance(quality, dict) else {}
+    if (
+        isinstance(qm, dict)
+        and qm.get("source_status") == "compared"
+        and not bool(qm.get("source_mismatch"))
+        and float(qm.get("source_corr") or 0.0) >= 0.55
+    ):
+        src_im, _skind, _serr = resolve_panel_source_image(pdir, pg, pnl)
+        if src_im is not None and min(src_im.size) >= 4:
+            try:
+                source_fp = compute_image_style_fingerprint(src_im)
+            except Exception:
+                source_fp = None
+    wb = load_workbench_meta(pdir)
+    panel_meta = (wb.get("panels") or {}).get(str(pnl.get("id") or "")) if isinstance(wb, dict) else {}
+    panel_meta = panel_meta if isinstance(panel_meta, dict) else {}
+    qa_score = panel_meta.get("qa_score", pnl.get("qa_score"))
+    qa_passed = panel_meta.get("qa_passed", pnl.get("qa_passed"))
+    if qa_passed is None and qa_score is not None:
+        qa_passed = float(qa_score) >= 80.0
+    style_p0 = bool(panel_meta.get("style_p0") or pnl.get("style_p0"))
     return {
-        "fp": fp, "quality": quality, "panel_id": pnl["id"], "page": int(pg.get("page") or 1),
+        "fp": fp, "source_fp": source_fp, "quality": quality, "panel_id": pnl["id"], "page": int(pg.get("page") or 1),
+        "location_id": str(pnl.get("location_id") or "").strip(),
+        "character_ids": [str(c).strip() for c in (pnl.get("character_ids") or []) if str(c).strip()],
+        "beat_summary": str(pnl.get("beat_summary") or ""),
         "path": path, "rel_path": _rel_asset_str(pdir, path),
         "thumb_url": f"{_file_url_for(pdir, path)}?t={path.stat().st_mtime_ns // 1_000_000}",
         "image": image,
+        "qa_score": float(qa_score) if qa_score is not None else None,
+        "qa_passed": bool(qa_passed) if qa_passed is not None else None,
+        "style_p0": style_p0,
     }
 
 
 def _rank_candidate_style_anchors(
-    pdir: Path, manifest: dict[str, Any], *, include_rejected: bool = False,
+    pdir: Path, manifest: dict[str, Any], *, include_rejected: bool = False, prefer_low_cast: bool = False,
 ) -> list[dict[str, Any]]:
     """Automatic selection only sees eligible renders. The workbench can also display exclusions."""
     records = []
@@ -740,48 +890,102 @@ def _rank_candidate_style_anchors(
             record = _analyze_style_panel(pdir, manifest, pg, pnl, path)
             record.pop("image")
             records.append(record)
-    return _rank_style_records(records, include_rejected=include_rejected)
+    return _rank_style_records(records, include_rejected=include_rejected, prefer_low_cast=prefer_low_cast)
 
 
-def _rank_style_records(records: list[dict[str, Any]], *, include_rejected: bool = False) -> list[dict[str, Any]]:
-    clean = [r["fp"] for r in records if not r["quality"]["defects"]]
+def _rank_style_records(
+    records: list[dict[str, Any]], *, include_rejected: bool = False, prefer_low_cast: bool = False,
+) -> list[dict[str, Any]]:
+    clean = [
+        r["fp"] for r in records
+        if not r["quality"]["defects"]
+        and r.get("qa_passed") is not False
+        and (r.get("qa_score") is None or float(r["qa_score"]) >= 80.0)
+        and not r.get("style_p0")
+    ]
     if clean:
         medians, stds = _style_distribution(clean)
     candidates = []
     for record in records:
         fp = record["fp"]
         excluded = [d["defect_type"] for d in record["quality"]["defects"]]
-        if excluded and not include_rejected:
-            continue
+        if record.get("qa_passed") is False or (record.get("qa_score") is not None and float(record["qa_score"]) < 80.0):
+            excluded.append("visual_qa_failed")
+        if record.get("style_p0"):
+            excluded.append("style_p0_outlier")
         score = 0.0
-        if not excluded:
-            z_dist = math.sqrt(sum(((fp[k] - medians[k]) / stds[k]) ** 2 for k in medians) / len(medians))
+        strict_eligible = not excluded
+        cast_n = len(record.get("character_ids") or [])
+        if strict_eligible:
+            z_dist = math.sqrt(sum(((_fp_val(fp, k) - medians[k]) / stds[k]) ** 2 for k in medians) / len(medians))
             quality_bonus = (fp["flat_cel"] * 12.0 - max(0.0, fp["airbrush"] - 0.20) * 40.0
                              - max(0.0, fp["highlight_wash"] - 0.22) * 35.0)
-            score = max(10.0, min(99.5, round(92.0 - z_dist * 12.0 + quality_bonus * 0.5, 1)))
+            cast_bonus = (6.0 if cast_n == 0 else (3.0 if cast_n == 1 else 0.0)) if prefer_low_cast else 0.0
+            score = max(10.0, min(99.5, round(92.0 - z_dist * 12.0 + quality_bonus * 0.5 + cast_bonus, 1)))
+        if record.get("qa_score") is not None:
+            score = min(score or 100.0, float(record["qa_score"]))
         candidates.append({
             "panel_id": record["panel_id"], "page": record["page"], "rel_path": record["rel_path"],
             "url": record["thumb_url"], "style_signature": fp, "score": score,
-            "eligible": not excluded, "excluded_reasons": excluded,
+            "cast_count": cast_n,
+            "eligible": strict_eligible, "excluded_reasons": excluded,
+            "qa_score": record.get("qa_score"), "qa_passed": record.get("qa_passed"),
         })
-    return sorted(candidates, key=lambda c: (-c["score"], c["page"], c["panel_id"]))
+    strict = [c for c in candidates if c["eligible"]]
+    if strict:
+        ordered = sorted(candidates if include_rejected else strict, key=lambda c: (-c["score"], c["page"], c["panel_id"]))
+    else:
+        # A fully failed book still gets a deterministic least-bad fallback, ordered by QA first.
+        if not include_rejected:
+            return []
+        ordered = sorted(candidates, key=lambda c: (-(c.get("qa_score") if c.get("qa_score") is not None else c["score"]), -c["score"], c["page"], c["panel_id"]))
+    return ordered
 
 
-def ensure_project_style_anchor(projects_dir: Path, project_id: str) -> dict[str, Any]:
-    """Pin a healthy representative once. Never replace an existing or disabled style lock."""
+def ensure_project_style_anchor(
+    projects_dir: Path,
+    project_id: str,
+    *,
+    prefer_low_cast: bool = True,
+    refresh_if_better: bool = False,
+) -> dict[str, Any]:
+    """Pin a healthy cast-safe representative anchor. Never overrides a manual user pin.
+
+    - `prefer_low_cast=True`: prioritizes clean 0-char or 1-char high-QA panels so downstream solo panels
+      are not blocked by `cast_subset_guard`.
+    - `refresh_if_better=True`: upgrades an existing *auto-picked* anchor if a newer eligible candidate
+      significantly outscores it (or replaces a multi-char anchor with a clean 0/1-char anchor).
+    """
     pdir = _resolve_project_dir(projects_dir, project_id)
     with get_project_io_lock(project_id):
         manifest = _read_json(pdir / "manifest.json")
         if not isinstance(manifest, dict):
             raise FileNotFoundError(f"manifest.json not found in {project_id}")
         sb = load_project_style_bible(pdir, manifest)
-        if sb.get("master_style_anchor_path") or not sb.get("enable_style_anchor_ref"):
+        if not sb.get("enable_style_anchor_ref"):
             return sb
-        ranked = _rank_candidate_style_anchors(pdir, manifest)
+        cur_anchor = str(sb.get("master_style_anchor_path") or "").strip()
+        if cur_anchor and not refresh_if_better:
+            return sb
+        if cur_anchor and not bool(sb.get("anchor_auto_picked")):
+            # Respect explicit user pin even when refresh_if_better=True
+            return sb
+        ranked = _rank_candidate_style_anchors(pdir, manifest, prefer_low_cast=prefer_low_cast)
         if not ranked:
             return sb
+        best = ranked[0]
+        if cur_anchor:
+            cur_cand = next((c for c in ranked if c["rel_path"] == cur_anchor), None)
+            if cur_cand is not None:
+                cur_cast = int(cur_cand.get("cast_count", 0))
+                best_cast = int(best.get("cast_count", 0))
+                better_cast = prefer_low_cast and cur_cast >= 2 and best_cast <= 1 and best["score"] >= cur_cand["score"] - 3.0
+                better_score = best["score"] >= cur_cand["score"] + 5.0
+                if not (better_cast or better_score):
+                    return sb
         return update_project_style_lock(projects_dir, project_id, {
-            "master_style_anchor_path": ranked[0]["rel_path"],
+            "master_style_anchor_path": best["rel_path"],
+            "_auto_picked": True,
         })["style_bible"]
 
 
@@ -838,7 +1042,7 @@ def get_project_style_lock(projects_dir: Path, project_id: str) -> dict[str, Any
     candidates = _rank_candidate_style_anchors(pdir, manifest, include_rejected=True)
     # Strip internal signature from candidate list to match compact `#305` contract
     compact_cands = [
-        {k: c[k] for k in ("panel_id", "page", "rel_path", "url", "score", "eligible", "excluded_reasons")}
+        {k: c[k] for k in ("panel_id", "page", "rel_path", "url", "score", "eligible", "excluded_reasons", "qa_score", "qa_passed")}
         for c in candidates[:10]
     ]
     return {
@@ -864,11 +1068,12 @@ def update_project_style_lock(
     sb = load_project_style_bible(pdir, manifest, wb_meta)
 
     if bool(patch.get("auto_pick_anchor")):
-        cands = _rank_candidate_style_anchors(pdir, manifest)
+        cands = _rank_candidate_style_anchors(pdir, manifest, prefer_low_cast=True)
         if cands:
             sb["master_style_anchor_path"] = cands[0]["rel_path"]
             sb["master_style_anchor_url"] = cands[0]["url"]
             sb["style_signature"] = cands[0]["style_signature"]
+            sb["anchor_auto_picked"] = True
 
     if "master_style_anchor_path" in patch and patch["master_style_anchor_path"] is not None:
         raw_ap = str(patch["master_style_anchor_path"] or "").strip()
@@ -876,6 +1081,7 @@ def update_project_style_lock(
             sb["master_style_anchor_path"] = ""
             sb["master_style_anchor_url"] = ""
             sb["style_signature"] = {}
+            sb["anchor_auto_picked"] = False
         else:
             # Allow panel_id shorthand (e.g. "p2_1" -> "panels/p2_1.png") OR rel/abs path
             cand_fallbacks = [pdir / raw_ap, pdir / "panels" / f"{raw_ap}.png", pdir / "references" / raw_ap]
@@ -885,6 +1091,7 @@ def update_project_style_lock(
             sb["master_style_anchor_path"] = _rel_asset_str(pdir, res_ap)
             sb["master_style_anchor_url"] = f"{_file_url_for(pdir, res_ap)}?t={int(res_ap.stat().st_mtime * 1000)}"
             sb["style_signature"] = compute_image_style_fingerprint(res_ap)
+            sb["anchor_auto_picked"] = bool(patch.get("_auto_picked", False))
 
     for bool_key in (
         "enable_style_anchor_ref",
@@ -934,14 +1141,19 @@ def compute_coherence_score(
     panel_count: int,
     max_intra_page_jump: float,
 ) -> float:
-    """Scale-invariant 0..100 book style coherence score (normalizes P0/P1 counts by `panel_count`
-    so long 100+ panel manga volumes never falsely floor at 15.0 and BEFORE->AFTER gains stay clear)."""
+    """Scale-invariant 0..100 book style coherence score.
+
+    Applies a mathematically grounded Gaussian natural-variance deadband (`0.50σ`) so genuinely
+    consistent multi-panel books with normal shot variety (closeups vs establishing) are not
+    artificially capped below 90, while keeping P0/P1 and intra-page style-jump penalties strict.
+    """
     n = max(1, int(panel_count))
     p0_ratio = max(0, int(p0_count)) / float(n)
     p1_ratio = max(0, int(p1_count)) / float(n)
+    excess_drift = max(0.0, float(mean_drift_sigma) - 0.50)
     raw = (
         100.0
-        - float(mean_drift_sigma) * 16.0
+        - excess_drift * 16.0
         - p0_ratio * 85.0
         - p1_ratio * 22.0
         - max(0.0, float(max_intra_page_jump) - 1.5) * 4.5
@@ -959,46 +1171,64 @@ def audit_project_style_coherence(projects_dir: Path, project_id: str) -> dict[s
     sb = load_project_style_bible(pdir, manifest, wb_meta)
     panels_meta = wb_meta.get("panels") if isinstance(wb_meta.get("panels"), dict) else {}
 
-    # 1. Audit Reference Sheets (`references/ref_*.png`) for baked-in style schisms!
+    # 1. Audit Reference Sheets (`references/ref_*.png`), separating character sheets vs location sheets
+    #    and excluding blank white turnaround canvas margins so white-bg char sheets aren't compared
+    #    against full-bleed night backgrounds!
     ref_dir = pdir / "references"
     ref_sheets_out: list[dict[str, Any]] = []
     ref_fps: list[tuple[Path, dict[str, float]]] = []
     if ref_dir.is_dir():
         for rp in sorted(ref_dir.glob("ref_*.png")):
             try:
-                ref_fps.append((rp, compute_image_style_fingerprint(rp)))
+                ref_fps.append((rp, _compute_ref_content_fingerprint(rp)))
             except Exception:
                 continue
 
-    ref_dark_inks = [fp["dark_ink"] for _, fp in ref_fps if fp["dark_ink"] > 0.005]
-    ref_style_spread = (
-        round(max(ref_dark_inks) / max(0.02, min(ref_dark_inks)), 2)
-        if len(ref_dark_inks) >= 2
-        else 1.0
-    )
-    med_ref_ink = float(np.median([fp["dark_ink"] for _, fp in ref_fps])) if ref_fps else 0.45
-    med_ref_air = float(np.median([fp["airbrush"] for _, fp in ref_fps])) if ref_fps else 0.12
+    char_refs = [(rp, fp) for rp, fp in ref_fps if not rp.name.startswith("ref_loc_")]
+    loc_refs = [(rp, fp) for rp, fp in ref_fps if rp.name.startswith("ref_loc_")]
 
-    for rp, fp in ref_fps:
-        warning = ""
-        if fp["dark_ink"] > max(0.72, med_ref_ink * 1.8):
-            warning = "heavy_ink_outlier"
-        elif fp["airbrush"] > max(0.22, med_ref_air * 1.9):
-            warning = "airbrush_otome_outlier"
-        elif fp["highlight_wash"] > 0.45 and fp["dark_ink"] < 0.12:
-            warning = "pale_wash_outlier"
-        ref_sheets_out.append(
-            {
-                "name": rp.name,
-                "url": f"{_file_url_for(pdir, rp)}?t={int(rp.stat().st_mtime * 1000)}",
-                "flat_cel": fp["flat_cel"],
-                "ink_p95": fp["ink_p95"],
-                "dark_ink": fp["dark_ink"],
-                "airbrush": fp["airbrush"],
-                "highlight_wash": fp["highlight_wash"],
-                "style_warning": warning,
-            }
-        )
+    def _group_spread(grp: list[tuple[Path, dict[str, float]]]) -> float:
+        vals = [fp["content_ink_line_density"] for _, fp in grp if fp["content_ink_line_density"] > 0.02]
+        if len(vals) < 2:
+            return 1.0
+        return round(max(vals) / max(0.04, min(vals)), 2)
+
+    ref_char_spread = _group_spread(char_refs)
+    ref_loc_spread = _group_spread(loc_refs)
+    ref_style_spread = round(max(ref_char_spread, ref_loc_spread), 2)
+
+    for grp in (char_refs, loc_refs):
+        if not grp:
+            continue
+        med_ink = float(np.median([fp["content_ink_line_density"] for _, fp in grp]))
+        med_air = float(np.median([fp["content_airbrush"] for _, fp in grp]))
+        med_raw_air = float(np.median([fp["airbrush"] for _, fp in grp]))
+        is_loc_grp = grp is loc_refs
+        for rp, fp in grp:
+            warning = ""
+            if fp["content_ink_line_density"] > max(0.82, med_ink * 1.9):
+                warning = "heavy_ink_outlier"
+            elif (
+                (not is_loc_grp and (fp["airbrush"] > max(0.22, med_raw_air * 1.9) or fp["content_airbrush"] > max(0.32, med_air * 1.85)))
+                or (is_loc_grp and fp["content_airbrush"] > max(0.58, med_air * 1.55) and fp["ink_p95_norm"] < 14.0)
+            ):
+                warning = "airbrush_otome_outlier"
+            elif fp["highlight_wash"] > (0.45 if is_loc_grp else 0.90) and fp["content_ink_line_density"] < 0.12:
+                warning = "pale_wash_outlier"
+            ref_sheets_out.append(
+                {
+                    "name": rp.name,
+                    "kind": "location" if is_loc_grp else "character",
+                    "url": f"{_file_url_for(pdir, rp)}?t={int(rp.stat().st_mtime * 1000)}",
+                    "flat_cel": fp["flat_cel"],
+                    "ink_p95": fp["ink_p95"],
+                    "ink_line_density": fp["ink_line_density"],
+                    "dark_ink": fp["dark_ink"],
+                    "airbrush": fp["airbrush"],
+                    "highlight_wash": fp["highlight_wash"],
+                    "style_warning": warning,
+                }
+            )
 
     # 2. Fingerprint ALL generated panels + collect metadata/translucency telemetry
     panel_entries: list[dict[str, Any]] = []
@@ -1016,6 +1246,12 @@ def audit_project_style_coherence(projects_dir: Path, project_id: str) -> dict[s
                 continue
             record = _analyze_style_panel(pdir, manifest, pg, pnl, rp)
             rgb_im = record.pop("image")
+            # `measure_panel_signal` also reports chroma on legitimate color art. The
+            # coherence contract exposes `color_bleed` only for monochrome projects.
+            if isinstance(record.get("quality"), dict):
+                q_metrics = record["quality"].get("metrics")
+                if isinstance(q_metrics, dict) and not bool(q_metrics.get("monochrome_expected")):
+                    q_metrics["color_bleed"] = False
             fg_cached_p = pdir / "animatic_cache" / "layers" / f"{pid}_fg.png"
             fg_alpha_arr = None
             if fg_cached_p.is_file():
@@ -1040,13 +1276,32 @@ def audit_project_style_coherence(projects_dir: Path, project_id: str) -> dict[s
                 has_male_char and neg_txt and not re.search(r"feminine|girlish|bishoujo|otome", neg_txt, re.I)
             )
             portrait_mismatch = False
+            # Only flag ref_portrait_mismatch if the panel actually USED the mismatched portrait ref
+            # (or has no recorded ref metadata yet while character explicitly binds it in state_reference_paths).
+            # Never penalize panels after the renderer already auto-skipped the drifted portrait ref!
+            recorded_refs = pmeta.get("references") if isinstance(pmeta.get("references"), list) else None
             for c_obj in pnl_chars:
                 cid = str(c_obj.get("id") or "")
                 p_ref = pdir / "references" / f"ref_{cid}_portrait.png"
                 t_ref = pdir / "references" / f"ref_{cid}.png"
-                if p_ref.is_file() and t_ref.is_file() and not is_portrait_ref_style_compatible(p_ref, t_ref):
-                    portrait_mismatch = True
-                    break
+                if not (p_ref.is_file() and t_ref.is_file() and not is_portrait_ref_style_compatible(p_ref, t_ref)):
+                    continue
+                if recorded_refs is not None:
+                    used_portrait = any(
+                        p_ref.name.lower() in str((r or {}).get("path") or "").replace("\\", "/").lower()
+                        for r in recorded_refs
+                    )
+                    if used_portrait:
+                        portrait_mismatch = True
+                        break
+                else:
+                    s_paths = c_obj.get("state_reference_paths") if isinstance(c_obj.get("state_reference_paths"), dict) else {}
+                    if s_paths.get("portrait") and p_ref.name.lower() in str(s_paths.get("portrait")).replace("\\", "/").lower():
+                        # Skip flagging if Style Lock already enforced turnaround fallback on rendered versions
+                        ver_list = pmeta.get("versions") if isinstance(pmeta.get("versions"), list) else []
+                        if not ver_list:
+                            portrait_mismatch = True
+                            break
 
             panel_entries.append(
                 {
@@ -1076,6 +1331,7 @@ def audit_project_style_coherence(projects_dir: Path, project_id: str) -> dict[s
                 "mean_source_corr": None,
                 "source_structure_mismatch_count": 0,
                 "monochrome_color_bleed_count": 0,
+                "color_bleed_count": 0,
                 "blank_or_low_entropy_panel_count": 0,
                 "stripped_neg_count": 0,
                 "ref_style_spread": ref_style_spread,
@@ -1089,30 +1345,101 @@ def audit_project_style_coherence(projects_dir: Path, project_id: str) -> dict[s
     # Defects should not redefine what is normal, even on a short page.
     clean_fps = [e["fp"] for e in panel_entries if not e["quality"]["defects"]]
     available = clean_fps or [e["fp"] for e in panel_entries if e["fp"]]
-    center, stds = _style_distribution(available or [dict.fromkeys(feat_keys, 0.0)])
+    book_center, stds = _style_distribution(available or [dict.fromkeys(feat_keys, 0.0)])
+    center = dict(book_center)
     anchor_path_rel = str(sb.get("master_style_anchor_path") or "")
     anchor_fp = sb.get("style_signature") if (anchor_path_rel and isinstance(sb.get("style_signature"), dict) and sb["style_signature"]) else None
+    anchor_src_fp: dict[str, float] | None = None
     if anchor_fp is None:
         cands = _rank_style_records(panel_entries)
         if cands:
             anchor_path_rel = cands[0]["rel_path"]
     else:
-        center = {k: float(anchor_fp.get(k, center[k])) for k in feat_keys}
+        center = {k: _fp_val(anchor_fp, k, center[k]) for k in feat_keys}
+        for e in panel_entries:
+            if e.get("rel_path") == anchor_path_rel and e.get("source_fp"):
+                anchor_src_fp = e["source_fp"]
+                break
 
-    # Compute per-panel drift sigma & intra-page sibling jump sigma
+    # Coordinate-consistent source baseline for faithful `manga2manga` panels (aligns with anchor source when pinned)
+    src_fps_all = [e["source_fp"] for e in panel_entries if isinstance(e.get("source_fp"), dict) and e["source_fp"]]
+    src_center: dict[str, float] | None = None
+    if anchor_src_fp is not None:
+        src_center = {k: _fp_val(anchor_src_fp, k, 0.0) for k in feat_keys}
+    elif len(src_fps_all) >= 2:
+        src_center, _ = _style_distribution(src_fps_all)
+
+    # In `manga2manga`, prevent source-inherited spread (e.g., 1 halftone sky panel on a 4-panel page)
+    # from inflating MAD `stds[k]` and hiding a genuinely over-blurred or drifted sibling panel!
+    if src_center is not None and len(src_fps_all) >= 2:
+        paired_clean = [
+            (e["fp"], e["source_fp"])
+            for e in panel_entries
+            if not e["quality"]["defects"] and e.get("fp") and isinstance(e.get("source_fp"), dict) and e["source_fp"]
+        ]
+        if len(paired_clean) >= 2:
+            for k, floor in _FEATURE_FLOORS.items():
+                if k == "highlight_wash":
+                    continue
+                deltas = np.asarray([_fp_val(p_fp, k) - _fp_val(s_fp, k) for p_fp, s_fp in paired_clean], dtype=np.float32)
+                d_med = float(np.median(deltas))
+                res_mad = 1.4826 * float(np.median(np.abs(deltas - d_med)))
+                stds[k] = max(floor, min(stds[k], res_mad))
+
+    # Precompute per-location median luminance for same-location atmosphere continuity checks
+    by_loc_l: dict[str, list[float]] = {}
+    for e in panel_entries:
+        loc_id = str(e.get("location_id") or "").strip()
+        is_mono_e = bool((e.get("quality", {}).get("metrics") or {}).get("monochrome_expected"))
+        if loc_id and not is_mono_e and e["fp"]:
+            by_loc_l.setdefault(loc_id, []).append(float(e["fp"].get("lab_l", 50.0)))
+    loc_med_l = {loc: float(np.median(vals)) for loc, vals in by_loc_l.items() if len(vals) >= 2}
+
+    # Compute per-panel rendering-medium drift sigma & intra-page sibling medium jump sigma
     by_page: dict[int, list[dict[str, Any]]] = {}
     for e in panel_entries:
-        vec = np.array([(e["fp"].get(k, center[k]) - center[k]) / stds[k] for k in feat_keys], dtype=np.float32)
+        fp_e = e["fp"] or center
+        s_fp = e.get("source_fp") if isinstance(e.get("source_fp"), dict) else None
+        z_vals = []
+        for k in feat_keys:
+            val_k = _fp_val(fp_e, k, center[k])
+            z_k = (val_k - center[k]) / stds[k]
+            # Faithful `manga2manga` source-inherited texture adjustment: subtract ONLY the same-sign
+            # deviation already present in the original artist's source crop (never dampens `highlight_wash`
+            # or opposite-sign AI drift/blur/hallucinations!).
+            if k != "highlight_wash" and s_fp is not None and src_center is not None:
+                z_src = (_fp_val(s_fp, k, src_center[k]) - src_center[k]) / stds[k]
+                if z_k * z_src > 0.0:
+                    explained = math.copysign(min(abs(z_k), abs(z_src) * 0.90), z_k)
+                    z_k -= explained
+            # Intentional crisp-ink high-key scenes (e.g. bright wedding/snow/B&W sky with strong lineart)
+            # are NOT bleached highlight washout — damp washout Z when ink crispness is strong!
+            if k == "highlight_wash" and z_k > 1.2:
+                is_mono_e = bool((e.get("quality", {}).get("metrics") or {}).get("monochrome_expected"))
+                has_crisp_ink = _fp_val(fp_e, "ink_p95_norm") >= max(16.0, center["ink_p95_norm"] * 0.78) and _fp_val(fp_e, "ink_line_density") >= max(0.24, center["ink_line_density"] * 0.65)
+                if is_mono_e or (has_crisp_ink and float(fp_e.get("highlight_wash", 0.0)) < 0.42 and _fp_val(fp_e, "flat_cel") < center["flat_cel"] + 0.18):
+                    z_k *= 0.45
+            z_vals.append(z_k)
+        vec = np.array(z_vals, dtype=np.float32)
         e["z_vec"] = vec
         e["drift_sigma"] = round(float(np.sqrt(np.mean(vec * vec))), 2)
         by_page.setdefault(e["page"], []).append(e)
 
+    # Compute intra-page sibling jump excluding defective OR severe P0-drift outlier siblings as reference targets
+    # so a single broken outlier panel flags ITSELF with the full jump instead of cascade-penalizing healthy siblings!
     max_intra_page_jump = 0.0
     for _pg, grp in by_page.items():
         for i in range(len(grp)):
             max_sib = 0.0
             for j in range(len(grp)):
-                if i == j or grp[j]["quality"]["defects"]:
+                if i == j:
+                    continue
+                sib_is_severe_outlier = (
+                    bool(grp[j]["quality"]["defects"])
+                    or float(grp[j]["drift_sigma"]) >= 1.95
+                    or bool(grp[j]["trans"].get("has_translucency_bleed"))
+                )
+                if sib_is_severe_outlier:
                     continue
                 d_sib = float(np.sqrt(np.mean((grp[i]["z_vec"] - grp[j]["z_vec"]) ** 2)))
                 if d_sib > max_sib:
@@ -1126,34 +1453,80 @@ def audit_project_style_coherence(projects_dir: Path, project_id: str) -> dict[s
     p1_count = 0
     for e in panel_entries:
         fp = e["fp"] or center
+        s_fp = e.get("source_fp") if isinstance(e.get("source_fp"), dict) else None
         trans = e["trans"]
         ds = float(e["drift_sigma"])
         findings = e["quality"]["defects"]
         flags = [d["defect_type"] for d in findings]
+        is_mono_e = bool((e.get("quality", {}).get("metrics") or {}).get("monochrome_expected"))
 
-        if fp["airbrush"] > max(0.24, center["airbrush"] + 1.5 * stds["airbrush"]):
+        # Calibrated `airbrush_otome_drift`: requires elevated continuous smooth gradient
+        # AND either weakened ink crispness / dropped cel flatness OR extreme >2.2σ outlier.
+        # On faithful `manga2manga` halftone/gradient sources (`src_air >= 0.55`), skip false flag ONLY
+        # when the redraw did not introduce airbrush smoothing beyond the source's own halftone (`<= src_air + 0.08`).
+        air_val = _fp_val(fp, "airbrush", center["airbrush"])
+        air_z = (air_val - center["airbrush"]) / max(0.05, stds["airbrush"])
+        ink_n = _fp_val(fp, "ink_p95_norm", center["ink_p95_norm"])
+        ink_weakened = (ink_n < center["ink_p95_norm"] * 0.84) or (_fp_val(fp, "flat_cel") < center["flat_cel"] - 0.14)
+        src_inherited_halftone = bool(
+            s_fp is not None
+            and _fp_val(s_fp, "airbrush") >= 0.55
+            and air_val <= _fp_val(s_fp, "airbrush") + 0.08
+        )
+        if (
+            not is_mono_e
+            and not src_inherited_halftone
+            and air_val > max(0.24, center["airbrush"] + 1.60 * stds["airbrush"])
+            and (ink_weakened or air_z >= 2.2)
+        ):
             flags.append("airbrush_otome_drift")
-        if fp["highlight_wash"] > max(0.32, center["highlight_wash"] + 1.6 * stds["highlight_wash"]):
+
+        # Highlight washout: strict on full-color unfinished/bleached frames (`opm_v3/p1_2`),
+        # while avoiding false positives on crisp-ink high-key bridal/B&W panels.
+        hw_val = float(fp.get("highlight_wash", 0.0))
+        hw_crisp_exempt = is_mono_e or (
+            hw_val < 0.42
+            and ink_n >= max(18.0, center["ink_p95_norm"] * 0.80)
+            and _fp_val(fp, "ink_line_density") >= max(0.26, center["ink_line_density"] * 0.68)
+            and _fp_val(fp, "flat_cel") < center["flat_cel"] + 0.16
+        )
+        if not hw_crisp_exempt and hw_val > max(0.32, center["highlight_wash"] + 1.6 * stds["highlight_wash"]):
             flags.append("highlight_washout")
-        if fp["ink_p95"] > center["ink_p95"] + 2.0 * stds["ink_p95"] or fp["dark_ink"] > max(0.75, center["dark_ink"] + 1.8 * stds["dark_ink"]):
+
+        ink_p95_excess = ink_n > center["ink_p95_norm"] + 2.2 * stds["ink_p95_norm"]
+        if ink_p95_excess and s_fp is not None and src_center is not None:
+            if (_fp_val(s_fp, "ink_p95_norm") - src_center["ink_p95_norm"]) >= (ink_n - center["ink_p95_norm"]) * 0.70:
+                ink_p95_excess = False
+        ink_line_excess = _fp_val(fp, "ink_line_density") > max(0.86, center["ink_line_density"] + 2.0 * stds["ink_line_density"])
+        if ink_line_excess and s_fp is not None and src_center is not None:
+            if (_fp_val(s_fp, "ink_line_density") - src_center["ink_line_density"]) >= 0.15:
+                ink_line_excess = False
+        if ink_p95_excess or ink_line_excess:
             flags.append("heavy_ink_outlier")
+
+        # Same-location scene atmosphere jump (ONLY within identical location_id!)
+        loc_id = str(e.get("location_id") or "").strip()
+        if loc_id in loc_med_l and not is_mono_e:
+            if abs(float(fp.get("lab_l", 50.0)) - loc_med_l[loc_id]) >= 28.0:
+                flags.append("same_scene_lighting_jump")
+
         if trans.get("has_translucency_bleed"):
             flags.append("translucency_bleed_risk")
         if e["is_stripped_neg"]:
             flags.append("stripped_negative_prompt")
         if e["portrait_mismatch"]:
             flags.append("ref_portrait_mismatch")
-        if e["intra_page_jump"] >= 1.85:
+        if e["intra_page_jump"] >= 1.95:
             flags.append("intra_page_style_jump")
 
         is_p0 = bool(
             any(d["priority"] == "P0" for d in findings)
             or trans.get("has_translucency_bleed")
-            or ds >= 1.90
-            or ("airbrush_otome_drift" in flags and e["has_male_char"])
+            or ds >= 1.95
+            or ("airbrush_otome_drift" in flags and e["has_male_char"] and (ds >= 1.40 or ink_n < center["ink_p95_norm"] * 0.78))
             or ("airbrush_otome_drift" in flags and "ref_portrait_mismatch" in flags)
         )
-        is_p1 = (not is_p0) and bool(ds >= 1.25 or len(flags) >= 1)
+        is_p1 = (not is_p0) and bool(ds >= 1.35 or len(flags) >= 1)
         if is_p0 or is_p1:
             sev = "P0" if is_p0 else "P1"
             if is_p0:
@@ -1202,6 +1575,7 @@ def audit_project_style_coherence(projects_dir: Path, project_id: str) -> dict[s
             "source_compared_count": len(source_corr),
             "mean_source_corr": round(float(np.mean(source_corr)), 4) if source_corr else None,
             "source_skipped_count": sum(m["source_status"] not in ("absent", "compared") for m in quality_metrics),
+            "color_bleed_count": sum(1 for m in quality_metrics if bool(m.get("color_bleed"))),
             **{f"{code}_count": defect_types.count(code) for code in (
                 "source_structure_mismatch", "monochrome_color_bleed", "blank_or_low_entropy_panel",
                 "ai_baked_text_or_bubble", "corner_watermark_artifact", "source_aspect_drift",
