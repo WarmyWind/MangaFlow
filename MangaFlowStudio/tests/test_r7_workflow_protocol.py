@@ -12,16 +12,20 @@ import aiohttp
 from aiohttp.test_utils import TestServer
 from PIL import Image
 
-from mangaflow_studio_core.commands import COMMAND_SPECS, DaemonOrHeadlessClient, WorkbenchCommandBus
+from mangaflow_studio_core.commands import COMMAND_SPECS, DaemonOrHeadlessClient, WorkbenchCommandBus, export_mcp_tools
 from mangaflow_studio_core.event_bus import WorkbenchEventHub
 from mangaflow_studio_core.job_manager import WorkbenchJobManager
 from mangaflow_studio_core.mcp_server import MangaFlowMCPServer
+from mangaflow_studio_core.project_service import create_project
 from mangaflow_studio_core.routes import create_studio_app
 from mangaflow_studio_core.workflow_protocol import (
     ALL_GATE_IDS,
     PAUSABLE_GATE_IDS,
+    TOOL_PREREQUISITE_GATES,
     build_genre_recommendations,
+    build_next_hil_gate_hint,
     build_workflow_guide,
+    check_tool_hil_gate,
     load_project_workflow_gates,
     update_project_workflow_gates,
 )
@@ -442,6 +446,251 @@ def test_pipeline_pause_confirm_resume_and_backward_compat(tmp_path: Path, monke
                 await to
             assert job_optout["status"] == "done"
             assert any(pid.startswith("p2_") for pid in rendered_panels)
+
+        jm.shutdown()
+
+    asyncio.run(_run())
+
+
+def test_r8_mcp_runtime_hil_gate_interception_and_unlock(tmp_path: Path) -> None:
+    """R8: Verify MCP tools/call intercepts unconfirmed GPU calls, emits consultative card, and unlocks via confirm/opt-out."""
+    create_project(
+        tmp_path,
+        {
+            "title": "雨夜电车的旧发条",
+            "project_id": "r8_novel",
+            "mode": "novel2manga",
+            "source_story": "雨夜高架电车上，修表少年林川扶起了电量将尽的少女机器人。",
+        },
+    )
+    create_project(
+        tmp_path,
+        {
+            "title": "草稿重绘测试",
+            "project_id": "r8_redraw",
+            "mode": "manga2manga",
+        },
+    )
+
+    class _SpyClient:
+        def __init__(self, projects_dir: Path) -> None:
+            self.projects_dir = projects_dir
+            self.invoked: list[tuple[str, dict[str, Any]]] = []
+
+        async def invoke(self, tool_name: str, arguments: dict[str, Any] | None = None) -> dict[str, Any]:
+            self.invoked.append((tool_name, dict(arguments or {})))
+            return {"transport": "headless", "ok": True, "name": tool_name, "result": {"status": "started"}}
+
+    async def _run() -> None:
+        spy = _SpyClient(tmp_path)
+        server = MangaFlowMCPServer(spy)  # type: ignore[arg-type]  # enforce_hil_gates=True by default
+
+        # (a) Unconfirmed expensive tool calls MUST be intercepted before touching underlying pipeline
+        cases = [
+            (
+                "novel_to_manga",
+                {"title": "雨夜电车", "story": "修表少年林川与机械少女的治愈科幻故事", "pages": 6},
+                ["gate_1_scope", "gate_2_style_model_lora"],
+                "novel2manga",
+            ),
+            (
+                "comic_to_manga",
+                {"title": "原漫精绘", "inputs": ["demo.pdf"], "pages": 4, "redraw_mode": "webcomic_to_anime_color"},
+                ["gate_1_scope", "gate_2_style_model_lora"],
+                "manga2manga",
+            ),
+            (
+                "step_ref_generate",
+                {"project_id": "r8_novel"},
+                ["gate_2_style_model_lora", "gate_3_bible"],
+                "novel2manga",
+            ),
+            (
+                "step_ref_generate",
+                {"project_id": "r8_redraw"},
+                ["gate_2_style_model_lora"],
+                "manga2manga",
+            ),
+            (
+                "step_panels_render",
+                {"project_id": "r8_novel"},
+                ["gate_4_references"],
+                "novel2manga",
+            ),
+            (
+                "project_continue_pages",
+                {"project_id": "r8_novel"},
+                ["gate_4_references"],
+                "novel2manga",
+            ),
+            (
+                "step_panels_render",
+                {"project_id": "r8_redraw"},
+                ["gate_2_style_model_lora"],
+                "manga2manga",
+            ),
+        ]
+
+        for idx, (tool_name, tool_args, expected_gates, expected_mode) in enumerate(cases, start=10):
+            resp = await server.handle_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": idx,
+                    "method": "tools/call",
+                    "params": {"name": tool_name, "arguments": tool_args},
+                }
+            )
+            assert resp is not None and "result" in resp
+            assert resp["result"]["isError"] is False
+            body = json.loads(resp["result"]["content"][0]["text"])
+            assert body["ok"] is False
+            assert body["status"] == "confirmation_required"
+            assert body["mode"] == expected_mode
+            assert body["blocking_gates"] == expected_gates
+            assert len(body["genre_recommendations"]) >= 2
+            msg = body["suggested_message_to_user"]
+            assert "方案 A" in msg and "备选 B" in msg
+            assert "无需确认" in msg
+            assert "how_to_proceed" in body
+
+        assert spy.invoked == [], f"Blocked calls must not invoke pipeline, got {spy.invoked}"
+
+        # (b) Explicit opt-out (auto_approve=True) bypasses cleanly
+        r_auto = await server.handle_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 30,
+                "method": "tools/call",
+                "params": {
+                    "name": "novel_to_manga",
+                    "arguments": {"title": "全自动", "story": "直接跑完", "auto_approve": True},
+                },
+            }
+        )
+        assert r_auto["result"]["isError"] is False
+        assert json.loads(r_auto["result"]["content"][0]["text"])["ok"] is True
+        assert spy.invoked[-1][0] == "novel_to_manga"
+
+        # (c) user_confirmed=True unlocks cleanly
+        r_conf = await server.handle_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 31,
+                "method": "tools/call",
+                "params": {
+                    "name": "comic_to_manga",
+                    "arguments": {"title": "确认重绘", "inputs": ["a.pdf"], "user_confirmed": True},
+                },
+            }
+        )
+        assert json.loads(r_conf["result"]["content"][0]["text"])["ok"] is True
+        assert spy.invoked[-1][0] == "comic_to_manga"
+
+        # (d) Persisted workflow_gate_confirm unlocks ONLY the confirmed stage (never accidentally auto-approves later gates!)
+        update_project_workflow_gates(
+            tmp_path,
+            "r8_novel",
+            {"confirm_gates": ["gate_2_style_model_lora", "gate_3_bible"]},
+        )
+        r_ref_ok = await server.handle_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 32,
+                "method": "tools/call",
+                "params": {"name": "step_ref_generate", "arguments": {"project_id": "r8_novel"}},
+            }
+        )
+        assert json.loads(r_ref_ok["result"]["content"][0]["text"])["ok"] is True
+        assert spy.invoked[-1][0] == "step_ref_generate"
+
+        # Gate 4 is still unconfirmed -> step_panels_render MUST still be blocked!
+        r_pnl_blk = await server.handle_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 33,
+                "method": "tools/call",
+                "params": {"name": "step_panels_render", "arguments": {"project_id": "r8_novel"}},
+            }
+        )
+        pnl_blk_body = json.loads(r_pnl_blk["result"]["content"][0]["text"])
+        assert pnl_blk_body["status"] == "confirmation_required"
+        assert pnl_blk_body["blocking_gates"] == ["gate_4_references"]
+
+        # Confirm Gate 4 -> unlocks step_panels_render & project_continue_pages
+        update_project_workflow_gates(tmp_path, "r8_novel", {"confirm_gate": "gate_4_references"})
+        r_pnl_ok = await server.handle_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 34,
+                "method": "tools/call",
+                "params": {"name": "step_panels_render", "arguments": {"project_id": "r8_novel"}},
+            }
+        )
+        assert json.loads(r_pnl_ok["result"]["content"][0]["text"])["ok"] is True
+        assert spy.invoked[-1][0] == "step_panels_render"
+
+        # Persisted auto_approve=True on r8_redraw unlocks all gates for that project
+        update_project_workflow_gates(tmp_path, "r8_redraw", {"auto_approve": True})
+        assert check_tool_hil_gate("step_ref_generate", {"project_id": "r8_redraw"}, projects_dir=tmp_path) is None
+        assert check_tool_hil_gate("step_panels_render", {"project_id": "r8_redraw"}, projects_dir=tmp_path) is None
+        assert "novel_to_manga" in TOOL_PREREQUISITE_GATES and "step_panels_render" in TOOL_PREREQUISITE_GATES
+
+    asyncio.run(_run())
+
+
+def test_r8_planning_tools_emit_next_hil_gate_nudges_and_schema_fields(tmp_path: Path) -> None:
+    """R8: Verify auto_approve/user_confirmed schemas + next_hil_gate nudges on planning Command Bus tools."""
+    mcp_by_name = {t["name"]: t for t in export_mcp_tools()}
+    for guarded_tool in ("novel_to_manga", "comic_to_manga", "step_ref_generate", "project_continue_pages"):
+        props = mcp_by_name[guarded_tool]["inputSchema"]["properties"]
+        assert "auto_approve" in props, f"Missing auto_approve on {guarded_tool}"
+        assert "user_confirmed" in props, f"Missing user_confirmed on {guarded_tool}"
+
+    async def _run() -> None:
+        jm = WorkbenchJobManager(tmp_path, "http://127.0.0.1:8088")
+        hub = WorkbenchEventHub()
+        bus = WorkbenchCommandBus(
+            projects_dir=tmp_path,
+            comfy_url="http://127.0.0.1:8088",
+            session_getter=lambda: None,  # type: ignore[return-value]
+            job_manager=jm,
+            event_hub=hub,
+        )
+        story = (
+            "深秋雨夜的高架电车上，修表学徒林川遇见身穿米白百褶裙的旧型号机器人少女铃。\n"
+            "「下一站……是海风钟表街吗？」铃攥着泛黄车票，眼里的淡蓝光点逐渐暗淡。"
+        )
+        created = await bus.execute(
+            "project_create",
+            {"title": "R8 Nudge Demo", "project_id": "r8_nudge", "source_story": story},
+        )
+        assert created["next_hil_gate"]["gate_id"] == "gate_2_style_model_lora"
+        assert created["next_hil_gate"]["confirm_tool"] == "workflow_gate_confirm"
+
+        bible = await bus.execute("step_bible_extract", {"project_id": "r8_nudge", "planner_mode": "offline"})
+        assert bible["next_hil_gate"]["gate_id"] == "gate_3_bible"
+
+        sb = await bus.execute("step_storyboard_plan", {"project_id": "r8_nudge", "pages": 2, "planner_mode": "offline"})
+        assert sb["next_hil_gate"]["gate_id"] == "gate_5_storyboard"
+
+        ref_hint = build_next_hil_gate_hint("step_ref_generate", {"project_id": "r8_nudge"}, projects_dir=tmp_path)
+        assert ref_hint is not None and ref_hint["gate_id"] == "gate_4_references"
+
+        # Confirming gate_4_references suppresses that hint cleanly
+        update_project_workflow_gates(tmp_path, "r8_nudge", {"confirm_gate": "gate_4_references"})
+        assert build_next_hil_gate_hint("step_ref_generate", {"project_id": "r8_nudge"}, projects_dir=tmp_path) is None
+
+        # Explicit auto_approve=True project suppresses planning nudges cleanly
+        auto_created = await bus.execute(
+            "project_create",
+            {
+                "title": "R8 Auto OptOut",
+                "project_id": "r8_auto_optout",
+                "source_story": story,
+                "workflow_gates": {"auto_approve": True},
+            },
+        )
+        assert "next_hil_gate" not in auto_created
 
         jm.shutdown()
 

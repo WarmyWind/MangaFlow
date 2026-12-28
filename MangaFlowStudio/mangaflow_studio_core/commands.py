@@ -137,6 +137,7 @@ from .vram_manager import (
     set_vram_policy,
 )
 from .workflow_protocol import (
+    build_next_hil_gate_hint,
     build_workflow_guide,
     load_project_workflow_gates,
     update_project_workflow_gates,
@@ -207,6 +208,8 @@ class ProjectContinuePagesArgs(BaseModel):
     overrides: dict[str, Any] | None = Field(None, description="Optional one-off generation parameter overrides")
     save_overrides_as_default: bool = Field(False, description="Persist overrides back as the project's default config")
     auto_visual_qa: bool = Field(False, description="Run deterministic 4-domain Visual QA automatically after each rendered panel")
+    auto_approve: bool = Field(False, description="Set True ONLY if the user explicitly opted out of confirmation gates ('无需确认'/'全自动'/'一键直出').")
+    user_confirmed: bool = Field(False, description="Set True after the user has confirmed the prerequisite references/style gate(s) before batch rendering.")
 
 
 class PageRegenerateArgs(BaseModel):
@@ -244,6 +247,8 @@ class NovelToMangaArgs(BaseModel):
     base_url: str = Field("", description="Optional external API base URL")
     api_key: str = Field("", description="Optional external API key")
     auto_visual_qa: bool = Field(False, description="Run deterministic 4-domain Visual QA automatically after each rendered panel")
+    auto_approve: bool = Field(False, description="Set True ONLY if the user explicitly opted out of confirmation gates ('无需确认'/'全自动'/'一键直出').")
+    user_confirmed: bool = Field(False, description="Set True after the user has confirmed Gate 1+2 (scope, pages, recommended style preset, model & LoRAs).")
     workflow_gates: dict[str, Any] | None = Field(
         None,
         description="Optional HIL confirmation gate settings: {auto_approve: bool, pause_at_gates: string[]}. Omit for backward-compatible full auto-run.",
@@ -288,6 +293,8 @@ class ComicToMangaArgs(BaseModel):
     denoise: float = Field(0.65, ge=0.05, le=1.0)
     planner_mode: Literal["auto", "offline", "llm"] = Field("auto")
     auto_visual_qa: bool = Field(False, description="Run deterministic 4-domain Visual QA automatically after each rendered panel")
+    auto_approve: bool = Field(False, description="Set True ONLY if the user explicitly opted out of confirmation gates ('无需确认'/'全自动'/'一键直出').")
+    user_confirmed: bool = Field(False, description="Set True after the user has confirmed Gate 1+2 (page range, redraw mode, style preset, model & LoRAs).")
     workflow_gates: dict[str, Any] | None = Field(
         None,
         description="Optional HIL confirmation gate settings: {auto_approve: bool, pause_at_gates: string[]}. Omit for backward-compatible full auto-run.",
@@ -620,6 +627,8 @@ class StepRefGenerateArgs(BaseModel):
     steps: int | None = Field(None, ge=1, le=100)
     cfg: float | None = Field(None, ge=0.5, le=30.0)
     seed: int | None = None
+    auto_approve: bool = Field(False, description="Set True ONLY if the user explicitly opted out of confirmation gates ('无需确认'/'全自动'/'一键直出').")
+    user_confirmed: bool = Field(False, description="Set True after the user has confirmed Gate 2+3 (style/model/LoRA and character/location bible).")
 
 
 class StepAdaptationOutlineArgs(BaseModel):
@@ -1502,6 +1511,11 @@ class WorkbenchCommandBus:
             {"project_id": cfg["project_id"], "page": 1, "title": cfg.get("title")},
             origin=origin,
         )
+        hint = await asyncio.to_thread(
+            build_next_hil_gate_hint, "project_create", cfg, projects_dir=self.projects_dir
+        )
+        if hint is not None:
+            cfg = {**cfg, "next_hil_gate": hint}
         return cfg
 
     async def _cmd_project_get_config(self, args: ProjectGetConfigArgs, origin: str) -> dict[str, Any]:
@@ -1542,6 +1556,8 @@ class WorkbenchCommandBus:
     async def _cmd_novel_to_manga(self, args: NovelToMangaArgs, origin: str) -> dict[str, Any]:
         payload = args.model_dump(mode="json")
         payload["mode"] = "novel2manga"
+        if args.auto_approve and not isinstance(payload.get("workflow_gates"), dict):
+            payload["workflow_gates"] = {"auto_approve": True}
         job = self.job_manager.start_job(self._session_getter(), payload)
         await self.event_hub.broadcast("job_event", {"action": "started", "job": job}, origin=origin)
         return job
@@ -1549,6 +1565,8 @@ class WorkbenchCommandBus:
     async def _cmd_comic_to_manga(self, args: ComicToMangaArgs, origin: str) -> dict[str, Any]:
         payload = args.model_dump(mode="json")
         payload["mode"] = "manga2manga"
+        if args.auto_approve and not isinstance(payload.get("workflow_gates"), dict):
+            payload["workflow_gates"] = {"auto_approve": True}
         job = self.job_manager.start_job(self._session_getter(), payload)
         await self.event_hub.broadcast("job_event", {"action": "started", "job": job}, origin=origin)
         return job
@@ -2081,6 +2099,14 @@ class WorkbenchCommandBus:
             {"project_id": args.project_id, "reason": "bible_extract", "reload_project": True},
             origin=origin,
         )
+        hint = await asyncio.to_thread(
+            build_next_hil_gate_hint,
+            "step_bible_extract",
+            {"project_id": args.project_id, **(res if isinstance(res, dict) else {})},
+            projects_dir=self.projects_dir,
+        )
+        if hint is not None and isinstance(res, dict):
+            res = {**res, "next_hil_gate": hint}
         return res
 
     async def _cmd_step_ref_generate(self, args: StepRefGenerateArgs, origin: str) -> dict[str, Any]:
@@ -2104,6 +2130,14 @@ class WorkbenchCommandBus:
             {"project_id": args.project_id, "reason": "ref_generate", "reload_project": True},
             origin=origin,
         )
+        hint = await asyncio.to_thread(
+            build_next_hil_gate_hint,
+            "step_ref_generate",
+            {"project_id": args.project_id, **(res if isinstance(res, dict) else {})},
+            projects_dir=self.projects_dir,
+        )
+        if hint is not None and isinstance(res, dict):
+            res = {**res, "next_hil_gate": hint}
         return res
 
     async def _cmd_step_storyboard_plan(self, args: StepStoryboardPlanArgs, origin: str) -> dict[str, Any]:
@@ -2130,6 +2164,14 @@ class WorkbenchCommandBus:
             {"project_id": args.project_id, "reason": "storyboard_plan", "reload_project": True},
             origin=origin,
         )
+        hint = await asyncio.to_thread(
+            build_next_hil_gate_hint,
+            "step_storyboard_plan",
+            {"project_id": args.project_id, **(res if isinstance(res, dict) else {})},
+            projects_dir=self.projects_dir,
+        )
+        if hint is not None and isinstance(res, dict):
+            res = {**res, "next_hil_gate": hint}
         return res
 
     async def _cmd_step_storyboard_update(self, args: StepStoryboardUpdateArgs, origin: str) -> dict[str, Any]:

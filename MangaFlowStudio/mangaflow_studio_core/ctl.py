@@ -138,7 +138,9 @@ _FIELD_HELP = {
     "fidelity": "原图保真度，数值越大越忠于原图", "redraw_mode": "重绘方式", "planner_mode": "分镜规划方式",
     "style": "画风预设", "architecture": "绘图架构", "provider": "生图后端", "model": "模型名称",
     "auto_visual_qa": "绘制后检查画面", "story": "小说正文", "source_path": "本地源文件路径",
-    "auto_approve": "是否免确认全自动执行", "pause_at_gates": "需要暂停确认的闸口 ID 列表",
+    "auto_approve": "是否免确认全自动执行（仅在用户明确表示无需确认时设为 true）",
+    "user_confirmed": "用户是否已确认前置闸口（范围/画风/模型/LoRA/人设/定妆图）",
+    "pause_at_gates": "需要暂停确认的闸口 ID 列表",
     "confirm_gate": "要确认放行的单个闸口 ID", "confirm_gates": "批量确认放行的闸口 ID 列表",
     "workflow_gates": "可选的人机确认闸口配置（auto_approve / pause_at_gates）",
 }

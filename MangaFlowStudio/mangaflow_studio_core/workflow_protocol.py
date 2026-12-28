@@ -821,11 +821,12 @@ def update_project_workflow_gates(
     cur_raw = wb_meta.get("workflow_gates") if isinstance(wb_meta.get("workflow_gates"), dict) else {}
     mode = normalize_workflow_mode(patch.get("mode") or cur_raw.get("mode") or manifest.get("mode"))
 
+    has_confirm_intent = bool(patch.get("confirm_gate")) or bool(patch.get("confirm_gates")) or bool(patch.get("awaiting_gate"))
     cur = normalize_workflow_gates_config(
         cur_raw,
         mode=mode,
         pages=pages_cnt,
-        default_auto_approve=(not bool(cur_raw)),
+        default_auto_approve=(not bool(cur_raw) and not has_confirm_intent),
     )
 
     if patch.get("mode"):
@@ -898,3 +899,383 @@ def should_pause_at_gate(work_dir: Path, gate_id: str) -> tuple[bool, dict[str, 
         return False, state
     should = gate_id in state["pause_at_gates"] and gate_id not in state["confirmed_gates"]
     return should, state
+
+
+# ============================================================================
+# R8: Zero-Copy Runtime HIL Gate Enforcement & Planning Nudges
+# ============================================================================
+
+TOOL_PREREQUISITE_GATES: dict[str, dict[str, list[str]]] = {
+    "novel_to_manga": {
+        "novel2manga": ["gate_1_scope", "gate_2_style_model_lora"],
+        "manga2manga": ["gate_1_scope", "gate_2_style_model_lora"],
+    },
+    "comic_to_manga": {
+        "novel2manga": ["gate_1_scope", "gate_2_style_model_lora"],
+        "manga2manga": ["gate_1_scope", "gate_2_style_model_lora"],
+    },
+    "step_ref_generate": {
+        "novel2manga": ["gate_2_style_model_lora", "gate_3_bible"],
+        "manga2manga": ["gate_2_style_model_lora"],
+    },
+    "step_panels_render": {
+        "novel2manga": ["gate_4_references"],
+        "manga2manga": ["gate_2_style_model_lora"],
+    },
+    "project_continue_pages": {
+        "novel2manga": ["gate_4_references"],
+        "manga2manga": ["gate_2_style_model_lora"],
+    },
+}
+
+
+def _pick_primary_and_alt_recommendations(
+    recs: list[dict[str, Any]],
+    *,
+    mode: str,
+    style: str = "",
+    redraw_mode: str = "",
+    hint_text: str = "",
+) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
+    if not recs:
+        return None, []
+    style_low = style.strip().lower()
+    redraw_low = redraw_mode.strip().lower()
+    hint_low = hint_text.strip().lower()
+
+    def _score(item: dict[str, Any]) -> int:
+        s = 0
+        if redraw_low and str(item.get("redraw_mode") or "").lower() == redraw_low:
+            s += 100
+        if style_low and (
+            str(item.get("recommended_preset") or "").lower() == style_low
+            or str(item.get("style_preset") or "").lower() == style_low
+        ):
+            s += 80
+        gid = str(item.get("genre_id") or "")
+        if any(k in hint_low for k in ("水彩", "治愈", "温情", "恋爱", "电车", "发条", "watercolor", "healing")) and gid == "healing_scifi_watercolor":
+            s += 50
+        if any(k in hint_low for k in ("条漫", "甜宠", "校园", "都市", "webtoon")) and gid == "urban_romance_webtoon":
+            s += 50
+        if any(k in hint_low for k in ("武侠", "仙侠", "古风", "修仙", "水墨", "江湖", "guofeng")) and gid == "wuxia_xianxia_fantasy":
+            s += 50
+        if any(k in hint_low for k in ("热血", "格斗", "少年", "战斗", "shonen")) and gid == "shonen_action_bw":
+            s += 50
+        if any(k in hint_low for k in ("赛博", "悬疑", "暗黑", "侦探", "推理", "seinen", "cyber")) and gid == "cyberpunk_mystery_seinen":
+            s += 50
+        if mode == "manga2manga" and any(k in hint_low for k in ("上色", "黑白漫", "colorize")) and gid == "redraw_bw_to_color":
+            s += 40
+        return s
+
+    ranked = sorted(recs, key=_score, reverse=True)
+    primary = ranked[0]
+    alts = [r for r in ranked[1:3]]
+    return primary, alts
+
+
+def _format_lora_lines(loras: list[dict[str, Any]]) -> list[str]:
+    if not loras:
+        return ["  - 无需额外风格 LoRA（原生基模直接输出纯正墨线/质感，速度更快）"]
+    lines: list[str] = []
+    for idx, lora in enumerate(loras, start=1):
+        name = str(lora.get("name") or "")
+        weight = lora.get("weight", 0.4)
+        reason = str(lora.get("reason") or lora.get("purpose") or "")
+        inst = lora.get("installed")
+        badge = "（本机已装）" if inst is True else ("（未检测到本地文件，可用 lora_download 获取或暂跳过）" if inst is False else "")
+        lines.append(f"  {idx}) `{name}`（权重 {weight}）{badge} → {reason}")
+    return lines
+
+
+def _build_consultative_confirmation_message(
+    *,
+    tool_name: str,
+    mode: str,
+    args: dict[str, Any],
+    blocking_gates: list[str],
+    recs: list[dict[str, Any]],
+    manifest: dict[str, Any] | None = None,
+) -> str:
+    title = str(args.get("title") or (manifest or {}).get("title") or args.get("project_id") or "新漫画项目").strip()
+    pages = int(args.get("pages") or len((manifest or {}).get("pages") or []) or (4 if mode == "novel2manga" else 4))
+    style_hint = str(args.get("style") or ((manifest or {}).get("style") or {}).get("preset") or "")
+    redraw_hint = str(args.get("redraw_mode") or "")
+    text_hint = f"{title} {str(args.get('story') or '')[:300]} {style_hint} {redraw_hint}"
+    primary, alts = _pick_primary_and_alt_recommendations(
+        recs, mode=mode, style=style_hint, redraw_mode=redraw_hint, hint_text=text_hint
+    )
+
+    if tool_name in ("novel_to_manga", "comic_to_manga"):
+        mode_label = "小说转漫画" if mode == "novel2manga" else "原作漫画商业重绘"
+        lines: list[str] = [
+            f"【开拍前方案推荐与确认（Gate 1 + Gate 2 · {mode_label}）】",
+            f"准备启动《{title}》（计划 {pages} 页）。开工烧卡前，先为你拟好最契合题材的推荐配置，请确认或微调：",
+            "",
+        ]
+        if primary:
+            lines.append(f"■ 主推方案 A（{primary['label']} · 预设 `{primary['recommended_preset']}`）：")
+            lines.append(f"- 推荐理由：{primary.get('why_recommended') or primary['expected_visual_effect']}")
+            lines.append(f"- 基模架构与模型：`{primary['architecture']}` / `{primary['model']}`")
+            lines.append("- 推荐 LoRA 组合与作用：")
+            lines.extend(_format_lora_lines(primary.get("loras") or []))
+            lines.append(f"- 预期画面效果：{primary['expected_visual_effect']}")
+        alt_entry = primary.get("alternative_choice") if isinstance(primary, dict) else None
+        if isinstance(alt_entry, dict) and (alt_entry.get("summary") or alt_entry.get("label")):
+            lines.append("")
+            lines.append(f"■ 风格备选 B：{alt_entry.get('summary') or alt_entry.get('label')}")
+        elif alts:
+            b = alts[0]
+            lines.append("")
+            lines.append(f"■ 风格备选 B（{b['label']} · `{b['recommended_preset']}` / `{b['architecture']}`）：{b['expected_visual_effect']}")
+        if len(alts) >= 2:
+            c = alts[1]
+            lines.append(f"■ 风格备选 C（{c['label']} · `{c['recommended_preset']}` / `{c['architecture']}`）：{c['expected_visual_effect']}")
+        pause_note = (
+            "人设圣经 / 定妆图 / 分镜脚本 / 第1页试片与主画风锚点"
+            if pages >= 6
+            else ("人设圣经 / 定妆图 / 分镜脚本" if mode == "novel2manga" else "第1页试片确认（可选）")
+        )
+        lines.extend(
+            [
+                "",
+                f"- 确认节奏：默认开启 Style Lock v2 + 自动质量门禁自愈，后续将在 [{pause_note}] 暂停请你拍板。",
+                "👉 请直接回复「按 A 开工」，或告诉我调整意向（如「换 B，把水彩权重降到 0.3」/「无需确认，直接全自动跑完」）。",
+            ]
+        )
+        return "\n".join(lines)
+
+    if tool_name == "step_ref_generate":
+        chars = list((manifest or {}).get("characters") or [])
+        locs = list((manifest or {}).get("locations") or [])
+        lines = [
+            f"【生成定妆参考图前确认（{' + '.join(blocking_gates)}）】",
+            f"即将为项目《{title}》消耗 GPU 生成角色/场景定妆参考图。动工前请先确认以下人设与画风方案：",
+            "",
+        ]
+        if chars:
+            lines.append("■ 已提炼角色圣经：")
+            for idx, ch in enumerate(chars[:6], start=1):
+                if isinstance(ch, dict):
+                    slots = ch.get("slots") if isinstance(ch.get("slots"), dict) else {}
+                    desc = " / ".join(str(v) for v in (slots.get("head"), slots.get("outfit"), slots.get("accessories")) if v)
+                    lines.append(f"  {idx}. {ch.get('name') or ch.get('id')}（{ch.get('gender_tag') or ''}）：{desc or ch.get('role_summary') or '待补充外观描述'}")
+        if locs:
+            loc_names = "、".join(str(l.get("name") or l.get("id")) for l in locs[:5] if isinstance(l, dict))
+            lines.append(f"■ 核心场景：{loc_names}")
+        if primary:
+            lines.extend(
+                [
+                    "",
+                    f"■ 推荐定妆画风方案 A（{primary['label']} · `{primary['recommended_preset']}`）：",
+                    f"- 基模：`{primary['architecture']}` / `{primary['model']}`",
+                    "- LoRA 与作用：",
+                    *_format_lora_lines(primary.get("loras") or []),
+                    f"- 预期效果：{primary['expected_visual_effect']}",
+                ]
+            )
+            alt_entry = primary.get("alternative_choice")
+            if isinstance(alt_entry, dict) and alt_entry.get("summary"):
+                lines.append(f"■ 风格备选 B：{alt_entry['summary']}")
+        lines.append("")
+        lines.append("👉 确认无误请回复「确认人设与画风，开始生成定妆图」（或直接修改角色特征 / 切换备选 B / 回复「后续无需确认全自动跑完」）。")
+        return "\n".join(lines)
+
+    # step_panels_render / project_continue_pages
+    lines = [
+        f"【批量绘制正文页面前确认（{' + '.join(blocking_gates)}）】",
+        f"即将为项目《{title}》批量渲染正文漫画页（目标 {pages} 页）。进入烧卡渲染前，请先确认定妆参考图与画风方案是否满意：",
+        "",
+    ]
+    if "gate_4_references" in blocking_gates:
+        lines.append("- 重点验收：角色三视图五官/发色/服装与场景定妆图是否符合预期、画风介质是否统一（此时改脸成本最低）。")
+    if primary:
+        lines.append(f"- 当前主推画风方案 A（`{primary['recommended_preset']}` / `{primary['architecture']}`）：{primary['expected_visual_effect']}")
+        alt_entry = primary.get("alternative_choice")
+        if isinstance(alt_entry, dict) and alt_entry.get("summary"):
+            lines.append(f"- 如需调整风格（备选 B）：{alt_entry['summary']}")
+    lines.append("")
+    lines.append("👉 确认无误请回复「确认，开始批量绘制正文页面」（或指定某角色定妆图重绘 / 回复「后续无需确认全自动跑完」）。")
+    return "\n".join(lines)
+
+
+def check_tool_hil_gate(
+    tool_name: str,
+    args: dict[str, Any] | None = None,
+    *,
+    projects_dir: Path | None = None,
+    installed_loras: list[str] | None = None,
+) -> dict[str, Any] | None:
+    """Check whether an expensive MCP Agent tool call has satisfied prerequisite HIL confirmation gates.
+
+    Returns ``None`` when allowed to proceed, or a structured ``status="confirmation_required"``
+    payload with live ``genre_recommendations`` and a ready-to-send Chinese ``suggested_message_to_user``.
+    """
+    if tool_name not in TOOL_PREREQUISITE_GATES:
+        return None
+    call_args = args if isinstance(args, dict) else {}
+
+    # 1. Explicit opt-out or explicit confirmation flag on this call
+    if call_args.get("auto_approve") is True or call_args.get("user_confirmed") is True:
+        return None
+    raw_arg_wg = call_args.get("workflow_gates")
+    if isinstance(raw_arg_wg, dict) and raw_arg_wg.get("auto_approve") is True:
+        return None
+
+    # 2. Inspect persisted project state when project_id is provided
+    project_id = str(call_args.get("project_id") or "").strip()
+    manifest: dict[str, Any] | None = None
+    confirmed_gates: set[str] = set()
+    if project_id and projects_dir is not None:
+        try:
+            pdir = _resolve_project_dir(projects_dir, project_id)
+            raw_m = _read_json(pdir / "manifest.json")
+            if isinstance(raw_m, dict):
+                manifest = raw_m
+            wb_meta = load_workbench_meta(pdir)
+            raw_wg = wb_meta.get("workflow_gates")
+            if isinstance(raw_wg, dict):
+                if raw_wg.get("auto_approve") is True:
+                    return None
+                confirmed_gates = {str(g).strip() for g in (raw_wg.get("confirmed_gates") or []) if str(g).strip()}
+        except Exception:
+            pass
+
+    if tool_name == "novel_to_manga":
+        mode = "novel2manga"
+    elif tool_name == "comic_to_manga":
+        mode = "manga2manga"
+    else:
+        mode = normalize_workflow_mode(call_args.get("mode") or (manifest or {}).get("mode") or "novel2manga")
+
+    required_gates = list(TOOL_PREREQUISITE_GATES[tool_name].get(mode) or [])
+    blocking_gates = [g for g in required_gates if g not in confirmed_gates]
+    if not blocking_gates:
+        return None
+
+    detected_loras = list(installed_loras) if installed_loras is not None else _detect_local_loras()
+    recs = build_genre_recommendations(mode=mode, installed_loras=detected_loras)
+    suggested_msg = _build_consultative_confirmation_message(
+        tool_name=tool_name,
+        mode=mode,
+        args=call_args,
+        blocking_gates=blocking_gates,
+        recs=recs,
+        manifest=manifest,
+    )
+    blocking_details = [
+        {
+            "id": gid,
+            "title": CANONICAL_GATE_MAP[gid]["title"],
+            "summary": CANONICAL_GATE_MAP[gid]["summary"],
+            "confirm_items": list(CANONICAL_GATE_MAP[gid]["confirm_items"]),
+        }
+        for gid in blocking_gates
+        if gid in CANONICAL_GATE_MAP
+    ]
+    how_to_proceed: dict[str, Any] = {
+        "step_1_ask_user": "将上方 `suggested_message_to_user`（含主推方案 A + 备选方案 B + 模型/LoRA 作用与预期画面效果）展示给用户确认，严禁扔空白问卷。",
+        "step_2_after_user_confirms": (
+            f"用户确认后，调用 `workflow_gate_confirm(project_id='{project_id}', confirm_gates={blocking_gates})` "
+            f"再调用 `{tool_name}`；或直接在 `{tool_name}` 传入 `user_confirmed=true`。"
+            if project_id
+            else f"用户确认方案后，重新调用 `{tool_name}` 并传入 `user_confirmed=true`（如需在后续阶段暂停确认，同时传入 `workflow_gates={{'auto_approve': false, 'pause_at_gates': [...]}}`）。"
+        ),
+        "step_3_if_user_explicitly_opts_out": (
+            f"仅当用户明确说出『无需确认 / 不用确认 / 全自动 / 一键直出』时，传入 `auto_approve=true` 再次调用 `{tool_name}`"
+            + (f"（或先调用 `workflow_gate_confirm(project_id='{project_id}', auto_approve=true)`）。" if project_id else "。")
+        ),
+        "recommended_confirm_call": (
+            {
+                "tool": "workflow_gate_confirm",
+                "arguments": {"project_id": project_id, "confirm_gates": blocking_gates},
+            }
+            if project_id
+            else {
+                "tool": tool_name,
+                "arguments_patch": {"user_confirmed": True},
+            }
+        ),
+    }
+
+    return {
+        "ok": False,
+        "status": "confirmation_required",
+        "tool": tool_name,
+        "mode": mode,
+        "project_id": project_id or None,
+        "default_policy": DEFAULT_POLICY,
+        "blocking_gates": blocking_gates,
+        "blocking_gate_details": blocking_details,
+        "bypass_phrases": list(BYPASS_PHRASES),
+        "detected_local_loras_count": len(detected_loras),
+        "genre_recommendations": recs,
+        "suggested_message_to_user": suggested_msg,
+        "how_to_proceed": how_to_proceed,
+    }
+
+
+def build_next_hil_gate_hint(
+    tool_name: str,
+    result: dict[str, Any] | None,
+    *,
+    projects_dir: Path | None = None,
+) -> dict[str, Any] | None:
+    """Return a compact `next_hil_gate` guidance dict for non-blocking planning tools (unless project opted into auto_approve)."""
+    res = result if isinstance(result, dict) else {}
+    project_id = str(res.get("project_id") or "").strip()
+    mode = normalize_workflow_mode(res.get("mode") or "novel2manga")
+    confirmed_gates: set[str] = set()
+
+    if project_id and projects_dir is not None:
+        try:
+            pdir = _resolve_project_dir(projects_dir, project_id)
+            wb_meta = load_workbench_meta(pdir)
+            raw_wg = wb_meta.get("workflow_gates")
+            if isinstance(raw_wg, dict):
+                if raw_wg.get("auto_approve") is True:
+                    return None
+                confirmed_gates = {str(g).strip() for g in (raw_wg.get("confirmed_gates") or []) if str(g).strip()}
+                if raw_wg.get("mode"):
+                    mode = normalize_workflow_mode(raw_wg.get("mode"))
+            raw_m = _read_json(pdir / "manifest.json")
+            if isinstance(raw_m, dict) and raw_m.get("mode"):
+                mode = normalize_workflow_mode(raw_m.get("mode"))
+        except Exception:
+            pass
+
+    target_gate: str | None = None
+    guidance = ""
+    if tool_name == "project_create":
+        if "gate_2_style_model_lora" not in confirmed_gates:
+            target_gate = "gate_2_style_model_lora"
+            guidance = "项目已建档（0 显存）。除非用户明确说过「无需确认」，请先向用户展示推荐画风/基模/LoRA 方案 A + 备选 B 并确认后再消耗 GPU 生成参考图或正文。"
+        elif mode == "novel2manga" and "gate_3_bible" not in confirmed_gates:
+            target_gate = "gate_3_bible"
+            guidance = "下一步请调用 `step_bible_extract` + `characters_drift_lint` 提炼角色与场景圣经，并请用户确认后再生成定妆图。"
+    elif tool_name == "step_bible_extract":
+        if "gate_3_bible" not in confirmed_gates:
+            target_gate = "gate_3_bible"
+            guidance = "人设与场景圣经已提炼。请先运行 `characters_drift_lint` 并向用户展示角色名单、外观锚点与场景列表，获得确认并调用 `workflow_gate_confirm` 后再执行 `step_ref_generate`。"
+    elif tool_name == "step_ref_generate":
+        if "gate_4_references" not in confirmed_gates:
+            target_gate = "gate_4_references"
+            guidance = "角色/场景定妆参考图已生成。请先向用户展示定妆图预览验收（改脸/换衣此时成本最低），确认并调用 `workflow_gate_confirm` 后再进入批量正文绘制。"
+    elif tool_name == "step_storyboard_plan":
+        if mode != "manga2manga" and "gate_5_storyboard" not in confirmed_gates:
+            target_gate = "gate_5_storyboard"
+            guidance = "多页分镜与对白脚本已规划（0 生图耗时）。建议先向用户快审每页格数节奏与对白归属，确认后再开始逐页烧卡绘制。"
+
+    if not target_gate or target_gate not in CANONICAL_GATE_MAP:
+        return None
+
+    gate_meta = CANONICAL_GATE_MAP[target_gate]
+    return {
+        "gate_id": target_gate,
+        "gate_title": gate_meta["title"],
+        "stage": gate_meta["stage"],
+        "action_required": "confirm_with_user_unless_opted_out",
+        "guidance": guidance,
+        "confirm_tool": "workflow_gate_confirm",
+        "confirm_args": {"project_id": project_id, "confirm_gate": target_gate} if project_id else {"confirm_gate": target_gate},
+        "bypass_hint": "仅当用户明确表达「无需确认 / 全自动 / 一键直出」时，可调用 workflow_gate_confirm(auto_approve=true) 跳过后续确认。",
+    }

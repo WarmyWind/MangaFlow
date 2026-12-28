@@ -84,6 +84,7 @@ def test_r7_frontend_paused_gate_banner_and_agent_template_modal_contract() -> N
 
     for token in (
         "agent-workflow-template-card",
+        "agent-zero-copy-banner",
         "copy-agent-template-btn",
         "agent-template-preview",
         "agent-guide-mode-novel",
@@ -92,11 +93,35 @@ def test_r7_frontend_paused_gate_banner_and_agent_template_modal_contract() -> N
         "getWorkflowGuide",
         "mangaflow://workflow/guide",
     ):
-        assert token in bridge_src, f"Missing R7 Agent Template contract marker `{token}` in AiBridgeModal.tsx"
+        assert token in bridge_src, f"Missing R7/R8 Agent Template contract marker `{token}` in AiBridgeModal.tsx"
 
     for api_name in ("getWorkflowGuide", "getProjectWorkflowGates", "updateProjectWorkflowGates"):
         assert api_name in client_src, f"Missing `{api_name}` in api/client.ts"
         assert api_name in workbench_src, f"Missing `{api_name}` export in api/workbench.ts"
+
+
+def test_r8_zero_copy_autoloaded_workspace_rules_and_skill() -> None:
+    """Verify Layer 2 native auto-loaded Agent rules & skills exist with valid headers and
+    consistent consultative HIL 6-gate directives across Antigravity, Claude, Cursor & Open Agent Skills."""
+    skill_md = REPO_ROOT / ".agents" / "skills" / "mangaflow-director" / "SKILL.md"
+    gemini_md = REPO_ROOT / "GEMINI.md"
+    claude_md = REPO_ROOT / "CLAUDE.md"
+    cursor_mdc = REPO_ROOT / ".cursor" / "rules" / "mangaflow-hil-workflow.mdc"
+
+    for p in (skill_md, gemini_md, claude_md, cursor_mdc):
+        assert p.is_file(), f"Missing R8 auto-loaded rule/skill file: {p}"
+        txt = p.read_text(encoding="utf-8")
+        assert "无需确认" in txt and "auto_approve" in txt, f"Bypass rule missing in {p.name}"
+        assert "workflow_guide" in txt and "workflow_gate_confirm" in txt, f"MCP/CLI tools missing in {p.name}"
+        for gid in ("gate_1_scope", "gate_2_style_model_lora", "gate_3_bible", "gate_4_references", "gate_6_page1_anchor"):
+            assert gid in txt, f"Canonical gate {gid} missing in {p.name}"
+
+    skill_txt = skill_md.read_text(encoding="utf-8")
+    assert skill_txt.startswith("---\n") and "name: mangaflow-director" in skill_txt and "description:" in skill_txt
+    assert "../../../docs/AGENT_WORKFLOW_TEMPLATE.md" in skill_txt
+
+    cursor_txt = cursor_mdc.read_text(encoding="utf-8")
+    assert cursor_txt.startswith("---\n") and "alwaysApply: true" in cursor_txt and "description:" in cursor_txt
 
 
 def test_r7_workflow_guide_and_gates_rest_contract_for_frontend(tmp_path: Path) -> None:

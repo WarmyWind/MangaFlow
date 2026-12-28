@@ -1440,10 +1440,15 @@ try {
     throw new Error('TopBar CharacterTemplatesModal failed to dismiss on Escape!');
   }
 
-  // R7: AI Bridge Modal — Copyable Consultative Agent Workflow Template + Genre Recommendation Matrix
+  // R7/R8: AI Bridge Modal — Zero-Copy Auto-Enforcement Banner + Copyable Consultative Agent Workflow Template
   await page.click('[data-testid="ai-bridge-btn"]');
   await page.waitForSelector('[data-testid="ai-bridge-modal"]', { timeout: 5000 });
   await page.waitForSelector('[data-testid="agent-workflow-template-card"]', { timeout: 5000 });
+  await page.waitForSelector('[data-testid="agent-zero-copy-banner"]', { timeout: 5000 });
+  const zeroCopyTxt = await page.locator('[data-testid="agent-zero-copy-banner"]').innerText();
+  if (!zeroCopyTxt.includes('零复制自动生效') || !zeroCopyTxt.includes('GEMINI.md')) {
+    throw new Error(`R8 Zero-Copy banner content missing: ${zeroCopyTxt}`);
+  }
   await page.waitForSelector('[data-testid="copy-agent-template-btn"]', { timeout: 5000 });
   await page.waitForSelector('[data-testid="agent-template-preview"]', { timeout: 5000 });
   const tplPreviewTxt = await page.locator('[data-testid="agent-template-preview"]').innerText();

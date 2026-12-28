@@ -49,7 +49,10 @@
 - `mangaflow://catalog` — 实时探测 ComfyUI 模型/架构/LoRA/显存、外部 API 与画风预设
 - `mangaflow://daemon/status` — 检查桌面工作台是否在线（是否处于同屏联动模式）
 
-> **内置 MCP `initialize.instructions` 交互纪律**：MCP 握手阶段自动向宿主 Agent 下发默认 **Human-in-the-Loop（关键节点确认 + 咨询式推荐）** 协议——除非你首句明确说明「无需确认 / 全自动 / 一键直出」，否则 Agent 开拍前会主动给出 **(A) 题材契合的模型/LoRA/画风推荐与预期效果 + (B) 备选方案 + 填好示例** 供你一步拍板，详见 [`docs/AGENT_WORKFLOW_TEMPLATE.md`](AGENT_WORKFLOW_TEMPLATE.md)。
+> **零复制三层自动生效（无需每次手动粘贴模板！）**：
+> 1. **Layer 1 · MCP 运行时硬门禁**：MCP 握手 `initialize.instructions` 自动下发咨询式确认规范；当 Agent 未经确认直接调用高耗时生图工具（`novel_to_manga` / `comic_to_manga` / `step_ref_generate` / `step_panels_render`）时，MCP 服务端会自动礼貌拦截并返回 `status: "confirmation_required"` 及现成的 **主推方案 A + 备选方案 B + 模型/LoRA 作用与预期画面效果**确认卡（除非显式传入 `auto_approve=true` 或已完成 `workflow_gate_confirm`）。
+> 2. **Layer 2 · 主流工作区规则 / Skill 原生自动加载**：仓库已内置 `GEMINI.md`（Antigravity / Gemini CLI）、`CLAUDE.md`（Claude Code）、`.cursor/rules/mangaflow-hil-workflow.mdc`（Cursor）与 `.agents/skills/mangaflow-director/SKILL.md`（Open Agent Skills），打开仓库即自动生效。
+> 3. **Layer 3 · 纯网页聊天兜底模板**：工作台 `AI / MCP` 控制中心保留「一键复制给 Agent（网页兜底）」按钮，详见 [`docs/AGENT_WORKFLOW_TEMPLATE.md`](AGENT_WORKFLOW_TEMPLATE.md)。
 
 ---
 
@@ -118,7 +121,7 @@ uv run --project mangaflow mangaflow compose --dir mangaflow_outputs/demo_ch1
 
 ## 二、可复用的「职业漫画总导演 Agent 系统指令」与 HIL 咨询式确认协议
 
-> 完整 6 大确认闸口、**题材 → 模型/LoRA/画风推荐矩阵**与**已填好示例确认卡**（可直接粘贴为 Claude / Cursor / Codex / Antigravity System Prompt 或 Skill）请参阅独立模板 **[`docs/AGENT_WORKFLOW_TEMPLATE.md`](AGENT_WORKFLOW_TEMPLATE.md)**，或在运行期直接读取 `mangaflow://workflow/guide`。
+> **零复制自动生效**：如果你在 **Antigravity、Gemini CLI、Claude Code、Cursor、Codex** 中打开本仓库，或通过 **MCP** 连接 `mangaflow-studio`，下方协议已通过工作区规则（`GEMINI.md` / `CLAUDE.md` / `.cursor/rules` / `.agents/skills/mangaflow-director`）与 **MCP 运行时硬门禁**自动生效，**无需每次手动复制**。若使用无 MCP 的纯网页对话窗口，可查阅独立模板 **[`docs/AGENT_WORKFLOW_TEMPLATE.md`](AGENT_WORKFLOW_TEMPLATE.md)** 或在运行期读取 `mangaflow://workflow/guide`。
 
 你可以把下方这段指令保存为你的 **Project Rule / System Prompt / Agent Skill**，让 Agent 永久掌握商业级漫画制作的纪律与最佳实践：
 

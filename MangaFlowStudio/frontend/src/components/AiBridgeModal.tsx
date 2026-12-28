@@ -315,7 +315,7 @@ export const AiBridgeModal: React.FC<AiBridgeModalProps> = ({
                   </span>
                 </div>
                 <p className="text-[11px] text-studio-secondary">
-                  将此模板粘贴给任意 AI Agent（Cursor / Claude / Antigravity），Agent 即自动掌握出图前必核对项与 6 大确认闸口，避免盲目烧卡返工。
+                  本仓库已默认开启零复制自动生效；下方复制按钮仅作为无 MCP 环境的纯网页聊天兜底。
                 </p>
               </div>
               <button
@@ -329,8 +329,29 @@ export const AiBridgeModal: React.FC<AiBridgeModalProps> = ({
                 ) : (
                   <ClipboardCopy className="w-3.5 h-3.5" />
                 )}
-                <span>{copied === 'agent_template' ? '已复制给 Agent！' : '一键复制给 Agent'}</span>
+                <span>{copied === 'agent_template' ? '已复制（网页兜底）' : '一键复制给 Agent（网页兜底）'}</span>
               </button>
+            </div>
+
+            {/* R8: Zero-Copy Auto-Enforcement Status Banner */}
+            <div
+              data-testid="agent-zero-copy-banner"
+              className="rounded-lg bg-emerald-500/10 border border-emerald-500/40 px-3 py-2.5 space-y-1 text-[11px]"
+            >
+              <div className="flex items-center gap-1.5 font-bold text-emerald-500">
+                <ShieldCheck className="w-4 h-4 shrink-0" />
+                <span>已开启零复制自动生效（无需每次手动复制模板）</span>
+              </div>
+              <div className="text-studio-text leading-relaxed space-y-0.5">
+                <div>
+                  <strong className="text-emerald-600 dark:text-emerald-400">1. MCP 运行时硬门禁：</strong>
+                  Agent 调用批量生图/定妆图（<span className="font-mono">novel_to_manga / comic_to_manga / step_ref_generate / step_panels_render</span>）若未先确认，服务端会自动礼貌拦截并返回含<strong>推荐方案 A/B + 模型/LoRA 权重与预期画面效果</strong>的确认卡（除非显式 <span className="font-mono">auto_approve=true</span>）。
+                </div>
+                <div>
+                  <strong className="text-emerald-600 dark:text-emerald-400">2. 工作区规则与 Skill 自动加载：</strong>
+                  仓库已内置 <span className="font-mono">GEMINI.md</span>、<span className="font-mono">CLAUDE.md</span>、<span className="font-mono">.cursor/rules/mangaflow-hil-workflow.mdc</span> 与 <span className="font-mono">.agents/skills/mangaflow-director/SKILL.md</span>，在 Antigravity / Gemini CLI / Claude Code / Cursor / Codex 中自动生效。
+                </div>
+              </div>
             </div>
 
             {/* Workflow Mode Gate Matrix */}

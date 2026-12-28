@@ -1,0 +1,21 @@
+---
+description: Enforce MangaFlowStudio consultative Human-in-the-Loop (HIL) 6-gate confirmation protocol automatically whenever creating, adapting, or redrawing manga via MCP, CLI, or REST unless the user explicitly opts out.
+alwaysApply: true
+---
+
+# MangaFlowStudio 咨询式 6 闸口自动规则（Cursor Always-Apply）
+
+当用户让你通过 **MangaFlow / MangaFlowStudio**（MCP `mangaflow-studio`、`mangaflow_studio_core.ctl` 或 REST）制作小说漫改、重绘/上色原作漫画或触发批量生图时，自动遵守以下规范（无需用户手动复制提示词）：
+
+1. **先读协议与资产**：开拍前先调用 `workflow_guide`（或读取 MCP Resource `mangaflow://workflow/guide`）和 `studio_doctor`、`catalog_models`，获取本机真实模型、LoRA 与显存状态。
+2. **默认逐级确认 + 显式免确认豁免**：
+   - 仅当用户明确声明 `无需确认`、`不用确认`、`全自动`、`一键直出`、`直接跑完`、`auto_approve` 时，跳过闸口确认并传入 `auto_approve=true`。
+   - 否则在关键闸口暂停确认：`gate_1_scope` + `gate_2_style_model_lora`（开拍前必问）、`gate_3_bible`（人设与场景圣经，小说必问）、`gate_4_references`（定妆三视图，小说必问）、`gate_5_storyboard`（分镜脚本，小说推荐/重绘跳过）、`gate_6_page1_anchor`（第 1 页试片与主画风锚点，≥ 6 页推荐）。
+3. **咨询式推荐（严禁空白问卷）**：每次确认必须主动提供 **(A) 题材匹配的首选推荐（画风预设 + 基模架构 + LoRA 名称/权重与视觉作用 + 预期画面效果）+ (B) 1–2 个风格备选 + 快捷回复示例**，让用户一句「按 A 开工」即可决策。
+   - 治愈/温情科幻 → `healing_watercolor_moss`（`moss_image` + Anime LoRA 0.38 + Emotional_Watercolor_Moss 0.42）
+   - 都市/校园全彩条漫 → `modern_webtoon_strip`（`moss_image` + Anime LoRA 0.42）
+   - 古风/仙侠全彩 → `guofeng_ink_wash` / `full_color_anime`（`moss_image` + Colorful_Line_Art_MOSS 0.45 + Anime LoRA 0.35）
+   - 热血/悬疑黑白 → `shonen_bw_screentone` / `monochrome_seinen`（`anima` 纯黑墨线 + 65LPI 网点）
+   - 原漫重绘/上色 → `webcomic_to_anime_color`（MOSS Edit + Anime LoRA 0.18） / `bw_to_full_color`（Anime LoRA 0.36）
+4. **配合 MCP 硬门禁与状态同步**：收到 MCP `status: "confirmation_required"` 时直接向用户呈现 `suggested_message_to_user`；用户确认后调用 `workflow_gate_confirm`（或传 `user_confirmed=true`）继续。详细填表示例见 `docs/AGENT_WORKFLOW_TEMPLATE.md`。
+5. **收尾纪律**：完稿后用 `style_coherence_audit` / `project_visual_qa` 复核并用 `vram_release` 释放显存；运行 pytest 使用系统 `$TEMP` 作为 `cache_dir` / `basetemp`。

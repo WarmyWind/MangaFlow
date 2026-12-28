@@ -250,7 +250,7 @@ cd ../..
 
 1. **导演级编剧与审片闭环**：Agent 可以亲自阅读原著小说、把握伏笔与情绪留白、自主规划跨页节奏，并在每页出图后直接调用 `page_snapshot` / `panel_visual_qa` / `style_coherence_audit` **用多模态视觉亲自看图质检**，发现崩坏立即定向 `panel_inpaint` 或 `panel_regenerate`（退化自动回滚）。
 2. **全程人机同屏联动**：如果你同时打开 `MangaFlowStudio` 桌面工作台，Agent 通过 **MCP** 或 **`ctl`** 发出的每一条指令（换模板、调气泡、重绘分格、锁画风）都会通过本地 WebSocket **毫秒级实时刷新到你的桌面画布上**！
-3. **复杂长篇一气呵成 + 默认咨询式确认**：从题材模型/LoRA 推荐、25 页全本连载、全本一致性体检修复，到多语出海翻译、配音选角、2.5D 动态漫画 MP4 与典藏合集打包，Agent 既能按 6 大确认闸口主动给方案示例与你协作拍板，也支持一句话「无需确认，全自动跑完」调度 102 个底层工具一键直出（详见 [`docs/AGENT_WORKFLOW_TEMPLATE.md`](docs/AGENT_WORKFLOW_TEMPLATE.md)）。
+3. **零复制自动生效的咨询式 6 闸口协作**：通过 **三层自动护航**（① **MCP 运行时硬门禁**：未确认调用 `novel_to_manga` / `comic_to_manga` / `step_ref_generate` / `step_panels_render` 时自动礼貌拦截并生成带主推方案 A/B、模型与 LoRA 权重的确认卡；② **原生自动加载的工作区规则与 Skill**：内置 `GEMINI.md`、`CLAUDE.md`、`.cursor/rules/mangaflow-hil-workflow.mdc`、`.agents/skills/mangaflow-director/SKILL.md`；③ 纯网页聊天一键复制兜底），无需每次手动粘贴模板，Agent 即自发按 6 闸口与你协作拍板，也支持一句话「无需确认，全自动跑完」直出全本（详见 [`docs/AGENT_WORKFLOW_TEMPLATE.md`](docs/AGENT_WORKFLOW_TEMPLATE.md)）。
 
 ### 第一步：30 秒接入 MCP（推荐）
 

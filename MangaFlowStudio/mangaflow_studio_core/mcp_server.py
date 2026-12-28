@@ -19,7 +19,7 @@ from typing import Any
 from . import __version__
 from .commands import DaemonOrHeadlessClient, export_mcp_tools
 from .event_bus import probe_live_daemon
-from .workflow_protocol import build_workflow_guide
+from .workflow_protocol import build_workflow_guide, check_tool_hil_gate
 
 SERVER_INFO = {
     "name": "mangaflow-studio",
@@ -42,9 +42,12 @@ MCP_INSTRUCTIONS = (
     "architecture/model, exact LoRAs & weights and what visual role each LoRA plays, plus expected visual "
     "effect, (B) 1-2 concrete style alternatives, and (C) a filled-in confirmation card so the user can "
     "approve in one reply (e.g. '按A开工' or '换B把水彩权重降到0.3').\n"
-    "4. Persist and synchronize gate state with `workflow_gate_status` / `workflow_gate_confirm` (or pass "
-    "`workflow_gates` to `project_create` / `novel_to_manga` / `comic_to_manga`), and release ComfyUI "
-    "VRAM via `vram_release` after delivering finished work."
+    "4. RUNTIME ENFORCEMENT: Expensive GPU tools (`novel_to_manga`, `comic_to_manga`, `step_ref_generate`, "
+    "`project_continue_pages`) are automatically guarded by MCP runtime HIL gates and will return "
+    "`status: \"confirmation_required\"` with a ready-to-send `suggested_message_to_user` + live "
+    "`genre_recommendations` until prerequisites are confirmed via `workflow_gate_confirm` (or "
+    "`user_confirmed=true` / explicit user opt-out `auto_approve=true`). Always persist confirmations "
+    "with `workflow_gate_confirm` and release ComfyUI VRAM via `vram_release` after delivery."
 )
 
 MCP_RESOURCES = [
@@ -81,8 +84,9 @@ MCP_RESOURCES = [
 class MangaFlowMCPServer:
     """Line-delimited JSON-RPC 2.0 MCP Server backed by the Unified Command Bus."""
 
-    def __init__(self, client: DaemonOrHeadlessClient) -> None:
+    def __init__(self, client: DaemonOrHeadlessClient, *, enforce_hil_gates: bool = True) -> None:
         self.client = client
+        self.enforce_hil_gates = bool(enforce_hil_gates)
 
     async def handle_message(self, msg: dict[str, Any]) -> dict[str, Any] | None:
         req_id = msg.get("id")
@@ -112,6 +116,25 @@ class MangaFlowMCPServer:
                 arguments = params.get("arguments") or {}
                 if not isinstance(arguments, dict):
                     raise ValueError("tools/call arguments must be a JSON object")
+                if self.enforce_hil_gates:
+                    projects_dir = getattr(self.client, "projects_dir", None)
+                    gate_block = await asyncio.to_thread(
+                        check_tool_hil_gate,
+                        name,
+                        arguments,
+                        projects_dir=projects_dir,
+                    )
+                    if gate_block is not None:
+                        return {
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "result": {
+                                "content": [
+                                    {"type": "text", "text": json.dumps(gate_block, ensure_ascii=False, indent=2)}
+                                ],
+                                "isError": False,
+                            },
+                        }
                 out = await self.client.invoke(name, arguments)
                 content: list[dict[str, Any]] = []
                 res_obj = out.get("result") if isinstance(out, dict) else out
@@ -199,7 +222,7 @@ async def _main_async(args: argparse.Namespace) -> None:
         force_headless=bool(args.headless),
         origin="ai",
     )
-    server = MangaFlowMCPServer(client)
+    server = MangaFlowMCPServer(client, enforce_hil_gates=not bool(getattr(args, "no_hil_gates", False)))
     try:
         await server.run_stdio()
     finally:
@@ -211,6 +234,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--projects-dir", default=None)
     parser.add_argument("--comfyui", default="http://127.0.0.1:8088")
     parser.add_argument("--headless", action="store_true", help="Always execute headless without forwarding to desktop daemon")
+    parser.add_argument("--no-hil-gates", action="store_true", help="Disable automatic MCP runtime HIL confirmation gate enforcement")
     args = parser.parse_args(argv)
     asyncio.run(_main_async(args))
     return 0
