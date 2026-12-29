@@ -391,6 +391,8 @@ export interface ProjectDetail {
     color_mode?: string;
     enable_pop_out?: boolean;
     bg_focus_strength?: number;
+    style_template_id?: string | null;
+    style_template_name?: string | null;
     [key: string]: unknown;
   };
   desu_zip: string | null;
@@ -725,6 +727,7 @@ export interface BootstrapPayload {
   backends: BackendCapabilities;
   styles: StylePreset[];
   pro_presets?: ProStylePreset[];
+  style_templates?: StyleTemplate[] | StyleTemplatesListResponse;
   starter_stories?: StarterStoryItem[];
   sfx_presets?: SfxPresetsCatalog;
   page_templates?: PageTemplateOption[];
@@ -2198,6 +2201,8 @@ export interface StyleLockResponse {
   candidate_anchors: StyleAnchorCandidate[];
   polish_has_backup?: boolean;
   last_quality_gate?: QualityGateSummary | null;
+  style_template_id?: string | null;
+  style_template_name?: string | null;
 }
 
 export interface StyleLockUpdateRequest extends Partial<StyleBibleConfig> {
@@ -2377,6 +2382,132 @@ export interface ProjectWorkflowGatesUpdateRequest {
   confirm_gates?: WorkflowGateId[];
   note?: string;
   mode?: string;
+}
+
+// ============================================================================
+// R9 Contracts: Mainstream Comic & Custom Style Templates Library (画风模板库)
+// ============================================================================
+
+export type StyleTemplateCategoryId =
+  | 'jp_bw'
+  | 'full_color_webtoon'
+  | 'guofeng_watercolor'
+  | 'western_euro'
+  | 'scifi_dark'
+  | 'fantasy_cute'
+  | 'custom'
+  | string;
+
+export interface StyleTemplateCategoryInfo {
+  id: StyleTemplateCategoryId;
+  label: string;
+  count?: number;
+}
+
+export interface StyleTemplateLoraItem {
+  name: string;
+  strength: number;
+  enabled?: boolean;
+  role?: string;
+  trigger?: string;
+  installed?: boolean;
+  resolved_name?: string;
+}
+
+export interface StyleTemplateRecommendedDownload {
+  name: string;
+  kind: 'lora' | 'checkpoint' | 'unet' | string;
+  architecture: ComfyArchitecture | string;
+  target_dir: string;
+  source_url: string;
+  mirror_url?: string;
+  lora_hub_id?: string;
+  trigger?: string;
+  strength?: number | null;
+  note: string;
+  installed?: boolean;
+}
+
+export interface StyleTemplateCloudUplift {
+  recommended: boolean;
+  providers: string[];
+  note: string;
+}
+
+export interface StyleTemplate {
+  id: string;
+  name: string;
+  subtitle?: string;
+  tagline?: string;
+  description?: string;
+  category: StyleTemplateCategoryId;
+  category_label?: string;
+  is_builtin: boolean;
+  readonly?: boolean;
+  badge?: string;
+  palette: string[];
+  accent_gradient?: [string, string] | string[];
+  preview_url?: string | null;
+  tags: string[];
+  best_for: string[];
+  caveats?: string[];
+  base_style_preset: string;
+  color_mode: string;
+  reading_direction?: 'rtl' | 'ltr' | string;
+  text_orientation?: 'vertical' | 'horizontal' | string;
+  enable_pop_out?: boolean;
+  bg_focus_strength?: number;
+  bg_dedetail_enabled?: boolean;
+  is_anime_like?: boolean;
+  provider: ProviderId | string;
+  architecture: ComfyArchitecture | string;
+  model: string;
+  clip_name?: string;
+  vae_name?: string;
+  steps?: number;
+  cfg?: number;
+  sampler_name?: string;
+  scheduler?: string;
+  flow_shift?: number | null;
+  loras: StyleTemplateLoraItem[];
+  style_prompt_natural: string;
+  style_tags_danbooru: string;
+  style_negative_prompt: string;
+  lettering_fonts?: {
+    speech_font?: string;
+    narration_font?: string;
+    sfx_font?: string;
+  };
+  pacing_budget?: {
+    chars_per_page_min?: number;
+    chars_per_page_max?: number;
+    target_chars_per_page?: number;
+  };
+  recommended_downloads?: StyleTemplateRecommendedDownload[];
+  cloud_uplift?: StyleTemplateCloudUplift | null;
+  model_installed?: boolean;
+  readiness?: 'ready' | 'partial' | 'needs_download' | string;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface StyleTemplatesListResponse {
+  ok?: boolean;
+  templates: StyleTemplate[];
+  categories: StyleTemplateCategoryInfo[];
+  builtin_count: number;
+  custom_count: number;
+  total?: number;
+}
+
+export interface StyleTemplateApplyResponse {
+  ok?: boolean;
+  project_id: string;
+  template_id: string;
+  template_name?: string;
+  recompiled_count?: number;
+  template?: StyleTemplate;
+  project_config?: ProjectConfig;
 }
 
 declare global {

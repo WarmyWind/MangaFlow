@@ -98,6 +98,22 @@ STYLE_PRESET_DANBOORU_PREFIX: dict[str, str] = {
         "masterpiece, best quality, newest, highres, hardboiled noir graphic novel, "
         "bold solid ink silhouettes, stark negative-space rim lighting, dramatic chiaroscuro"
     ),
+    "american_superhero_comic": (
+        "masterpiece, best quality, newest, highres, western comic (style), american comic (style), "
+        "comic book, bold ink outlines, heavy black shadows, ink spotting, crosshatching, vibrant comic coloring"
+    ),
+    "painterly_fantasy_impasto": (
+        "masterpiece, best quality, newest, highres, painterly, impasto brushwork, epic fantasy illustration, "
+        "light novel cover art, volumetric lighting, rich oil-and-gouache texture"
+    ),
+    "shojo_sparkle_romance": (
+        "masterpiece, best quality, newest, highres, shoujo (style), commercial anime art, sparkling eyes, "
+        "delicate eyelashes, transparent soft lighting, pastel colors, flower petals"
+    ),
+    "chibi_4koma_cozy": (
+        "masterpiece, best quality, newest, highres, (chibi:1.3), super deformed, kawaii, "
+        "cute slice of life, storybook illustration, warm rounded lineart, cheerful pastel colors"
+    ),
     "cinematic_3d_comic": (
         "masterpiece, best quality, newest, highres, cinematic 3d cgi graphic novel render, "
         "sculpted 3d character models, pbr materials, volumetric cinema lighting, filmic depth of field"
@@ -728,6 +744,10 @@ def _studio_visual_prompts(
             "luminous full color anime illustration, clean 2D cel shading with grounded shadows, "
             "balanced midtone exposure and atmospheric depth"
         )
+    elif style.style_prompt_natural:
+        medium = style.style_prompt_natural
+    elif not getattr(style, "is_anime_like", True):
+        medium = f"{style.art_style}, grounded shadow values, balanced midtone exposure and atmospheric lighting depth"
     else:
         medium = (
             f"{style.art_style}, crisp 2D cel-anime ink discipline, grounded shadow values, "
@@ -767,16 +787,29 @@ def _studio_visual_prompts(
         if is_wuxia_game_panel
         else ("ancient wuxia robes, hanfu, sword, curved saber, fantasy armor" if is_dorm_panel else "")
     )
+    base_art_neg_sv = (
+        re.sub(r",?\s*western cartoon\b", "", COMMON_ARTIFACT_NEGATIVES, flags=re.I)
+        if not getattr(style, "is_anime_like", True)
+        else COMMON_ARTIFACT_NEGATIVES
+    )
     negative = _dedupe_tags(", ".join((
-        COLOR_MODE_DANBOORU_NEGATIVE[color_mode], COMMON_ARTIFACT_NEGATIVES, style.extra_negative or "",
+        COLOR_MODE_DANBOORU_NEGATIVE[color_mode], base_art_neg_sv, style.extra_negative or "",
+        style.style_negative_prompt or "",
         solo_neg,
         realm_isolation_neg,
         "scanlation watermark, translator credit box, garbled katakana, faux japanese caption box" if panel.redraw_source_path else "",
         "modern streetwear, business shirt, blouse, hoodie, jeans, school uniform" if is_avatar_scene(action) else "",
         "outdoors, rooftop, open sky, horizon" if "enclosed interior" in action else "",
     )))
+    dan_style_tail = (
+        sanitize_for_monochrome(style.style_tags_danbooru)
+        if (mono and style.style_tags_danbooru)
+        else (style.style_tags_danbooru or "")
+    )
+    tags_str = tags.strip() if isinstance(tags, str) else ("" if isinstance(tags, bool) else str(tags or "").strip())
     natural, negative = lock_visual_prompt(f"{solo_prefix}{action}. {medium}. {style.line_style}.", negative, mono)
-    dan, _ = lock_visual_prompt(f"{tags}, {medium}, clean lineart", negative, mono)
+    dan_raw = ", ".join(p for p in (tags_str, dan_style_tail, medium, "clean lineart") if p)
+    dan, _ = lock_visual_prompt(dan_raw, negative, mono)
     return sanitize_for_visual_safety(natural), sanitize_for_visual_safety(dan), negative
 
 
@@ -815,6 +848,13 @@ def compile_panel_prompts(panel: PanelSpec, manifest: ProjectManifest) -> tuple[
         style_clause += f" Monochrome ink and grayscale screentone with ONLY selective {style.accent_color} spot-color accents."
     if style.anatomy_proportion:
         style_clause += f" Character anatomy & proportions: {style.anatomy_proportion}."
+    if style.style_prompt_natural:
+        nat_tpl = (
+            sanitize_for_monochrome(style.style_prompt_natural)
+            if eff_color_mode == ColorMode.MONOCHROME
+            else style.style_prompt_natural
+        )
+        style_clause += f" {nat_tpl}."
     if style.extra_positive:
         style_clause += f" {style.extra_positive}."
     nat_sections.append(style_clause)
@@ -1151,6 +1191,12 @@ def compile_panel_prompts(panel: PanelSpec, manifest: ProjectManifest) -> tuple[
             cm_pos = re.sub(r",?\s*detailed background", "", cm_pos, flags=re.I).strip(" ,")
             cm_pos = f"{cm_pos}, atmospheric depth, visual focal guidance"
         dan_parts.append(cm_pos)
+    if style.style_tags_danbooru:
+        dan_parts.append(
+            sanitize_for_monochrome(style.style_tags_danbooru)
+            if eff_color_mode == ColorMode.MONOCHROME
+            else style.style_tags_danbooru
+        )
     if style.extra_positive:
         dan_parts.append(
             sanitize_for_monochrome(style.extra_positive)
@@ -1162,7 +1208,11 @@ def compile_panel_prompts(panel: PanelSpec, manifest: ProjectManifest) -> tuple[
 
     # ---- 3) Context-aware Negative Prompt ----
     base_cm_neg = COLOR_MODE_DANBOORU_NEGATIVE[eff_color_mode]
-    base_art_neg = COMMON_ARTIFACT_NEGATIVES
+    base_art_neg = (
+        re.sub(r",?\s*western cartoon\b", "", COMMON_ARTIFACT_NEGATIVES, flags=re.I)
+        if not getattr(style, "is_anime_like", True)
+        else COMMON_ARTIFACT_NEGATIVES
+    )
     if target_is_3d:
         base_cm_neg = _strip_3d_negatives(base_cm_neg)
         base_art_neg = _strip_3d_negatives(base_art_neg)
@@ -1183,6 +1233,8 @@ def compile_panel_prompts(panel: PanelSpec, manifest: ProjectManifest) -> tuple[
         panel.redraw_mode == RedrawMode.THREE_D_TO_2D or panel.source_domain in (SourceDomain.THREE_D, SourceDomain.PHOTO)
     ):
         neg_parts.append("3d, cgi, blender, unreal engine, photorealistic, photo, real life, plastic skin, pbr shading, subsurface scattering")
+    if style.style_negative_prompt:
+        neg_parts.append(style.style_negative_prompt)
     if style.extra_negative:
         neg_parts.append(style.extra_negative)
     negative_prompt = _dedupe_tags(", ".join(p for p in neg_parts if p))
@@ -1456,6 +1508,12 @@ def compile_panel_regions(panel: PanelSpec, manifest: ProjectManifest) -> dict[s
         if safe_hr:
             global_parts.append(sanitize_for_monochrome(safe_hr) if eff_color_mode == ColorMode.MONOCHROME else safe_hr)
     global_parts.append(cm_pos)
+    if style.style_tags_danbooru:
+        global_parts.append(
+            sanitize_for_monochrome(style.style_tags_danbooru)
+            if eff_color_mode == ColorMode.MONOCHROME
+            else style.style_tags_danbooru
+        )
     if style.extra_positive:
         global_parts.append(
             sanitize_for_monochrome(style.extra_positive) if eff_color_mode == ColorMode.MONOCHROME else style.extra_positive
@@ -1725,6 +1783,13 @@ def compile_character_sheet_prompt(
     else:
         desc = character_descriptor_for_role(char, PanelRole.FULL, style, state_variant="")
     style_note = f"{style.art_style}. {style.line_style}. Palette: {style.color_palette}."
+    if style.style_prompt_natural:
+        sn_tpl = (
+            sanitize_for_monochrome(style.style_prompt_natural)
+            if style.color_mode == ColorMode.MONOCHROME
+            else style.style_prompt_natural
+        )
+        style_note = f"{style_note} {sn_tpl}."
     if style.color_mode == ColorMode.MONOCHROME:
         style_note += (
             " Strictly pure black ink, white paper, and neutral grayscale halftone screentones only; "
@@ -1842,12 +1907,26 @@ def compile_character_sheet_prompt(
                 char.anime_anchor,
                 dan_desc,
                 "3d, cgi, volumetric lighting, pbr materials" if target_is_3d else COLOR_MODE_DANBOORU_POSITIVE[style.color_mode],
+                (
+                    sanitize_for_monochrome(style.style_tags_danbooru)
+                    if style.color_mode == ColorMode.MONOCHROME
+                    else style.style_tags_danbooru
+                )
+                if style.style_tags_danbooru
+                else "",
                 "no text, no labels, no watermark",
             ]
             if p
         )
     )
-    neg_raw = f"{COLOR_MODE_DANBOORU_NEGATIVE[style.color_mode]}, {COMMON_ARTIFACT_NEGATIVES}, inconsistent outfit, different face, busy background"
+    sheet_art_neg = (
+        re.sub(r",?\s*western cartoon\b", "", COMMON_ARTIFACT_NEGATIVES, flags=re.I)
+        if not getattr(style, "is_anime_like", True)
+        else COMMON_ARTIFACT_NEGATIVES
+    )
+    neg_raw = f"{COLOR_MODE_DANBOORU_NEGATIVE[style.color_mode]}, {sheet_art_neg}, inconsistent outfit, different face, busy background"
+    if style.style_negative_prompt:
+        neg_raw = f"{neg_raw}, {style.style_negative_prompt}"
     if not is_rear_view:
         neg_raw = f"{neg_raw}, back view, from behind"
     if target_is_3d:
@@ -1903,13 +1982,31 @@ def compile_location_sheet_prompt(
         if target_is_3d
         else "Professional manga background art reference sheet."
     )
+    loc_nat_tpl = ""
+    if style.style_prompt_natural:
+        loc_nat_tpl = (
+            " "
+            + (
+                sanitize_for_monochrome(style.style_prompt_natural)
+                if style.color_mode == ColorMode.MONOCHROME
+                else style.style_prompt_natural
+            )
+            + "."
+        )
+    loc_medium_tail = (
+        "Match the same 2D comic illustration medium and brushwork as the character reference sheets, with grounded shadow values and restrained architectural clutter."
+        if not getattr(style, "is_anime_like", True)
+        else (
+            "Match the same 2D manga/anime drawing dimension as the character reference sheets, with crisp uniform 2D G-pen ink lineart, "
+            "clean flat-to-soft anime cel shading planes, grounded shadow values, and restrained architectural clutter."
+        )
+    )
     natural = (
         f"{lead} {style.art_style}. {style.line_style}. "
-        f"Palette: {style.color_palette}.{mono_clause}{redraw_clause} {view_clause}. {desc} "
+        f"Palette: {style.color_palette}.{loc_nat_tpl}{mono_clause}{redraw_clause} {view_clause}. {desc} "
         f"FULL-BLEED edge-to-edge artwork with ZERO white margin and ZERO black outer border. "
         f"Strictly NO humans, NO characters, NO text, NO speech bubbles, NO panel frames. "
-        f"Match the same 2D manga/anime drawing dimension as the character reference sheets, with crisp uniform 2D G-pen ink lineart, "
-        f"clean flat-to-soft anime cel shading planes, grounded shadow values, and restrained architectural clutter."
+        f"{loc_medium_tail}"
     )
     loc_prefix = (
         STYLE_PRESET_DANBOORU_PREFIX.get(style.preset)
@@ -1928,21 +2025,37 @@ def compile_location_sheet_prompt(
                 if style.color_mode == ColorMode.MONOCHROME
                 else (loc.danbooru_tags or desc),
                 "3d, cgi, volumetric lighting, pbr materials" if target_is_3d else COLOR_MODE_DANBOORU_POSITIVE[style.color_mode],
+                (
+                    sanitize_for_monochrome(style.style_tags_danbooru)
+                    if style.color_mode == ColorMode.MONOCHROME
+                    else style.style_tags_danbooru
+                )
+                if style.style_tags_danbooru
+                else "",
                 "clean full-bleed artwork, no text, no speech bubbles",
             ]
             if p
         )
     )
-    neg_raw = f"{COLOR_MODE_DANBOORU_NEGATIVE[style.color_mode]}, {COMMON_ARTIFACT_NEGATIVES}, 1girl, 1boy, people, crowd"
+    loc_art_neg = (
+        re.sub(r",?\s*western cartoon\b", "", COMMON_ARTIFACT_NEGATIVES, flags=re.I)
+        if not getattr(style, "is_anime_like", True)
+        else COMMON_ARTIFACT_NEGATIVES
+    )
+    neg_raw = f"{COLOR_MODE_DANBOORU_NEGATIVE[style.color_mode]}, {loc_art_neg}, 1girl, 1boy, people, crowd"
     if target_is_3d:
         neg_raw = f"{_strip_3d_negatives(neg_raw)}, {THREE_D_TARGET_NEGATIVES}"
     elif redraw_mode == RedrawMode.THREE_D_TO_2D:
         neg_raw = f"{neg_raw}, 3d, cgi, blender, unreal engine, photorealistic, pbr shading"
+    elif not getattr(style, "is_anime_like", True):
+        neg_raw = f"{neg_raw}, photorealistic, architectural photo, 3d render, CGI, PBR, realistic camera lens, overexposed whiteout"
     else:
         neg_raw = (
             f"{neg_raw}, photorealistic, architectural photo, 3d render, CGI, PBR, realistic camera lens, "
             "airbrush painting, heavy airbrush gradients, painterly concept art, oil painting, overexposed whiteout"
         )
+    if style.style_negative_prompt:
+        neg_raw = f"{neg_raw}, {style.style_negative_prompt}"
     neg = _dedupe_tags(neg_raw)
     return natural, danbooru, neg
 
@@ -2029,6 +2142,20 @@ def compile_moss_json_layout(
         f"{style.art_style}. {style.line_style}.",
         f"Camera: {_framing_guidance_natural(panel.role)} ({panel.camera_angle}).",
     ]
+    if style.style_prompt_natural:
+        sn_moss = (
+            sanitize_for_monochrome(style.style_prompt_natural)
+            if eff_cm == ColorMode.MONOCHROME
+            else style.style_prompt_natural
+        )
+        summary_bits.insert(1, f"{sn_moss}.")
+    if style.extra_positive:
+        ep_moss = (
+            sanitize_for_monochrome(style.extra_positive)
+            if eff_cm == ColorMode.MONOCHROME
+            else style.extra_positive
+        )
+        summary_bits.insert(1, f"{ep_moss}.")
     if loc and panel.role != PanelRole.INSERT:
         loc_s = clean_prompt_placeholders_and_ids(
             f"{loc.name} ({loc.time_of_day}): {loc.architecture_and_props}. Lighting: {loc.lighting}.",

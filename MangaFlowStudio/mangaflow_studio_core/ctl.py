@@ -127,6 +127,14 @@ _TOOL_HELP = {
     "workflow_guide": "获取创作确认闸口指南、题材模型与 LoRA 推荐及 Agent 交互模板。",
     "workflow_gate_status": "查看工程当前的阶段确认闸口配置与待确认节点。",
     "workflow_gate_confirm": "确认指定创作闸口、调整暂停节点或开启免确认全自动执行。",
+    "style_template_list": "列出 12 套主流内置画风模板与用户自定义画风模板（含本机安装状态与可选下载升级项）。",
+    "style_template_get": "查看指定画风模板的完整 3 轨提示词、模型/LoRA 配方与推荐扩展下载。",
+    "style_template_create": "新建并保存便携式自定义画风模板。",
+    "style_template_update": "修改自定义画风模板（内置模板为只读，请先克隆）。",
+    "style_template_delete": "删除自定义画风模板。",
+    "style_template_clone": "复制任意内置或自定义画风模板生成可编辑副本。",
+    "style_template_save_from_project": "将当前工程的画风、模型/LoRA、提示词与字体保存为可复用画风模板。",
+    "style_template_apply": "将画风模板一键套用到工程并同步 3 轨提示词、引擎/LoRA 与商用字体。",
 }
 
 _FIELD_HELP = {
@@ -143,12 +151,19 @@ _FIELD_HELP = {
     "pause_at_gates": "需要暂停确认的闸口 ID 列表",
     "confirm_gate": "要确认放行的单个闸口 ID", "confirm_gates": "批量确认放行的闸口 ID 列表",
     "workflow_gates": "可选的人机确认闸口配置（auto_approve / pause_at_gates）",
+    "template_id": "画风模板 ID（如 healing_watercolor_moss）",
+    "style_template_id": "可选画风模板 ID，自动注入 3 轨提示词、基模/LoRA 与字体",
+    "style_prompt_natural": "MOSS / 云端自然语言画风描述（Track A）",
+    "style_tags_danbooru": "Anima / SDXL Danbooru 画风标签（Track B）",
+    "style_negative_prompt": "画风专属防漂移负向词（Track C）",
+    "is_anime_like": "是否属于日漫/动漫介质（美漫/欧漫/厚涂设 false）",
 }
 
 _SAMPLE_VALUES = {
     "project_id": "demo", "title": "试读", "inputs": ["book.cbz"], "path": "book.cbz",
     "panel_id": "p1_1", "panel_a_id": "p1_1", "panel_b_id": "p1_2", "bubble_id": "b1",
     "text": "你好", "prompt": "修复衣袖", "pages": [1], "version_b": 2, "language": "en", "target_lang": "en",
+    "template_id": "healing_watercolor_moss", "name": "我的水彩画风",
 }
 
 

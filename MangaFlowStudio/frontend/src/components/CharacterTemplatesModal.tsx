@@ -7,6 +7,7 @@ import {
   Layers,
   Loader2,
   Maximize2,
+  Palette,
   Plus,
   RefreshCw,
   Save,
@@ -17,11 +18,14 @@ import {
   Trash2,
   Upload,
   UserPlus,
+  Users,
   Wand2,
   X,
 } from 'lucide-react';
 import { studioApi } from '../api/client';
 import { DriftLintBadge } from './DriftLintBadge';
+import { LiquidTabs } from './LiquidTabs';
+import { StyleTemplatesPanel } from './StyleTemplatesPanel';
 import { autoCleanCharacterDriftLocal, lintCharacterDriftLocal } from '../utils/driftLinter';
 import { ANIMA_DEFAULTS, MOSS_IMAGE_DEFAULTS } from '../utils/formatters';
 import type {
@@ -35,15 +39,22 @@ import type {
   LoraBinding,
   ProjectDetail,
   ProviderId,
+  StyleTemplate,
 } from '../types/studio';
 
 interface CharacterTemplatesModalProps {
   open: boolean;
+  initialTab?: 'characters' | 'styles';
   initialTemplateId?: string | null;
+  initialStyleTemplateId?: string | null;
+  initialStyleAction?: 'browse' | 'create' | 'save_from_project';
   activeProject: ProjectDetail | null;
   backends: BackendCapabilities | null;
   onClose: () => void;
   onApplied: (projectId: string, characterId: string) => Promise<void> | void;
+  onStyleTemplateApplied?: (projectId: string, tpl: StyleTemplate) => Promise<void> | void;
+  onStyleTemplatesChanged?: (templates: StyleTemplate[]) => void;
+  onOpenLoraHub?: (ctx?: { architecture?: string; search?: string }) => void;
   onToast: (msg: string, kind?: 'info' | 'success' | 'error') => void;
 }
 
@@ -168,13 +179,20 @@ function buildPatchFromDraft(draft: DraftState, pendingTagInput = ''): Record<st
 
 export const CharacterTemplatesModal: React.FC<CharacterTemplatesModalProps> = ({
   open,
+  initialTab = 'characters',
   initialTemplateId,
+  initialStyleTemplateId = null,
+  initialStyleAction = 'browse',
   activeProject,
   backends,
   onClose,
   onApplied,
+  onStyleTemplateApplied,
+  onStyleTemplatesChanged,
+  onOpenLoraHub,
   onToast,
 }) => {
+  const [activeLibTab, setActiveLibTab] = useState<'characters' | 'styles'>(initialTab);
   const [templates, setTemplates] = useState<CharacterTemplate[]>([]);
   const [allTagCounts, setAllTagCounts] = useState<CharacterTemplateTagCount[]>([]);
   const [matchedCount, setMatchedCount] = useState(0);
@@ -293,6 +311,7 @@ export const CharacterTemplatesModal: React.FC<CharacterTemplatesModalProps> = (
 
   useEffect(() => {
     if (!open) return;
+    setActiveLibTab(initialTab);
     setLightboxImg(null);
     setApplyMode('add');
     setTargetCharId(activeProject?.characters?.[0]?.id || '');
@@ -301,7 +320,7 @@ export const CharacterTemplatesModal: React.FC<CharacterTemplatesModalProps> = (
     setTagMode('all');
     setTagDraftInput('');
     void loadTemplates({ selectId: initialTemplateId || undefined, q: '', tags: [], mode: 'all' });
-  }, [open, initialTemplateId]);
+  }, [open, initialTab, initialTemplateId]);
 
   useEffect(() => {
     const chars = activeProject?.characters || [];
@@ -687,31 +706,60 @@ export const CharacterTemplatesModal: React.FC<CharacterTemplatesModalProps> = (
         onClick={(e) => e.stopPropagation()}
       >
         {/* Top Modal Header */}
-        <div className="h-13 min-h-[52px] px-5 border-b border-studio-border flex items-center justify-between gap-3 shrink-0">
+        <div className="h-14 min-h-[56px] px-5 border-b border-studio-border flex items-center justify-between gap-3 shrink-0">
           <div className="flex items-center gap-2.5 min-w-0">
             <div className="w-8 h-8 rounded-lg studio-badge-indigo flex items-center justify-center shrink-0">
-              <BookMarked className="w-4 h-4" />
+              {activeLibTab === 'styles' ? <Palette className="w-4 h-4" /> : <BookMarked className="w-4 h-4" />}
             </div>
             <div className="min-w-0">
               <h2 className="text-sm font-semibold text-studio-text truncate">
-                人设模板库 (Character Template Library)
+                {activeLibTab === 'styles'
+                  ? '全局模板库 · 画风模板 (Style Templates)'
+                  : '全局模板库 · 人设模板 (Character Templates)'}
               </h2>
-              <p className="text-[11px] text-studio-muted truncate">
-                全局独立存储 · 保存多张参考图（三视图/服装/表情）、一致性文本与绑定模型/LoRA，跨项目一键复用或微调重绘
+              <p className="text-[11px] text-studio-muted truncate hidden md:block">
+                {activeLibTab === 'styles'
+                  ? '12 大主流商业漫风 + 自定义配方 · 本地模型/LoRA + 可下载扩展 + 三轨提示词一键套用'
+                  : '全局独立存储 · 保存多张参考图（三视图/服装/表情）、一致性文本与绑定模型/LoRA，跨项目一键复用'}
               </p>
             </div>
           </div>
 
+          <LiquidTabs<'characters' | 'styles'>
+            value={activeLibTab}
+            onChange={setActiveLibTab}
+            className="rounded-xl p-1 shrink-0"
+            buttonClassName="h-8 px-3 rounded-lg text-xs font-semibold gap-1.5"
+            options={[
+              {
+                id: 'characters',
+                testId: 'template-lib-tab-characters',
+                icon: <Users className="w-3.5 h-3.5" />,
+                label: '人设模板',
+                pillClassName: 'bg-indigo-600 shadow-sm shadow-indigo-500/30',
+              },
+              {
+                id: 'styles',
+                testId: 'template-lib-tab-styles',
+                icon: <Palette className="w-3.5 h-3.5" />,
+                label: '画风模板',
+                pillClassName: 'bg-violet-600 shadow-sm shadow-violet-500/30',
+              },
+            ]}
+          />
+
           <div className="flex items-center gap-2 shrink-0">
-            <button
-              type="button"
-              onClick={() => void loadTemplates()}
-              title="刷新模板库"
-              className="h-8 px-2.5 rounded-lg bg-studio-surface hover:bg-studio-hover border border-studio-border text-xs text-studio-secondary hover:text-studio-text flex items-center gap-1"
-            >
-              <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
-              <span className="hidden sm:inline">刷新</span>
-            </button>
+            {activeLibTab === 'characters' && (
+              <button
+                type="button"
+                onClick={() => void loadTemplates()}
+                title="刷新人设模板库"
+                className="h-8 px-2.5 rounded-lg bg-studio-surface hover:bg-studio-hover border border-studio-border text-xs text-studio-secondary hover:text-studio-text flex items-center gap-1"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+                <span className="hidden sm:inline">刷新</span>
+              </button>
+            )}
             <button
               type="button"
               data-testid="char-tpl-close-btn"
@@ -724,7 +772,20 @@ export const CharacterTemplatesModal: React.FC<CharacterTemplatesModalProps> = (
           </div>
         </div>
 
-        {/* Two-Pane Body */}
+        {/* Tabbed Body: Style Templates vs Character Templates */}
+        {activeLibTab === 'styles' ? (
+          <StyleTemplatesPanel
+            open={open && activeLibTab === 'styles'}
+            initialTemplateId={initialStyleTemplateId}
+            initialAction={initialStyleAction}
+            activeProject={activeProject}
+            backends={backends}
+            onTemplatesChanged={onStyleTemplatesChanged}
+            onApplied={onStyleTemplateApplied}
+            onOpenLoraHub={onOpenLoraHub}
+            onToast={onToast}
+          />
+        ) : (
         <div className="flex-1 min-h-0 flex flex-col lg:flex-row overflow-hidden">
           {/* LEFT PANE: Template Gallery */}
           <aside className="w-full lg:w-[320px] xl:w-[340px] shrink-0 border-b lg:border-b-0 lg:border-r border-studio-border bg-studio-app/40 flex flex-col min-h-[200px] lg:min-h-0 max-h-[34vh] lg:max-h-none">
@@ -2094,6 +2155,7 @@ export const CharacterTemplatesModal: React.FC<CharacterTemplatesModalProps> = (
             )}
           </section>
         </div>
+        )}
       </div>
 
       {/* Full-Screen Zoom Lightbox (Escape closes ONLY this lightbox!) */}

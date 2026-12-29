@@ -948,6 +948,18 @@ def _build_comfyui_workflow(
     moss_commercial_redraw: bool = False,
 ) -> dict[str, Any]:
     """Construct a ComfyUI API workflow supporting Anima, MOSS-Image (v0.49 native CharRef + SLG + AuraFlow), Flux, SDXL, Custom, LoRAs, I2I, and Inpaint."""
+    if negative:
+        _seen_neg: set[str] = set()
+        _dedup_neg: list[str] = []
+        for _tok in str(negative).split(","):
+            _clean = _tok.strip()
+            if not _clean:
+                continue
+            _key = re.sub(r"\s+", " ", _clean.lower())
+            if _key not in _seen_neg:
+                _seen_neg.add(_key)
+                _dedup_neg.append(_clean)
+        negative = ", ".join(_dedup_neg)
     arch = (architecture or "anima").lower()
     if source_panel_path:
         mode = "inpaint" if mode == "inpaint" else "i2i"
@@ -2411,15 +2423,42 @@ async def run_comfyui_generation(
     style_bible_in = params.get("style_bible") if isinstance(params.get("style_bible"), dict) else {}
     chars_meta_in = params.get("characters_meta") if isinstance(params.get("characters_meta"), list) else []
 
+    # Render-time Style Template negative & prompt fallback (idempotent when panel wasn't recompiled yet)
+    tpl_neg = str(params.get("style_negative_prompt") or "").strip()
+    if tpl_neg:
+        try:
+            from .style_lock import union_negative_prompts
+
+            negative_text = union_negative_prompts(negative_text, tpl_neg)
+        except Exception:
+            if tpl_neg.lower() not in negative_text.lower():
+                negative_text = f"{negative_text}, {tpl_neg}".strip(", ")
+    tpl_pos_hint = (
+        str(params.get("style_prompt_natural") or "").strip()
+        if architecture in ("moss_image", "flux")
+        else str(params.get("style_tags_danbooru") or "").strip()
+    )
+    if tpl_pos_hint and tpl_pos_hint[:48].lower() not in prompt_text.lower() and not prompt_text.lstrip().startswith("{"):
+        prompt_text = _inject_prompt_directive(prompt_text, tpl_pos_hint)
+
     # Style Lock v2: Unified Guard Compiler across ALL modes (t2i, i2i, inpaint, face_detailer!)
     # Enforces Immutable 2D Style Shield + Male Gender Anti-Feminization Shield + Solid Anti-Ghosting Shield!
+    # Respects explicit `is_anime_like=False` for Western Superhero / Franco-Belgian Ligne Claire / Painterly templates.
     try:
         from .style_lock import apply_unified_consistency_guards
 
-        is_anime_like = bool(
-            architecture == "moss_image"
-            or re.search(r"\banime\b|\bmanga\b|\bwatercolor\b|水彩|日漫|动画", prompt_text, re.I)
-        )
+        explicit_anime = params.get("is_anime_like")
+        if explicit_anime is None and isinstance(style_bible_in, dict) and "is_anime_like" in style_bible_in:
+            explicit_anime = style_bible_in.get("is_anime_like")
+        if explicit_anime is False:
+            is_anime_like = False
+        elif explicit_anime is True:
+            is_anime_like = True
+        else:
+            is_anime_like = bool(
+                architecture == "moss_image"
+                or re.search(r"\banime\b|\bmanga\b|\bwatercolor\b|水彩|日漫|动画", prompt_text, re.I)
+            )
         prompt_text, negative_text, _guard_meta = apply_unified_consistency_guards(
             prompt_text,
             negative_text,
@@ -2433,25 +2472,58 @@ async def run_comfyui_generation(
 
     is_sketch_commercial_redraw = False
     prefer_depth_redraw = False
+    avail_loras_all: set[str] = set()
+    loras_probed_all = False
     if architecture == "moss_image":
         found_nodes, avail_loras, _loras_probed = await _probe_comfy_moss_nodes(session, base)
         moss_nodes = found_nodes
-        # Reconcile every user/preset LoRA against ComfyUI's exact live enum strings (preserves Windows `\`)
-        if _loras_probed and loras_list:
-            reconciled_loras: list[dict[str, Any]] = []
-            for entry in loras_list:
-                if entry.get("enabled", True) is False:
-                    reconciled_loras.append(entry)
-                    continue
-                req_name = str(entry.get("name") or "").strip()
-                if not req_name:
-                    continue
-                matched = _match_comfy_lora_name(req_name, avail_loras, _loras_probed)
-                if matched:
-                    reconciled_loras.append({**entry, "name": matched})
-                else:
-                    LOGGER.warning("Skipping unavailable ComfyUI LoRA '%s' (not found in %d installed LoRAs)", req_name, len(avail_loras))
-            loras_list = reconciled_loras
+        avail_loras_all, loras_probed_all = avail_loras, _loras_probed
+    elif loras_list:
+        # Reconcile LoRA names for Anima / SDXL / Flux / Custom against live ComfyUI enum strings too
+        # (preserves verbatim Windows Chinese subfolder paths like `Anima\画风\ClearAnime_softdetails_Anima.safetensors`
+        # and safely skips unavailable optional LoRAs without crashing!).
+        _, avail_loras_all, loras_probed_all = await _probe_comfy_moss_nodes(session, base)
+
+    if loras_probed_all and loras_list:
+        reconciled_loras: list[dict[str, Any]] = []
+        for entry in loras_list:
+            if entry.get("enabled", True) is False:
+                reconciled_loras.append(entry)
+                continue
+            req_name = str(entry.get("name") or "").strip()
+            if not req_name:
+                continue
+            matched = _match_comfy_lora_name(req_name, avail_loras_all, loras_probed_all)
+            if matched:
+                reconciled_loras.append({**entry, "name": matched})
+            else:
+                LOGGER.warning("Skipping unavailable ComfyUI LoRA '%s' (not found in %d installed LoRAs)", req_name, len(avail_loras_all))
+        loras_list = reconciled_loras
+
+    # Idempotently inject active LoRA trigger words (e.g. `@dayama`, `Colorful Line Art`, `@soft details`)
+    for entry in loras_list:
+        if entry.get("enabled", True) is False:
+            continue
+        trig = str(entry.get("trigger") or "").strip()
+        if trig and trig.lower() not in prompt_text.lower():
+            if prompt_text.lstrip().startswith("{"):
+                try:
+                    parsed_js = json.loads(prompt_text)
+                    if isinstance(parsed_js, dict):
+                        if isinstance(parsed_js.get("summary"), dict) and isinstance(parsed_js["summary"].get("caption"), str):
+                            parsed_js["summary"]["caption"] = f"{trig}. {parsed_js['summary']['caption']}"
+                            prompt_text = json.dumps(parsed_js, ensure_ascii=False)
+                        elif isinstance(parsed_js.get("summary"), str):
+                            parsed_js["summary"] = f"{trig}. {parsed_js['summary']}"
+                            prompt_text = json.dumps(parsed_js, ensure_ascii=False)
+                except Exception:
+                    pass
+            else:
+                prompt_text = f"{trig}, {prompt_text}" if prompt_text else trig
+
+    if architecture == "moss_image":
+        found_nodes = moss_nodes or set()
+        avail_loras, _loras_probed = avail_loras_all, loras_probed_all
         edit_mode = str(params.get("moss_edit_node_mode") or "auto").lower()
         rm_id = str(params.get("redraw_mode_id") or "").lower().strip()
         rm_low = str(params.get("redraw_mode") or "").lower().strip()

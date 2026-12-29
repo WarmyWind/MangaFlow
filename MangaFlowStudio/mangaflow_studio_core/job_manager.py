@@ -700,6 +700,12 @@ class WorkbenchJobManager:
         if mode not in ("novel2manga", "manga2manga"):
             raise ValueError("mode must be 'novel2manga' or 'manga2manga'")
 
+        resolved_style_tpl: dict[str, Any] | None = None
+        if str(payload.get("style_template_id") or "").strip():
+            from .style_template_library import hydrate_payload_with_style_template
+
+            payload, resolved_style_tpl = hydrate_payload_with_style_template(payload)
+
         title = str(payload.get("title") or ("小说漫改" if mode == "novel2manga" else "漫画重绘")).strip()
         job_id = uuid.uuid4().hex[:10]
         raw_provider = str(payload.get("provider") or "comfyui").strip().lower()
@@ -724,6 +730,8 @@ class WorkbenchJobManager:
             "architecture": architecture,
             "model": str(payload.get("model") or default_model),
             "style": str(payload.get("style") or "monochrome_seinen"),
+            "style_template_id": resolved_style_tpl["id"] if resolved_style_tpl else "",
+            "style_template_name": resolved_style_tpl["name"] if resolved_style_tpl else "",
             "status": "running",  # running | paused | done | failed | cancelled
             "phase": "initializing",
             "stage": "initializing",
@@ -1098,6 +1106,9 @@ class WorkbenchJobManager:
                     "enable_scene_chain_ref": True,
                     "scene_chain_size": 384,
                     "strict_style_lock": True,
+                    "is_anime_like": bool(getattr(manifest.style, "is_anime_like", True)),
+                    "active_style_template_id": str(job.get("style_template_id") or getattr(manifest.style, "style_template_id", "") or ""),
+                    "style_template_name": str(job.get("style_template_name") or ""),
                     "locked_loras": list(init_loras),
                 },
                 "script": {
@@ -1107,6 +1118,16 @@ class WorkbenchJobManager:
                 },
                 "panels": {},
             }
+            if job.get("style_template_id"):
+                init_wb_meta["active_style_template_id"] = job["style_template_id"]
+                init_wb_meta["style_template_name"] = job.get("style_template_name") or ""
+                manifest.metadata["active_style_template_id"] = job["style_template_id"]
+                manifest.metadata["style_template_name"] = job.get("style_template_name") or ""
+            if isinstance(payload.get("lettering_fonts"), dict) and payload["lettering_fonts"]:
+                init_wb_meta["lettering_fonts"] = {
+                    **payload["lettering_fonts"],
+                    "updated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                }
             if isinstance(payload.get("workflow_gates"), dict):
                 init_wb_meta["workflow_gates"] = normalize_workflow_gates_config(
                     payload["workflow_gates"],
@@ -1204,6 +1225,10 @@ class WorkbenchJobManager:
                         "prompt_danbooru": pnl.prompt_danbooru,
                         "moss_json_prompt": moss_json_prompt,
                         "negative_prompt": pnl.negative_prompt,
+                        "style_prompt_natural": str(getattr(manifest.style, "style_prompt_natural", "") or ""),
+                        "style_tags_danbooru": str(getattr(manifest.style, "style_tags_danbooru", "") or ""),
+                        "style_negative_prompt": str(getattr(manifest.style, "style_negative_prompt", "") or ""),
+                        "is_anime_like": bool(getattr(manifest.style, "is_anime_like", True)),
                         "redraw_mode": pnl.redraw_mode.value,
                         "redraw_mode_id": redraw_mode_id,
                         "scene_environment_lock": _resolve_scene_environment_lock(manifest, pnl),
@@ -1854,6 +1879,10 @@ class WorkbenchJobManager:
                         "prompt_danbooru": pnl.prompt_danbooru,
                         "moss_json_prompt": moss_json_prompt,
                         "negative_prompt": pnl.negative_prompt,
+                        "style_prompt_natural": str(getattr(manifest.style, "style_prompt_natural", "") or ""),
+                        "style_tags_danbooru": str(getattr(manifest.style, "style_tags_danbooru", "") or ""),
+                        "style_negative_prompt": str(getattr(manifest.style, "style_negative_prompt", "") or ""),
+                        "is_anime_like": bool(getattr(manifest.style, "is_anime_like", True)),
                         "redraw_mode": pnl.redraw_mode.value,
                         "redraw_mode_id": redraw_mode_id,
                         "scene_environment_lock": scene_env_lock,
@@ -2922,6 +2951,10 @@ class WorkbenchJobManager:
                         "moss_json_prompt": moss_json_prompt,
                         "negative_prompt": eff_neg,
                         "redraw_mode": pnl.redraw_mode.value,
+                        "style_prompt_natural": str(getattr(manifest.style, "style_prompt_natural", "") or ""),
+                        "style_tags_danbooru": str(getattr(manifest.style, "style_tags_danbooru", "") or ""),
+                        "style_negative_prompt": str(getattr(manifest.style, "style_negative_prompt", "") or ""),
+                        "is_anime_like": bool(getattr(manifest.style, "is_anime_like", True)),
                         "redraw_mode_id": str(
                             (manifest.metadata or {}).get("redraw_mode_id")
                             or (manifest.metadata or {}).get("redraw_mode")

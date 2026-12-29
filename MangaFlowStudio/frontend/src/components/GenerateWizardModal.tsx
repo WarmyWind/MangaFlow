@@ -28,6 +28,7 @@ import {
   studioApi,
 } from '../api/client';
 import { BUILTIN_PRO_STYLE_PRESETS, ProStylePresetsGrid } from './ProStylePresetsGrid';
+import { STYLE_CATEGORY_LABELS } from './StyleTemplatesPanel';
 import { LiquidTabs } from './LiquidTabs';
 import { StarterStoriesStrip } from './StarterStoriesStrip';
 import { ANIMA_DEFAULTS, MOSS_IMAGE_DEFAULTS } from '../utils/formatters';
@@ -54,6 +55,7 @@ import type {
   StarterStoryItem,
   StudioMode,
   StylePreset,
+  StyleTemplate,
   WorkflowGateId,
   WorkspaceSource,
 } from '../types/studio';
@@ -65,12 +67,14 @@ interface GenerateWizardModalProps {
   backends: BackendCapabilities | null;
   styles: StylePreset[];
   proPresets?: ProStylePreset[];
+  styleTemplates?: StyleTemplate[];
   starterStories?: StarterStoryItem[];
   initialStarterStory?: StarterStoryItem | null;
   workspaceSources: { novels: WorkspaceSource[]; comics: WorkspaceSource[] };
   onClose: () => void;
   onJobStarted: (job: JobState) => void;
   onOpenAiBridge?: () => void;
+  onOpenStyleTemplates?: (opts?: { initialTemplateId?: string | null; action?: 'browse' | 'create' | 'save_from_project' }) => void;
 }
 
 const COMMERCIAL_REDRAW_MODES: {
@@ -213,12 +217,14 @@ export const GenerateWizardModal: React.FC<GenerateWizardModalProps> = ({
   backends,
   styles,
   proPresets = [],
+  styleTemplates = [],
   starterStories = [],
   initialStarterStory = null,
   workspaceSources,
   onClose,
   onJobStarted,
   onOpenAiBridge,
+  onOpenStyleTemplates,
 }) => {
   const isEasy = studioMode === 'easy';
   const [mode, setMode] = useState<'novel2manga' | 'manga2manga'>(initialMode);
@@ -229,6 +235,8 @@ export const GenerateWizardModal: React.FC<GenerateWizardModalProps> = ({
   const [title, setTitle] = useState('');
   const [selectedStoryId, setSelectedStoryId] = useState<string>('');
   const [selectedProPresetId, setSelectedProPresetId] = useState<string>('healing_watercolor_moss');
+  const [selectedStyleTemplateId, setSelectedStyleTemplateId] = useState<string>('');
+  const [wizardStyleCat, setWizardStyleCat] = useState<string>('all');
   const [autoVisualQa, setAutoVisualQa] = useState<boolean>(true);
   const [easyAdvancedOpen, setEasyAdvancedOpen] = useState<boolean>(false);
   const [hilAutoApprove, setHilAutoApprove] = useState<boolean>(false);
@@ -592,6 +600,7 @@ export const GenerateWizardModal: React.FC<GenerateWizardModalProps> = ({
         title: title.trim() || (mode === 'novel2manga' ? '小说漫改新作' : '漫画重绘新作'),
         pages,
         style: styleId,
+        ...(selectedStyleTemplateId ? { style_template_id: selectedStyleTemplateId } : {}),
         enable_pop_out: enablePopOut,
         bg_focus_strength: bgFocusStrength,
         style_overrides: {
@@ -1433,6 +1442,9 @@ export const GenerateWizardModal: React.FC<GenerateWizardModalProps> = ({
                   compact={true}
                   onSelectPreset={(pr) => {
                     setSelectedProPresetId(pr.id);
+                    setSelectedStyleTemplateId(
+                      styleTemplates.some((t) => t.id === pr.id) ? pr.id : '',
+                    );
                     setStyleId(pr.style_preset);
                     if (!recommendation && !engineChosen.current && provider === 'comfyui' && pr.generation_defaults?.architecture) {
                       configureEngine(pr.generation_defaults.architecture as ComfyArchitecture, pr.generation_defaults.model);
@@ -1442,6 +1454,169 @@ export const GenerateWizardModal: React.FC<GenerateWizardModalProps> = ({
                     }
                   }}
                 />
+
+                {/* R9: Full 12+ Mainstream & Custom Style Templates Picker */}
+                {styleTemplates.length > 0 && (
+                  <div
+                    data-testid="wizard-style-templates-section"
+                    className="pt-3 border-t border-studio-border/70 space-y-2"
+                  >
+                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                      <span className="text-[11px] font-semibold text-studio-text flex items-center gap-1.5">
+                        <Palette className="w-3.5 h-3.5 text-violet-500" />
+                        <span>全主流漫风 & 自定义画风模板 ({styleTemplates.length} 套)</span>
+                      </span>
+                      {onOpenStyleTemplates && (
+                        <button
+                          type="button"
+                          data-testid="wizard-open-style-templates-btn"
+                          onClick={() =>
+                            onOpenStyleTemplates({
+                              initialTemplateId: selectedStyleTemplateId || null,
+                              action: 'browse',
+                            })
+                          }
+                          className="text-[11px] font-medium studio-accent-text hover:underline"
+                        >
+                          管理 / 新建画风模板
+                        </button>
+                      )}
+                    </div>
+
+                    <div className="flex flex-wrap gap-1">
+                      {(['all', 'jp_bw', 'full_color_webtoon', 'guofeng_watercolor', 'western_euro', 'scifi_dark', 'fantasy_cute', 'custom'] as const)
+                        .filter((cid) =>
+                          cid === 'all' ||
+                          (cid === 'custom'
+                            ? styleTemplates.some((t) => !t.is_builtin)
+                            : styleTemplates.some((t) => t.category === cid)),
+                        )
+                        .map((cid) => {
+                          const active = wizardStyleCat === cid;
+                          return (
+                            <button
+                              key={cid}
+                              type="button"
+                              data-testid={`wizard-style-cat-${cid}`}
+                              onClick={() => setWizardStyleCat(cid)}
+                              className={`h-6 px-2 rounded-md text-[10px] font-medium border transition ${
+                                active
+                                  ? 'studio-badge-indigo border-indigo-500/50 font-semibold'
+                                  : 'bg-studio-panel hover:bg-studio-hover border-studio-border text-studio-secondary'
+                              }`}
+                            >
+                              {STYLE_CATEGORY_LABELS[cid] || cid}
+                            </button>
+                          );
+                        })}
+                    </div>
+
+                    <div className="grid grid-cols-2 sm:grid-cols-3 gap-1.5 max-h-40 overflow-y-auto studio-scroll pr-0.5">
+                      {styleTemplates
+                        .filter((t) =>
+                          wizardStyleCat === 'all'
+                            ? true
+                            : wizardStyleCat === 'custom'
+                              ? !t.is_builtin
+                              : t.category === wizardStyleCat,
+                        )
+                        .map((tpl) => {
+                          const active = selectedStyleTemplateId === tpl.id;
+                          return (
+                            <button
+                              key={tpl.id}
+                              type="button"
+                              data-testid={`wizard-style-tpl-${tpl.id}`}
+                              aria-pressed={active}
+                              onClick={() => {
+                                setSelectedStyleTemplateId(tpl.id);
+                                setSelectedProPresetId(tpl.id);
+                                setStyleId(tpl.base_style_preset || 'full_color_anime');
+                                if (typeof tpl.enable_pop_out === 'boolean') {
+                                  setEnablePopOut(tpl.enable_pop_out);
+                                }
+                                if (provider === 'comfyui' && tpl.architecture) {
+                                  const nextArch = tpl.architecture as ComfyArchitecture;
+                                  engineChosen.current = true;
+                                  const preferredModel =
+                                    nextArch === recommendation?.architecture && recommendation.model
+                                      ? recommendation.model
+                                      : availableModels.find((m) =>
+                                          m.toLowerCase().includes((tpl.model || '').toLowerCase()),
+                                        ) || tpl.model;
+                                  configureEngine(nextArch, preferredModel);
+                                  if (typeof tpl.steps === 'number') setSteps(tpl.steps);
+                                  if (typeof tpl.cfg === 'number') setCfg(tpl.cfg);
+                                  if (tpl.sampler_name) setSamplerName(tpl.sampler_name);
+                                  if (tpl.scheduler) setScheduler(tpl.scheduler);
+                                  // Mount matching local LoRAs from template
+                                  const matchedLoras: LoraBinding[] = [];
+                                  for (const tl of tpl.loras || []) {
+                                    if (tl.enabled === false) continue;
+                                    const stem = tl.name
+                                      .replace(/\\/g, '/')
+                                      .split('/')
+                                      .pop()
+                                      ?.replace(/\.safetensors$/i, '')
+                                      .toLowerCase();
+                                    const hit = availableLoras.find(
+                                      (al) =>
+                                        al.name.toLowerCase() === tl.name.toLowerCase() ||
+                                        (stem && al.name.toLowerCase().includes(stem)),
+                                    );
+                                    if (hit) {
+                                      matchedLoras.push({
+                                        name: hit.name,
+                                        strength: Number(tl.strength ?? 0.4),
+                                        enabled: true,
+                                        ...(tl.trigger ? { trigger: tl.trigger } : {}),
+                                      });
+                                    }
+                                  }
+                                  setLoras(matchedLoras);
+                                }
+                              }}
+                              className={`p-2 rounded-lg border text-left transition flex flex-col gap-1 ${
+                                active
+                                  ? 'studio-badge-indigo ring-1 ring-indigo-500/45'
+                                  : 'bg-studio-panel/85 hover:bg-studio-hover border-studio-border'
+                              }`}
+                            >
+                              <div className="flex items-center justify-between gap-1">
+                                <span className="text-[11px] font-semibold text-studio-text truncate">
+                                  {tpl.name}
+                                </span>
+                                {!tpl.is_builtin && (
+                                  <span className="px-1 py-0.2 rounded studio-badge-emerald text-[8.5px] shrink-0">
+                                    自定义
+                                  </span>
+                                )}
+                              </div>
+                              <div className="flex items-center justify-between gap-1">
+                                <span className="text-[9.5px] font-mono text-studio-muted truncate">
+                                  {tpl.architecture === 'moss_image'
+                                    ? 'MOSS'
+                                    : tpl.architecture === 'anima'
+                                      ? 'Anima'
+                                      : tpl.architecture.toUpperCase()}
+                                  {tpl.loras?.length ? ` · ${tpl.loras.length}LoRA` : ''}
+                                </span>
+                                <div className="flex items-center gap-0.5 shrink-0">
+                                  {(tpl.palette || []).slice(0, 3).map((hex, i) => (
+                                    <span
+                                      key={i}
+                                      className="w-2 h-2 rounded-full border border-black/20"
+                                      style={{ backgroundColor: hex }}
+                                    />
+                                  ))}
+                                </div>
+                              </div>
+                            </button>
+                          );
+                        })}
+                    </div>
+                  </div>
+                )}
               </section>
 
               {/* Milestone 9: Narrative Pacing & Koma-wari (叙事节奏与分格张力) Selector */}
@@ -1509,8 +1684,11 @@ export const GenerateWizardModal: React.FC<GenerateWizardModalProps> = ({
                   presetCatalog.find((p) => p.id === selectedProPresetId) ||
                   presetCatalog.find((p) => p.style_preset === styleId) ||
                   null;
+                const activeStyleTpl =
+                  (selectedStyleTemplateId && styleTemplates.find((t) => t.id === selectedStyleTemplateId)) || null;
                 const activeStyleObj = styles.find((s) => s.id === styleId);
                 const activeStyleLabel =
+                  activeStyleTpl?.name ||
                   activeProPreset?.name ||
                   (activeStyleObj ? STYLE_TITLE_OVERRIDES[activeStyleObj.id] || activeStyleObj.name.split(' (')[0] : styleId);
                 const activeRedrawMeta = COMMERCIAL_REDRAW_MODES.find((r) => r.id === redrawMode);

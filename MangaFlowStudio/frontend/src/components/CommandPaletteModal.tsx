@@ -13,6 +13,7 @@ import {
   Layers,
   Moon,
   Paintbrush,
+  Palette,
   Pin,
   Radio,
   ScanEye,
@@ -69,6 +70,7 @@ interface CommandPaletteModalProps {
   onReleaseVram: () => void;
   onOpenProjectSettings: () => void;
   onOpenCharacterTemplates: () => void;
+  onOpenStyleTemplates?: () => void;
   onOpenAiBridge: () => void;
   onOpenShortcuts: () => void;
   onOpenInpaint: () => void;
@@ -102,6 +104,7 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
   onReleaseVram,
   onOpenProjectSettings,
   onOpenCharacterTemplates,
+  onOpenStyleTemplates,
   onOpenAiBridge,
   onOpenShortcuts,
   onOpenInpaint,
@@ -174,6 +177,20 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
         icon: <Wand2 className="w-4 h-4 studio-accent-text" />,
         run: onOpenCharacterTemplates,
       },
+      ...(onOpenStyleTemplates
+        ? [
+            {
+              id: 'act-style-templates',
+              group: '创作与画布' as const,
+              title: '画风模板库 (12+ 主流漫风 & 自定义配方)',
+              subtitle: '一键切换日漫黑白/水彩/条漫/国风/美漫/欧漫/赛博等画风并管理自定义模板',
+              keywords: 'style template preset lora comic 画风 模板 风格 配方',
+              icon: <Palette className="w-4 h-4 text-violet-500" />,
+              badge: '12+画风',
+              run: onOpenStyleTemplates,
+            },
+          ]
+        : []),
       {
         id: 'act-project-settings',
         group: '创作与画布',

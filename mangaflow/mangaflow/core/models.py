@@ -89,6 +89,11 @@ class StyleSpec(BaseModel):
     anatomy_proportion: str = ""  # Optional proportion guidance (e.g. realistic 7.5-head seinen vs stylized shonen)
     extra_positive: str = ""
     extra_negative: str = ""
+    style_template_id: str = ""       # Active MangaFlowStudio Style Template ID (optional)
+    style_prompt_natural: str = ""    # Track A: MOSS / Nano Banana natural-language style prose
+    style_tags_danbooru: str = ""     # Track B: Anima / SDXL Danbooru style tags
+    style_negative_prompt: str = ""   # Track C: Style-specific anti-drift negative prompt
+    is_anime_like: bool = True        # False for Western Superhero, Franco-Belgian Ligne Claire, Painterly Impasto
     loras: list[dict[str, Any]] = Field(default_factory=list)  # [{"name": "...", "strength": 0.6}]
     reading_direction: ReadingDirection = ReadingDirection.RTL
     text_orientation: TextOrientation = TextOrientation.VERTICAL

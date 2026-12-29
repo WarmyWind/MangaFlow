@@ -1665,6 +1665,18 @@ def get_project_detail(projects_dir: Path, project_id: str) -> dict[str, Any]:
     render_queue = _read_json(pdir / "render_queue.json")
 
     source_pages_count = sum(1 for pg_o in pages_out if pg_o.get("has_source_page"))
+    m_style = manifest.get("style") if isinstance(manifest.get("style"), dict) else {}
+    active_style_tpl_id = str(
+        wb_meta.get("active_style_template_id")
+        or (wb_meta.get("style_bible") or {}).get("active_style_template_id")
+        or m_style.get("style_template_id")
+        or ""
+    ).strip()
+    active_style_tpl_name = str(
+        wb_meta.get("style_template_name")
+        or (wb_meta.get("style_bible") or {}).get("style_template_name")
+        or ""
+    ).strip()
     return {
         "id": project_id,
         "title": manifest.get("title") or project_id,
@@ -1673,6 +1685,8 @@ def get_project_detail(projects_dir: Path, project_id: str) -> dict[str, Any]:
         "active_language": active_language,
         "available_languages": available_languages,
         "style": manifest.get("style") or {},
+        "style_template_id": active_style_tpl_id,
+        "style_template_name": active_style_tpl_name,
         "desu_zip": desu_rel,
         "pdf_url": pdf_url,
         "webtoon_url": webtoon_urls[0] if webtoon_urls else None,
@@ -2855,6 +2869,7 @@ def get_project_config(projects_dir: Path, project_id: str) -> dict[str, Any]:
         )
 
     gen_defaults = _normalize_generation_defaults(defaults, manifest, pdir.name)
+    m_style_cfg = manifest.get("style") if isinstance(manifest.get("style"), dict) else {}
     return {
         "project_id": project_id,
         "title": str(manifest.get("title") or project_id),
@@ -2868,6 +2883,8 @@ def get_project_config(projects_dir: Path, project_id: str) -> dict[str, Any]:
             "total_chars": len(source_story),
         },
         "style": manifest.get("style") or {},
+        "style_template_id": str(wb_meta.get("active_style_template_id") or m_style_cfg.get("style_template_id") or "").strip(),
+        "style_template_name": str(wb_meta.get("style_template_name") or "").strip(),
         "characters": chars_full,
         "locations": locs_full,
         "generation_defaults": gen_defaults,
@@ -2884,6 +2901,12 @@ def create_project(projects_dir: Path, payload: dict[str, Any]) -> dict[str, Any
     """Create a standalone persistent MangaFlowStudio project with script, bible, style, and generation defaults."""
     from mangaflow.core.models import CharacterBible, CharacterLayeredSlots, LocationBible, ProjectManifest
     from mangaflow.core.styles import build_style_spec
+
+    resolved_style_tpl: dict[str, Any] | None = None
+    if str(payload.get("style_template_id") or "").strip():
+        from .style_template_library import hydrate_payload_with_style_template
+
+        payload, resolved_style_tpl = hydrate_payload_with_style_template(payload)
 
     title = str(payload.get("title") or "未命名漫画项目").strip()
     raw_pid = str(payload.get("project_id") or "").strip()
@@ -3003,6 +3026,9 @@ def create_project(projects_dir: Path, payload: dict[str, Any]) -> dict[str, Any
     manifest.metadata["active_image_provider"] = gen_defaults["provider"]
     manifest.metadata["active_image_model"] = gen_defaults["model"]
     manifest.metadata["active_comfy_architecture"] = gen_defaults["architecture"]
+    if resolved_style_tpl is not None:
+        manifest.metadata["active_style_template_id"] = resolved_style_tpl["id"]
+        manifest.metadata["style_template_name"] = resolved_style_tpl["name"]
     (pdir / "manifest.json").write_text(manifest.model_dump_json(indent=2), encoding="utf-8")
 
     wb_meta: dict[str, Any] = {
@@ -3014,6 +3040,20 @@ def create_project(projects_dir: Path, payload: dict[str, Any]) -> dict[str, Any
         },
         "panels": {},
     }
+    if resolved_style_tpl is not None:
+        wb_meta["active_style_template_id"] = resolved_style_tpl["id"]
+        wb_meta["style_template_name"] = resolved_style_tpl["name"]
+        wb_meta["style_bible"] = {
+            "active_style_template_id": resolved_style_tpl["id"],
+            "style_template_name": resolved_style_tpl["name"],
+            "is_anime_like": bool(resolved_style_tpl.get("is_anime_like", True)),
+            "locked_loras": list(gen_defaults.get("loras") or []),
+        }
+        if isinstance(resolved_style_tpl.get("lettering_fonts"), dict):
+            wb_meta["lettering_fonts"] = {
+                **resolved_style_tpl["lettering_fonts"],
+                "updated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+            }
     if isinstance(payload.get("workflow_gates"), dict):
         from .workflow_protocol import normalize_workflow_gates_config
 

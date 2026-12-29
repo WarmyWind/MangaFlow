@@ -44,6 +44,18 @@ from .style_lock import (
     harmonize_project_scene_tone,
     update_project_style_lock,
 )
+from .style_template_library import (
+    apply_style_template_to_project,
+    clone_style_template,
+    create_style_template,
+    delete_style_template,
+    get_style_template,
+    get_style_template_preview_path,
+    list_style_templates,
+    save_style_template_from_project,
+    save_style_template_preview,
+    update_style_template,
+)
 from .workflow_protocol import (
     build_workflow_guide,
     load_project_workflow_gates,
@@ -435,6 +447,7 @@ async def wb_bootstrap(request: web.Request) -> web.Response:
             "backends": caps,
             "styles": get_style_presets_catalog(),
             "pro_presets": list_pro_presets(),
+            "style_templates": await asyncio.to_thread(list_style_templates),
             "redraw_modes": list_comic_redraw_modes(),
             "bgm_presets": list_bgm_presets(),
             "comic_sfx_presets": list_comic_sfx_presets(),
@@ -3663,6 +3676,218 @@ async def wb_job_events_sse(request: web.Request) -> web.StreamResponse:
     return resp
 
 
+async def wb_style_templates_list(request: web.Request) -> web.Response:
+    """List built-in + custom commercial comic/manga Style Templates with live local LoRA/model readiness."""
+    category = str(request.query.get("category") or "").strip() or None
+    architecture = str(request.query.get("architecture") or "").strip() or None
+    color_mode = str(request.query.get("color_mode") or "").strip() or None
+    search = str(request.query.get("search") or "").strip() or None
+    include_builtin = str(request.query.get("include_builtin") or "true").strip().lower() not in ("0", "false", "no")
+    include_custom = str(request.query.get("include_custom") or "true").strip().lower() not in ("0", "false", "no")
+    res = await asyncio.to_thread(
+        list_style_templates,
+        category=category,
+        architecture=architecture,
+        color_mode=color_mode,
+        search=search,
+        include_builtin=include_builtin,
+        include_custom=include_custom,
+    )
+    return _no_cache_json(res)
+
+
+async def wb_style_templates_get(request: web.Request) -> web.Response:
+    tpl_id = request.match_info["tpl_id"]
+    try:
+        tpl = await asyncio.to_thread(get_style_template, tpl_id)
+        return _no_cache_json({"ok": True, "template": tpl})
+    except FileNotFoundError as exc:
+        return _json_error(str(exc), status=404)
+    except ValueError as exc:
+        return _json_error(str(exc), status=400)
+
+
+async def wb_style_templates_create(request: web.Request) -> web.Response:
+    _check_ipc_auth(request)
+    payload = await _read_json_body(request)
+    try:
+        tpl = await asyncio.to_thread(create_style_template, payload)
+        hub: WorkbenchEventHub = request.app[KEY_EVENT_HUB]
+        await hub.broadcast(
+            "scene_patch",
+            {"reason": "style_template_created", "template_id": tpl["id"]},
+            origin="desktop",
+        )
+        return _no_cache_json({"ok": True, "template": tpl}, status=201)
+    except ValueError as exc:
+        return _json_error(str(exc), status=400)
+
+
+async def wb_style_templates_update(request: web.Request) -> web.Response:
+    _check_ipc_auth(request)
+    tpl_id = request.match_info["tpl_id"]
+    payload = await _read_json_body(request)
+    try:
+        tpl = await asyncio.to_thread(update_style_template, tpl_id, payload)
+        hub: WorkbenchEventHub = request.app[KEY_EVENT_HUB]
+        await hub.broadcast(
+            "scene_patch",
+            {"reason": "style_template_updated", "template_id": tpl["id"]},
+            origin="desktop",
+        )
+        return _no_cache_json({"ok": True, "template": tpl})
+    except FileNotFoundError as exc:
+        return _json_error(str(exc), status=404)
+    except ValueError as exc:
+        return _json_error(str(exc), status=400)
+
+
+async def wb_style_templates_delete(request: web.Request) -> web.Response:
+    _check_ipc_auth(request)
+    tpl_id = request.match_info["tpl_id"]
+    try:
+        res = await asyncio.to_thread(delete_style_template, tpl_id)
+        hub: WorkbenchEventHub = request.app[KEY_EVENT_HUB]
+        await hub.broadcast(
+            "scene_patch",
+            {"reason": "style_template_deleted", "template_id": tpl_id},
+            origin="desktop",
+        )
+        return _no_cache_json(res)
+    except FileNotFoundError as exc:
+        return _json_error(str(exc), status=404)
+    except ValueError as exc:
+        return _json_error(str(exc), status=400)
+
+
+async def wb_style_templates_clone(request: web.Request) -> web.Response:
+    _check_ipc_auth(request)
+    tpl_id = request.match_info["tpl_id"]
+    payload = await _read_json_body(request, allow_empty=True)
+    try:
+        tpl = await asyncio.to_thread(
+            clone_style_template,
+            tpl_id,
+            new_name=str(payload.get("new_name") or payload.get("name") or "").strip(),
+            overrides=payload.get("overrides") if isinstance(payload.get("overrides"), dict) else None,
+        )
+        hub: WorkbenchEventHub = request.app[KEY_EVENT_HUB]
+        await hub.broadcast(
+            "scene_patch",
+            {"reason": "style_template_cloned", "template_id": tpl["id"], "source_template_id": tpl_id},
+            origin="desktop",
+        )
+        return _no_cache_json({"ok": True, "template": tpl}, status=201)
+    except FileNotFoundError as exc:
+        return _json_error(str(exc), status=404)
+    except ValueError as exc:
+        return _json_error(str(exc), status=400)
+
+
+async def wb_style_templates_from_project(request: web.Request) -> web.Response:
+    _check_ipc_auth(request)
+    pid = request.match_info["project_id"]
+    payload = await _read_json_body(request, allow_empty=True)
+    try:
+        tpl = await asyncio.to_thread(
+            save_style_template_from_project,
+            request.app[KEY_PROJECTS_DIR],
+            pid,
+            payload,
+        )
+        hub: WorkbenchEventHub = request.app[KEY_EVENT_HUB]
+        await hub.broadcast(
+            "scene_patch",
+            {"project_id": pid, "reason": "style_template_saved_from_project", "template_id": tpl["id"]},
+            origin="desktop",
+        )
+        return _no_cache_json({"ok": True, "template": tpl}, status=201)
+    except FileNotFoundError as exc:
+        return _json_error(str(exc), status=404)
+    except ValueError as exc:
+        return _json_error(str(exc), status=400)
+
+
+async def wb_style_templates_apply(request: web.Request) -> web.Response:
+    _check_ipc_auth(request)
+    tpl_id = request.match_info["tpl_id"]
+    payload = await _read_json_body(request)
+    pid = str(payload.get("project_id") or "").strip()
+    if not pid:
+        return _json_error("project_id is required", status=400)
+    try:
+        res = await asyncio.to_thread(
+            apply_style_template_to_project,
+            request.app[KEY_PROJECTS_DIR],
+            pid,
+            tpl_id,
+            apply_fonts=bool(payload.get("apply_fonts", True)),
+            recompile_prompts=bool(payload.get("recompile_prompts", True)),
+            recompose=bool(payload.get("recompose", False)),
+            sync_generation_defaults=bool(payload.get("sync_generation_defaults", True)),
+            sync_style_lock=bool(payload.get("sync_style_lock", True)),
+        )
+        hub: WorkbenchEventHub = request.app[KEY_EVENT_HUB]
+        await hub.broadcast(
+            "scene_patch",
+            {
+                "project_id": pid,
+                "reason": "style_template_applied",
+                "template_id": tpl_id,
+                "template_name": (res.get("template") or {}).get("name", ""),
+                "reload_project": True,
+                "reload_page": bool(payload.get("recompose", False)),
+            },
+            origin="desktop",
+        )
+        return _no_cache_json(res)
+    except FileNotFoundError as exc:
+        return _json_error(str(exc), status=404)
+    except ValueError as exc:
+        return _json_error(str(exc), status=400)
+
+
+async def wb_style_templates_preview_get(request: web.Request) -> web.StreamResponse:
+    tpl_id = request.match_info["tpl_id"]
+    try:
+        p = await asyncio.to_thread(get_style_template_preview_path, tpl_id)
+        return web.FileResponse(p, headers={"Cache-Control": "no-store"})
+    except FileNotFoundError as exc:
+        return _json_error(str(exc), status=404)
+    except ValueError as exc:
+        return _json_error(str(exc), status=400)
+
+
+async def wb_style_templates_preview_post(request: web.Request) -> web.Response:
+    _check_ipc_auth(request)
+    tpl_id = request.match_info["tpl_id"]
+    try:
+        if request.content_type and request.content_type.startswith("multipart/"):
+            reader = await request.multipart()
+            img_bytes = b""
+            while True:
+                part = await reader.next()
+                if part is None:
+                    break
+                if part.filename:
+                    img_bytes = await part.read()
+                    break
+            if not img_bytes:
+                return _json_error("No preview image file provided", status=400)
+        else:
+            payload = await _read_json_body(request)
+            data_url = str(payload.get("image_data_url") or "")
+            if not data_url:
+                return _json_error("image_data_url required", status=400)
+            img_bytes = _decode_data_url(data_url)
+        tpl = await asyncio.to_thread(save_style_template_preview, tpl_id, img_bytes)
+        return _no_cache_json({"ok": True, "template": tpl})
+    except FileNotFoundError as exc:
+        return _json_error(str(exc), status=404)
+    except ValueError as exc:
+        return _json_error(str(exc), status=400)
+
+
 async def wb_workflow_guide(request: web.Request) -> web.Response:
     """Return canonical HIL confirmation gates guide, genre model/LoRA recommendations, and Agent prompt template."""
     mode = str(request.query.get("mode") or "all").strip().lower()
@@ -3874,6 +4099,18 @@ def create_studio_app(
     app.router.add_post("/api/workbench/character-templates/{tpl_id}/apply", wb_char_templates_apply)
     app.router.add_post("/api/workbench/character-templates/{tpl_id}/compile-prompt", wb_char_templates_compile_prompt)
     app.router.add_post("/api/workbench/character-templates/{tpl_id}/regenerate", wb_char_templates_regenerate)
+
+    # Style Template Library (画风模板库 — 12 Mainstream Built-ins + Custom Portable CRUD)
+    app.router.add_get("/api/workbench/style-templates", wb_style_templates_list)
+    app.router.add_post("/api/workbench/style-templates", wb_style_templates_create)
+    app.router.add_post("/api/workbench/style-templates/from-project/{project_id}", wb_style_templates_from_project)
+    app.router.add_get("/api/workbench/style-templates/{tpl_id}", wb_style_templates_get)
+    app.router.add_put("/api/workbench/style-templates/{tpl_id}", wb_style_templates_update)
+    app.router.add_delete("/api/workbench/style-templates/{tpl_id}", wb_style_templates_delete)
+    app.router.add_post("/api/workbench/style-templates/{tpl_id}/clone", wb_style_templates_clone)
+    app.router.add_post("/api/workbench/style-templates/{tpl_id}/apply", wb_style_templates_apply)
+    app.router.add_get("/api/workbench/style-templates/{tpl_id}/preview", wb_style_templates_preview_get)
+    app.router.add_post("/api/workbench/style-templates/{tpl_id}/preview", wb_style_templates_preview_post)
 
     # Projects, persistent settings, incremental continuation, canonical scene graph, pages, panels & export
     app.router.add_get("/api/workbench/projects", wb_list_projects)

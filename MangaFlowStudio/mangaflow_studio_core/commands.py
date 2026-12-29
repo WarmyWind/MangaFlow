@@ -45,6 +45,16 @@ from .style_lock import (
     harmonize_project_scene_tone,
     update_project_style_lock,
 )
+from .style_template_library import (
+    apply_style_template_to_project,
+    clone_style_template,
+    create_style_template,
+    delete_style_template,
+    get_style_template,
+    list_style_templates,
+    save_style_template_from_project,
+    update_style_template,
+)
 from .character_templates import (
     apply_template_to_project,
     create_character_template,
@@ -173,6 +183,7 @@ class ProjectCreateArgs(BaseModel):
     source_path: str = Field("", description="Optional local novel/comic file path")
     source_story: str = Field("", description="Optional initial script or novel text")
     style_preset: str = Field("monochrome_seinen", description="Style preset ID")
+    style_template_id: str = Field("", description="Optional Style Template ID (built-in or custom) to auto-hydrate style, 3-track prompts, engine/LoRAs & fonts")
     provider: Literal["comfyui", "external_api"] = Field("comfyui")
     architecture: ComfyArchitecture = Field("moss_image", description="Default ComfyUI architecture")
     model: str = Field("", description="Default model/UNET filename")
@@ -231,6 +242,7 @@ class NovelToMangaArgs(BaseModel):
     cover: bool = Field(False, description="Include chapter cover splash page")
     cover_full_color: bool = Field(False, description="Render cover page in full color")
     style: str = Field("monochrome_seinen", description="MangaFlow style preset ID (see catalog_models)")
+    style_template_id: str = Field("", description="Optional Style Template ID (see style_template_list) to auto-hydrate 3-track prompts, model/LoRAs & fonts")
     enable_pop_out: bool | None = Field(None, description="Optional subject frame-break ('主体破框张力') toggle")
     bg_focus_strength: float | None = Field(None, ge=0.0, le=1.0, description="Optional color manga background blur focus strength (0..1)")
     style_overrides: dict[str, Any] | None = Field(None, description="Optional additional MangaFlow style overrides")
@@ -280,6 +292,7 @@ class ComicToMangaArgs(BaseModel):
     redraw_layout_mode: Literal["preserve", "repanel", "recompose"] = Field("preserve")
     panels_per_page: int = Field(4, ge=1, le=5, description="每页拼入的画格数，适用于 repanel 和 recompose")
     style: str = Field("full_color_anime", description="Target MangaFlow style preset ID")
+    style_template_id: str = Field("", description="Optional Style Template ID (see style_template_list) to auto-hydrate 3-track prompts, model/LoRAs & fonts")
     enable_pop_out: bool | None = Field(None, description="Optional subject frame-break ('主体破框张力') toggle")
     bg_focus_strength: float | None = Field(None, ge=0.0, le=1.0, description="Optional color manga background blur focus strength (0..1)")
     style_overrides: dict[str, Any] | None = Field(None, description="Optional additional MangaFlow style overrides")
@@ -1182,6 +1195,124 @@ class WorkflowGateConfirmArgs(BaseModel):
     mode: Literal["novel2manga", "manga2manga"] | None = Field(None, description="Optional workflow mode override.")
 
 
+class StyleTemplateListArgs(BaseModel):
+    category: str | None = Field(None, description="Optional category filter: jp_bw | full_color_webtoon | guofeng_watercolor | western_euro | scifi_dark | fantasy_cute | custom")
+    architecture: str | None = Field(None, description="Optional base architecture filter: moss_image | anima | sdxl | flux")
+    color_mode: str | None = Field(None, description="Optional color mode filter: monochrome | full_color | watercolor | ink_wash | duotone")
+    search: str | None = Field(None, description="Optional fuzzy keyword search over name/tags/best_for")
+    include_builtin: bool = Field(True, description="Include the 12 curated built-in mainstream comic style templates")
+    include_custom: bool = Field(True, description="Include user-created/cloned custom style templates")
+
+
+class StyleTemplateGetArgs(BaseModel):
+    template_id: str = Field(..., description="Style template ID (built-in or custom)")
+
+
+class StyleTemplateCreateArgs(BaseModel):
+    name: str = Field(..., description="Display name of the new custom style template")
+    id: str = Field("", description="Optional custom template ID slug")
+    subtitle: str = Field("", description="Short subtitle describing engine & look")
+    tagline: str = Field("", description="Concise 1-sentence visual pitch")
+    description: str = Field("", description="Detailed notes on when/how to use this style")
+    category: str = Field("full_color_webtoon", description="Category ID: jp_bw | full_color_webtoon | guofeng_watercolor | western_euro | scifi_dark | fantasy_cute")
+    badge: str = Field("自定义画风")
+    palette: list[str] = Field(default_factory=list, description="Up to 6 hex color swatches")
+    tags: list[str] = Field(default_factory=list)
+    best_for: list[str] = Field(default_factory=list)
+    caveats: list[str] = Field(default_factory=list)
+    base_style_preset: str = Field("full_color_anime", description="Base MangaFlow style preset key")
+    color_mode: str = Field("full_color")
+    reading_direction: Literal["rtl", "ltr"] = Field("rtl")
+    text_orientation: Literal["vertical", "horizontal"] = Field("vertical")
+    enable_pop_out: bool = Field(True)
+    bg_focus_strength: float = Field(0.45, ge=0.0, le=1.0)
+    bg_dedetail_enabled: bool = Field(False)
+    is_anime_like: bool = Field(True, description="Set False for Western superhero, Franco-Belgian Ligne Claire, or painterly non-anime styles")
+    provider: Literal["comfyui", "external_api"] = Field("comfyui")
+    architecture: ComfyArchitecture = Field("moss_image")
+    model: str = Field("")
+    clip_name: str = Field("")
+    vae_name: str = Field("")
+    steps: int = Field(34, ge=1, le=100)
+    cfg: float = Field(3.0, ge=0.5, le=30.0)
+    sampler_name: str = Field("euler")
+    scheduler: str = Field("simple")
+    flow_shift: float | None = Field(None)
+    denoise: float = Field(0.65, ge=0.05, le=1.0)
+    loras: list[dict[str, Any]] = Field(default_factory=list, description="List of {name, strength, enabled, role?, trigger?}")
+    style_prompt_natural: str = Field("", description="Track A: Natural-language style prose for MOSS / Nano Banana")
+    style_tags_danbooru: str = Field("", description="Track B: Danbooru style tags for Anima / SDXL")
+    style_negative_prompt: str = Field("", description="Track C: Style-specific anti-drift negative prompt")
+    lettering_fonts: dict[str, str] | None = Field(None, description="{speech_font, narration_font, sfx_font}")
+
+
+class StyleTemplateUpdateArgs(BaseModel):
+    template_id: str = Field(..., description="Custom style template ID to update (built-in templates are read-only)")
+    name: str | None = None
+    subtitle: str | None = None
+    tagline: str | None = None
+    description: str | None = None
+    category: str | None = None
+    badge: str | None = None
+    palette: list[str] | None = None
+    tags: list[str] | None = None
+    best_for: list[str] | None = None
+    caveats: list[str] | None = None
+    base_style_preset: str | None = None
+    color_mode: str | None = None
+    reading_direction: Literal["rtl", "ltr"] | None = None
+    text_orientation: Literal["vertical", "horizontal"] | None = None
+    enable_pop_out: bool | None = None
+    bg_focus_strength: float | None = Field(None, ge=0.0, le=1.0)
+    bg_dedetail_enabled: bool | None = None
+    is_anime_like: bool | None = None
+    provider: Literal["comfyui", "external_api"] | None = None
+    architecture: ComfyArchitecture | None = None
+    model: str | None = None
+    clip_name: str | None = None
+    vae_name: str | None = None
+    steps: int | None = Field(None, ge=1, le=100)
+    cfg: float | None = Field(None, ge=0.5, le=30.0)
+    sampler_name: str | None = None
+    scheduler: str | None = None
+    flow_shift: float | None = None
+    denoise: float | None = Field(None, ge=0.05, le=1.0)
+    loras: list[dict[str, Any]] | None = None
+    style_prompt_natural: str | None = None
+    style_tags_danbooru: str | None = None
+    style_negative_prompt: str | None = None
+    lettering_fonts: dict[str, str] | None = None
+
+
+class StyleTemplateDeleteArgs(BaseModel):
+    template_id: str = Field(..., description="Custom style template ID to delete (built-in templates cannot be deleted)")
+
+
+class StyleTemplateCloneArgs(BaseModel):
+    template_id: str = Field(..., description="Source built-in or custom style template ID to clone")
+    new_name: str = Field("", description="Optional name for the cloned editable custom template")
+    overrides: dict[str, Any] | None = Field(None, description="Optional field overrides applied to the cloned template")
+
+
+class StyleTemplateSaveFromProjectArgs(BaseModel):
+    project_id: str = Field(..., description="Source project ID whose style/model/LoRAs/fonts will be snapshotted (API keys stripped)")
+    name: str = Field("", description="Display name for the new custom style template")
+    category: str | None = Field(None, description="Optional category override")
+    description: str = Field("", description="Optional description")
+    tags: list[str] | None = Field(None, description="Optional tags list")
+    include_preview: bool = Field(True, description="Snapshot project anchor or Page 1 panel as preview thumbnail")
+
+
+class StyleTemplateApplyArgs(BaseModel):
+    project_id: str = Field(..., description="Target project ID")
+    template_id: str = Field(..., description="Built-in or custom style template ID to apply")
+    apply_fonts: bool = Field(True, description="Sync matched commercial CJK lettering fonts")
+    recompile_prompts: bool = Field(True, description="Recompile panel prompts with the template's 3-track style recipe")
+    recompose: bool = Field(False, description="Re-render composed page PNGs immediately")
+    sync_generation_defaults: bool = Field(True, description="Sync engine architecture, model, LoRAs, and sampling defaults (preserves API keys)")
+    sync_style_lock: bool = Field(True, description="Sync Style Lock v2 locked_loras & is_anime_like guard")
+
+
 # ============================================================================
 # 2. Command Registry & Tool Schema Exporters (OpenAI / Gemini / MCP)
 # ============================================================================
@@ -1297,6 +1428,14 @@ COMMAND_SPECS: list[CommandSpec] = [
     CommandSpec("workflow_guide", "Return the canonical MangaFlowStudio HIL Confirmation Gates guide, explicit bypass rules, genre-to-model/LoRA/style recommendation matrix (enriched with local ComfyUI LoRAs), and ready-to-use consultative Chinese Agent prompt template.", WorkflowGuideArgs, "observe"),
     CommandSpec("workflow_gate_status", "Inspect a project's persisted Human-in-the-Loop (HIL) confirmation gate configuration, confirmed gates, pending gates, and currently paused awaiting gate.", WorkflowGateStatusArgs, "observe"),
     CommandSpec("workflow_gate_confirm", "Confirm one or more HIL workflow gates (e.g. gate_3_bible, gate_4_references, gate_5_storyboard, gate_6_page1_anchor), update pause_at_gates, or toggle auto_approve with live Desktop sync.", WorkflowGateConfirmArgs, "workflow"),
+    CommandSpec("style_template_list", "List all 12 built-in mainstream comic/manga Style Templates plus user custom templates with live local ComfyUI LoRA/model readiness and curated downloadable upgrade recommendations.", StyleTemplateListArgs, "observe"),
+    CommandSpec("style_template_get", "Inspect one built-in or custom Style Template's complete 3-track prompt recipe, model/LoRA stack, local install status, and optional downloadable upgrades.", StyleTemplateGetArgs, "observe"),
+    CommandSpec("style_template_create", "Create and save a new portable custom Style Template with 3-track prompts, base model/LoRAs, color mode, and fonts.", StyleTemplateCreateArgs, "project"),
+    CommandSpec("style_template_update", "Update an existing custom Style Template (built-in templates are read-only; clone first to customize).", StyleTemplateUpdateArgs, "project"),
+    CommandSpec("style_template_delete", "Delete a user-created custom Style Template (built-in templates are protected).", StyleTemplateDeleteArgs, "project"),
+    CommandSpec("style_template_clone", "Clone any built-in or custom Style Template into a new editable custom template with optional overrides.", StyleTemplateCloneArgs, "project"),
+    CommandSpec("style_template_save_from_project", "Snapshot an existing project's style, 3-track prompts, model/LoRAs, and fonts (stripping API secrets) into a reusable custom Style Template.", StyleTemplateSaveFromProjectArgs, "project"),
+    CommandSpec("style_template_apply", "Apply any built-in or custom Style Template to a project, wiring 3-track prompts, engine/LoRAs, Style Lock v2 guards, and lettering fonts with live Desktop sync.", StyleTemplateApplyArgs, "project"),
 ]
 
 COMMAND_SPEC_MAP: dict[str, CommandSpec] = {c.name: c for c in COMMAND_SPECS}
@@ -3186,6 +3325,111 @@ class WorkbenchCommandBus:
                 "pending_gates": list(res.get("pending_gates") or []),
                 "awaiting_gate": res.get("awaiting_gate"),
                 "reload_project": True,
+            },
+            origin=origin,
+        )
+        return res
+
+    # ---- R9: Mainstream Comic & Manga Style Template Library (画风模板库) ----
+
+    async def _cmd_style_template_list(self, args: StyleTemplateListArgs, _origin: str) -> dict[str, Any]:
+        return await asyncio.to_thread(
+            list_style_templates,
+            category=args.category,
+            architecture=args.architecture,
+            color_mode=args.color_mode,
+            search=args.search,
+            include_builtin=args.include_builtin,
+            include_custom=args.include_custom,
+        )
+
+    async def _cmd_style_template_get(self, args: StyleTemplateGetArgs, _origin: str) -> dict[str, Any]:
+        tpl = await asyncio.to_thread(get_style_template, args.template_id)
+        return {"ok": True, "template": tpl}
+
+    async def _cmd_style_template_create(self, args: StyleTemplateCreateArgs, origin: str) -> dict[str, Any]:
+        tpl = await asyncio.to_thread(create_style_template, args.model_dump(mode="json"))
+        await self.event_hub.broadcast(
+            "scene_patch",
+            {"reason": "style_template_created", "template_id": tpl["id"]},
+            origin=origin,
+        )
+        return {"ok": True, "template": tpl}
+
+    async def _cmd_style_template_update(self, args: StyleTemplateUpdateArgs, origin: str) -> dict[str, Any]:
+        patch = {
+            k: v
+            for k, v in args.model_dump(mode="json").items()
+            if k != "template_id" and v is not None
+        }
+        tpl = await asyncio.to_thread(update_style_template, args.template_id, patch)
+        await self.event_hub.broadcast(
+            "scene_patch",
+            {"reason": "style_template_updated", "template_id": tpl["id"]},
+            origin=origin,
+        )
+        return {"ok": True, "template": tpl}
+
+    async def _cmd_style_template_delete(self, args: StyleTemplateDeleteArgs, origin: str) -> dict[str, Any]:
+        res = await asyncio.to_thread(delete_style_template, args.template_id)
+        await self.event_hub.broadcast(
+            "scene_patch",
+            {"reason": "style_template_deleted", "template_id": args.template_id},
+            origin=origin,
+        )
+        return res
+
+    async def _cmd_style_template_clone(self, args: StyleTemplateCloneArgs, origin: str) -> dict[str, Any]:
+        tpl = await asyncio.to_thread(
+            clone_style_template,
+            args.template_id,
+            new_name=args.new_name,
+            overrides=args.overrides,
+        )
+        await self.event_hub.broadcast(
+            "scene_patch",
+            {"reason": "style_template_cloned", "template_id": tpl["id"], "source_template_id": args.template_id},
+            origin=origin,
+        )
+        return {"ok": True, "template": tpl}
+
+    async def _cmd_style_template_save_from_project(
+        self, args: StyleTemplateSaveFromProjectArgs, origin: str
+    ) -> dict[str, Any]:
+        opts = {
+            k: v
+            for k, v in args.model_dump(mode="json").items()
+            if k != "project_id" and v is not None
+        }
+        tpl = await asyncio.to_thread(save_style_template_from_project, self.projects_dir, args.project_id, opts)
+        await self.event_hub.broadcast(
+            "scene_patch",
+            {"project_id": args.project_id, "reason": "style_template_saved_from_project", "template_id": tpl["id"]},
+            origin=origin,
+        )
+        return {"ok": True, "template": tpl}
+
+    async def _cmd_style_template_apply(self, args: StyleTemplateApplyArgs, origin: str) -> dict[str, Any]:
+        res = await asyncio.to_thread(
+            apply_style_template_to_project,
+            self.projects_dir,
+            args.project_id,
+            args.template_id,
+            apply_fonts=args.apply_fonts,
+            recompile_prompts=args.recompile_prompts,
+            recompose=args.recompose,
+            sync_generation_defaults=args.sync_generation_defaults,
+            sync_style_lock=args.sync_style_lock,
+        )
+        await self.event_hub.broadcast(
+            "scene_patch",
+            {
+                "project_id": args.project_id,
+                "reason": "style_template_applied",
+                "template_id": args.template_id,
+                "template_name": (res.get("template") or {}).get("name", ""),
+                "reload_project": True,
+                "reload_page": bool(args.recompose),
             },
             origin=origin,
         )

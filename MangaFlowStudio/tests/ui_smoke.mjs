@@ -1178,6 +1178,16 @@ try {
       throw new Error(`Missing architecture '${requiredArch}' in Wizard: ${wizArchValues}`);
     }
   }
+  // R9 Style Templates selector inside GenerateWizardModal
+  if ((await page.locator('[data-testid="wizard-style-templates-section"]').count()) > 0) {
+    await page.click('[data-testid="wizard-style-cat-western_euro"]');
+    await page.waitForSelector('[data-testid="wizard-style-tpl-american_superhero_comic"]', { timeout: 4000 });
+    await page.click('[data-testid="wizard-style-tpl-american_superhero_comic"]');
+    assert.equal(await page.locator('[data-testid="wizard-style-tpl-american_superhero_comic"]').getAttribute('aria-pressed'), 'true');
+    await page.click('[data-testid="wizard-style-cat-all"]');
+    await page.click('[data-testid="wizard-style-tpl-healing_watercolor_moss"]');
+    assert.equal(await page.locator('[data-testid="wizard-style-tpl-healing_watercolor_moss"]').getAttribute('aria-pressed'), 'true');
+  }
   await page.fill('[data-testid="wizard-title-input"]', 'SSE稳定测试');
   await page.fill('[data-testid="wizard-story-textarea"]', '林晓说道：「我们出发吧！」夜晚的星空格外明亮。');
   const manualPost = page.waitForRequest((req) => req.url().endsWith('/workbench/jobs') && req.method() === 'POST');
@@ -1185,6 +1195,9 @@ try {
   const manual = (await manualPost).postDataJSON();
   assert.equal(manual.story, '林晓说道：「我们出发吧！」夜晚的星空格外明亮。');
   assert.ok(!manual.source_path && !manual.chapter && !manual.chapter_range);
+  if (manual.style_template_id !== undefined) {
+    assert.equal(manual.style_template_id, 'healing_watercolor_moss');
+  }
   await page.waitForSelector('[data-testid="live-progress-drawer"]', { timeout: 10000 });
   // UX-R2-02: Verify LiveProgressDrawer top aligns pixel-exact at 48px below TopBar!
   const drawerBox = await page.locator('[data-testid="live-progress-drawer"]').boundingBox();
@@ -1431,14 +1444,57 @@ try {
   await page.click('[data-testid="workspace-mode-canvas"]');
   await page.waitForSelector('[data-testid="manga-canvas-stage"]', { timeout: 8000 });
 
-  // Verify TopBar Character Templates entry point opens modal & closes via Escape
+  // R9 Style Templates: RightInspector StyleLock template strip + Unified Templates Modal (人设模板 | 画风模板)
+  // Full live gallery -> category filter -> downloadable upgrade recs -> clone -> edit/save -> apply -> delete custom -> Escape!
+  await page.click('[data-testid="inspector-tab-params"]');
+  await page.waitForSelector('[data-testid="style-lock-template-bar"]', { timeout: 5000 });
+  await page.waitForSelector('[data-testid="style-lock-switch-template-btn"]', { timeout: 4000 });
+  await page.waitForSelector('[data-testid="style-lock-save-template-btn"]', { timeout: 4000 });
+
   await page.click('[data-testid="char-templates-btn"]');
   await page.waitForSelector('[data-testid="character-templates-modal"]', { timeout: 5000 });
+  await page.waitForSelector('[data-testid="template-lib-tab-characters"]', { timeout: 4000 });
+  await page.waitForSelector('[data-testid="template-lib-tab-styles"]', { timeout: 4000 });
+  await page.click('[data-testid="template-lib-tab-styles"]');
+  await page.waitForSelector('[data-testid="style-templates-panel"]', { timeout: 6000 });
+  await page.waitForSelector('[data-testid="style-tpl-card-shonen_bw_screentone"]', { timeout: 6000 });
+  const styleTplCardCount = await page.locator('[data-testid^="style-tpl-card-"]').count();
+  if (styleTplCardCount < 12) {
+    throw new Error(`R9 Style Templates gallery expected >=12 built-in templates, got ${styleTplCardCount}`);
+  }
+  await page.click('[data-testid="style-tpl-cat-western_euro"]');
+  await page.waitForSelector('[data-testid="style-tpl-card-american_superhero_comic"]', { timeout: 4000 });
+  await page.click('[data-testid="style-tpl-card-american_superhero_comic"]');
+  await page.waitForSelector('[data-testid="style-tpl-recommended-downloads"]', { timeout: 4000 });
+  await page.waitForSelector('[data-testid="style-tpl-prompts-section"]', { timeout: 4000 });
+  const comicPromptTxt = await page.locator('[data-testid="style-tpl-prompt-natural"]').inputValue();
+  if (!comicPromptTxt || comicPromptTxt.trim().length < 20) {
+    throw new Error(`R9 Style Template natural prompt empty: '${comicPromptTxt}'`);
+  }
+  await page.click('[data-testid="style-tpl-cat-all"]');
+  // Clone -> Edit custom name -> Save -> Apply to active project -> Delete custom (zero residue)
+  await page.click('[data-testid="style-tpl-clone-btn"]');
+  await page.waitForSelector('[data-testid="style-tpl-name-input"]', { timeout: 6000 });
+  await page.fill('[data-testid="style-tpl-name-input"]', 'R9 冒烟自定义画风');
+  await page.click('[data-testid="style-tpl-save-btn"]');
+  await page.waitForTimeout(350);
+  await page.click('[data-testid="style-tpl-apply-btn"]');
+  await page.waitForTimeout(450);
+  await page.click('[data-testid="style-tpl-delete-btn"]');
+  await page.waitForTimeout(350);
   await page.keyboard.press('Escape');
   await page.waitForTimeout(150);
   if (await page.locator('[data-testid="character-templates-modal"]').isVisible()) {
-    throw new Error('TopBar CharacterTemplatesModal failed to dismiss on Escape!');
+    throw new Error('TopBar CharacterTemplatesModal (Style Templates tab) failed to dismiss on Escape!');
   }
+
+  // R9 Ctrl+K Command Palette quick entry for Style Templates
+  await page.keyboard.press('Control+k');
+  await page.waitForSelector('[data-testid="command-palette-modal"]', { timeout: 4000 });
+  await page.fill('[data-testid="command-palette-input"]', '画风模板');
+  await page.waitForSelector('[data-testid="command-item-act-style-templates"]', { timeout: 3000 });
+  await page.keyboard.press('Escape');
+  await page.waitForTimeout(120);
 
   // R7/R8: AI Bridge Modal — Zero-Copy Auto-Enforcement Banner + Copyable Consultative Agent Workflow Template
   await page.click('[data-testid="ai-bridge-btn"]');

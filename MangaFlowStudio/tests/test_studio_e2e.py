@@ -331,15 +331,15 @@ def test_models_catalog_comfy_mock_and_architectures() -> None:
 
 
 def test_command_bus_schemas_22_tools_and_gemini_sanitization() -> None:
-    """Covers all 102 unified commands (99 prior + 3 R7 HIL workflow tools) AND QA-R1-11 Gemini schema sanitization."""
-    assert len(COMMAND_SPECS) == 102
+    """Covers all 110 unified commands (102 prior + 8 R9 Style Template tools) AND QA-R1-11 Gemini schema sanitization."""
+    assert len(COMMAND_SPECS) == 110
     openai_tools = export_openai_tools()
     gemini_tools = export_gemini_tools()
     mcp_tools = export_mcp_tools()
 
-    assert len(openai_tools) == 102
-    assert len(gemini_tools[0]["function_declarations"]) == 102
-    assert len(mcp_tools) == 102
+    assert len(openai_tools) == 110
+    assert len(gemini_tools[0]["function_declarations"]) == 110
+    assert len(mcp_tools) == 110
 
     tool_names = {t["name"] for t in mcp_tools}
     assert "lora_recommend" in tool_names
@@ -946,8 +946,8 @@ def test_mcp_stdio_headless_and_live_daemon(tmp_path: Path) -> None:
     try:
         assert _mcp_exchange(proc, {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})["result"]["serverInfo"]["name"] == "mangaflow-studio"
         assert _mcp_exchange(proc, {"jsonrpc": "2.0", "id": 2, "method": "ping"})["result"] == {}
-        assert len(_mcp_exchange(proc, {"jsonrpc": "2.0", "id": 3, "method": "tools/list"})["result"]["tools"]) == 102
-        assert len(_mcp_exchange(proc, {"jsonrpc": "2.0", "id": 4, "method": "resources/list"})["result"]["resources"]) == 4
+        assert len(_mcp_exchange(proc, {"jsonrpc": "2.0", "id": 3, "method": "tools/list"})["result"]["tools"]) == 110
+        assert len(_mcp_exchange(proc, {"jsonrpc": "2.0", "id": 4, "method": "resources/list"})["result"]["resources"]) == 5
 
         call_res = _mcp_exchange(
             proc,
@@ -1048,7 +1048,7 @@ def test_cli_ctl_and_desktop_headless_smoke(tmp_path: Path) -> None:
         timeout=20,
     )
     assert r1.returncode == 0, r1.stderr
-    assert len(json.loads(r1.stdout)) == 102
+    assert len(json.loads(r1.stdout)) == 110
 
     r2 = subprocess.run(
         [
@@ -6850,7 +6850,7 @@ def test_pro_presets_rest_and_command_bus(tmp_path: Path, monkeypatch: pytest.Mo
                     boot = await r.json()
                 assert boot["pro_presets"]["count"] == 5
                 assert boot["starter_stories"]["count"] == 3
-                assert boot["daemon"]["tools_count"] == 102
+                assert boot["daemon"]["tools_count"] == 110
 
                 # 2. Create project with existing API key, then apply Pro Preset -> preserves api_key!
                 async with session.post(
@@ -7936,7 +7936,7 @@ def test_milestone4_wave_a_visual_fx_layout_director_and_chips_e2e(
                 async with session.get(f"{base}/api/workbench/bootstrap") as r:
                     assert r.status == 200
                     boot = await r.json()
-                assert boot["daemon"]["tools_count"] == 102
+                assert boot["daemon"]["tools_count"] == 110
                 assert len(boot["sfx_presets"]["sfx_styles"]) == 6
                 assert len(boot["sfx_presets"]["sfx_quick_bank"]) == 8
                 assert len(boot["sfx_presets"]["panel_fx_presets"]) == 4
@@ -9748,7 +9748,7 @@ def test_milestone6_comic_redraw_slicing_thumbnails_modes_and_source_compare_e2e
                 async with session.get(f"{base}/api/workbench/bootstrap") as r:
                     assert r.status == 200
                     boot = await r.json()
-                assert boot["daemon"]["tools_count"] == 102
+                assert boot["daemon"]["tools_count"] == 110
                 assert len(boot["redraw_modes"]) == 4
 
                 # 2. Inspect 6-page PDF with slice `page_start=2, page_end=4` + fetch cached JPEG thumbnail
@@ -10085,7 +10085,7 @@ def test_milestone7_bgm_studio_telemetry_palette_and_offline_bgm_export_e2e(
                 async with session.get(f"{base}/api/workbench/bootstrap") as r:
                     assert r.status == 200
                     boot = await r.json()
-                assert boot["daemon"]["tools_count"] == 102
+                assert boot["daemon"]["tools_count"] == 110
                 assert len(boot["bgm_presets"]) == 6
 
                 # 2. HTTP 206 Range streaming on BGM preview + 404 on invalid preset
@@ -10662,9 +10662,9 @@ def test_strict_93_tool_multi_protocol_conformance_audit() -> None:
     )
     from mangaflow_studio_core.mcp_server import MangaFlowMCPServer
 
-    assert len(COMMAND_SPECS) == 102
+    assert len(COMMAND_SPECS) == 110
     spec_names = [s.name for s in COMMAND_SPECS]
-    assert len(set(spec_names)) == 102, "Duplicate tool names in COMMAND_SPECS!"
+    assert len(set(spec_names)) == 110, "Duplicate tool names in COMMAND_SPECS!"
 
     # (a) Handler parity & identifier validity
     for s in COMMAND_SPECS:
@@ -10773,7 +10773,7 @@ def test_strict_93_tool_multi_protocol_conformance_audit() -> None:
             assert [x["name"] for x in json.loads(proc.stdout)] == spec_names
         else:
             lines = [ln for ln in proc.stdout.splitlines() if ln.strip()]
-            assert len(lines) == 102
+            assert len(lines) == 110
 
 
 def test_milestone7_share_poster_exporter_and_collector_bundle_integration_e2e(
@@ -10958,8 +10958,8 @@ def test_manga_first_product_positioning_zero_banned_copy_regression(tmp_path: P
         for tok in banned_tokens:
             assert tok not in src, f"Banned copy '{tok}' found in {py_file.name}!"
 
-    # 2. All 102 Command Bus tool specs & exported MCP schemas
-    assert len(COMMAND_SPECS) == 102
+    # 2. All 110 Command Bus tool specs & exported MCP schemas
+    assert len(COMMAND_SPECS) == 110
     for spec in COMMAND_SPECS:
         for tok in banned_tokens:
             assert tok not in spec.description, f"Banned copy '{tok}' in tool {spec.name}!"
@@ -11103,7 +11103,7 @@ def test_milestone8_true_25d_layers_comic_sfx_anti_jitter_mp4_and_html5_e2e(
 
                 async with session.get(f"{base}/api/workbench/bootstrap") as r:
                     boot = await r.json()
-                assert boot["daemon"]["tools_count"] == 102
+                assert boot["daemon"]["tools_count"] == 110
                 assert len(boot["comic_sfx_presets"]) == 8
 
                 # 2. Seed a 2-page project with distinct artwork (warm bright energy + center subject) & SFX bubbles
@@ -11393,7 +11393,7 @@ def test_milestone9_polygon_koma_lyrical_pacing_anti_guillotine_and_2d_style_loc
                 async with session.get(f"{base}/api/workbench/bootstrap") as r:
                     assert r.status == 200
                     boot = await r.json()
-                assert boot["daemon"]["tools_count"] == 102
+                assert boot["daemon"]["tools_count"] == 110
                 tpl_by_id = {t["id"]: t for t in boot["page_templates"]}
                 for req_tid in (
                     "trapezoid_shock_5p",

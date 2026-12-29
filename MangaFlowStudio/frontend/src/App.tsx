@@ -85,6 +85,7 @@ import type {
   StudioTool,
   StudioWsEvent,
   StylePreset,
+  StyleTemplate,
   ThemeMode,
   VisualQaRepairComparison,
   WorkspaceMode,
@@ -198,6 +199,7 @@ const StudioWorkspace: React.FC = () => {
   const [backends, setBackends] = useState<BackendCapabilities | null>(null);
   const [styles, setStyles] = useState<StylePreset[]>([]);
   const [proPresets, setProPresets] = useState<ProStylePreset[]>([]);
+  const [styleTemplates, setStyleTemplates] = useState<StyleTemplate[]>([]);
   const [starterStories, setStarterStories] = useState<StarterStoryItem[]>([]);
   const [wizardStarterStory, setWizardStarterStory] = useState<StarterStoryItem | null>(null);
   const [studioFonts, setStudioFonts] = useState<StudioFontItem[]>([]);
@@ -285,6 +287,23 @@ const StudioWorkspace: React.FC = () => {
   const [projectQaReport, setProjectQaReport] = useState<ProjectVisualQaReport | null>(null);
   const [charTemplatesOpen, setCharTemplatesOpen] = useState(false);
   const [charTemplatesInitialId, setCharTemplatesInitialId] = useState<string | null>(null);
+  const [templateLibTab, setTemplateLibTab] = useState<'characters' | 'styles'>('characters');
+  const [styleTemplateInitialId, setStyleTemplateInitialId] = useState<string | null>(null);
+  const [styleTemplateInitialAction, setStyleTemplateInitialAction] = useState<
+    'browse' | 'create' | 'save_from_project'
+  >('browse');
+  const openStyleTemplatesModal = useCallback(
+    (opts?: {
+      initialTemplateId?: string | null;
+      action?: 'browse' | 'create' | 'save_from_project';
+    }) => {
+      setTemplateLibTab('styles');
+      setStyleTemplateInitialId(opts?.initialTemplateId ?? null);
+      setStyleTemplateInitialAction(opts?.action ?? 'browse');
+      setCharTemplatesOpen(true);
+    },
+    [],
+  );
   const [loraHubCtx, setLoraHubCtx] = useState<{
     target: 'project' | 'panel';
     architecture: string;
@@ -716,6 +735,14 @@ const StudioWorkspace: React.FC = () => {
         setDesktopInfo(dInfo);
         setBackends(boot.backends);
         setStyles(boot.styles);
+        if (boot.style_templates) {
+          const stList = Array.isArray(boot.style_templates)
+            ? boot.style_templates
+            : Array.isArray(boot.style_templates.templates)
+              ? boot.style_templates.templates
+              : [];
+          if (stList.length > 0) setStyleTemplates(stList);
+        }
         if (boot.pro_presets && boot.pro_presets.length > 0) {
           setProPresets(boot.pro_presets);
         } else {
@@ -2761,6 +2788,7 @@ const StudioWorkspace: React.FC = () => {
           setProjectSettingsOpen(true);
         }}
         onOpenCharacterTemplates={() => {
+          setTemplateLibTab('characters');
           setCharTemplatesInitialId(null);
           setCharTemplatesOpen(true);
         }}
@@ -2935,6 +2963,7 @@ const StudioWorkspace: React.FC = () => {
               })
             }
             onOpenCharacterTemplates={(tplId) => {
+              setTemplateLibTab('characters');
               setCharTemplatesInitialId(tplId || null);
               setCharTemplatesOpen(true);
             }}
@@ -3338,6 +3367,7 @@ const StudioWorkspace: React.FC = () => {
                   panelId: selectedPanelId,
                 })
               }
+              onOpenStyleTemplates={openStyleTemplatesModal}
               sfxCatalog={sfxCatalog}
               directorChipsCatalog={directorChipsCatalog}
               pageTemplates={pageTemplates}
@@ -3469,6 +3499,7 @@ const StudioWorkspace: React.FC = () => {
         backends={backends}
         styles={styles}
         proPresets={proPresets}
+        styleTemplates={styleTemplates}
         starterStories={starterStories}
         initialStarterStory={wizardStarterStory}
         workspaceSources={workspaceSources}
@@ -3483,6 +3514,7 @@ const StudioWorkspace: React.FC = () => {
           void refreshProjectsList();
         }}
         onOpenAiBridge={() => setAiBridgeOpen(true)}
+        onOpenStyleTemplates={openStyleTemplatesModal}
       />
 
       <LiveProgressDrawer
@@ -3753,9 +3785,11 @@ const StudioWorkspace: React.FC = () => {
           setProjectSettingsOpen(true);
         }}
         onOpenCharacterTemplates={() => {
+          setTemplateLibTab('characters');
           setCharTemplatesInitialId(null);
           setCharTemplatesOpen(true);
         }}
+        onOpenStyleTemplates={() => openStyleTemplatesModal({ action: 'browse' })}
         onOpenAiBridge={() => setAiBridgeOpen(true)}
         onOpenShortcuts={() => setShortcutsOpen(true)}
         onOpenInpaint={() => {
@@ -3796,7 +3830,10 @@ const StudioWorkspace: React.FC = () => {
 
       <CharacterTemplatesModal
         open={charTemplatesOpen}
+        initialTab={templateLibTab}
         initialTemplateId={charTemplatesInitialId}
+        initialStyleTemplateId={styleTemplateInitialId}
+        initialStyleAction={styleTemplateInitialAction}
         activeProject={activeProject}
         backends={backends}
         onClose={() => setCharTemplatesOpen(false)}
@@ -3806,6 +3843,21 @@ const StudioWorkspace: React.FC = () => {
             await openProject(projId, currentPageRef.current);
           }
           setPipelineRefreshToken((n) => n + 1);
+        }}
+        onStyleTemplateApplied={async (projId) => {
+          await refreshProjectsList();
+          if (activeProjectRef.current?.id === projId) {
+            await openProject(projId, currentPageRef.current);
+          }
+          setPipelineRefreshToken((n) => n + 1);
+        }}
+        onStyleTemplatesChanged={(list) => setStyleTemplates(list)}
+        onOpenLoraHub={(ctx) => {
+          setCharTemplatesOpen(false);
+          handleOpenLoraHub({
+            target: 'project',
+            architecture: ctx?.architecture,
+          });
         }}
         onToast={pushToast}
       />

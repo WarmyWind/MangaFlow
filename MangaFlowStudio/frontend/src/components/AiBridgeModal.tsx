@@ -124,6 +124,14 @@ const TOOL_META_ZH: Record<string, { cat: string; badge: string; zh: string }> =
   workflow_guide: { cat: '协议', badge: 'studio-badge-indigo', zh: '获取 6 大标准人工确认闸口规范与可直接复制给 Agent 的交互提示词模板' },
   workflow_gate_status: { cat: '协议', badge: 'studio-badge-indigo', zh: '查询工程当前确认闸口开关、已确认节点与待审核等待节点' },
   workflow_gate_confirm: { cat: '协议', badge: 'studio-badge-emerald', zh: '标记指定创作闸口已确认或切换全自动模式并推进下一阶段' },
+  style_template_list: { cat: '画风模板', badge: 'studio-badge-indigo', zh: '列出全部 12 套内置主流商业漫风模板与用户自定义画风模板（含本机就绪状态）' },
+  style_template_get: { cat: '画风模板', badge: 'studio-badge-indigo', zh: '读取指定画风模板完整三轨提示词、LoRA 配方与可下载扩展清单' },
+  style_template_create: { cat: '画风模板', badge: 'studio-badge-emerald', zh: '新建并持久化个人自定义画风模板（含模型/LoRA/三轨提示词/字体）' },
+  style_template_update: { cat: '画风模板', badge: 'studio-badge-emerald', zh: '更新自定义画风模板配置（内置模板受只读保护，可先克隆）' },
+  style_template_delete: { cat: '画风模板', badge: 'studio-badge-rose', zh: '删除用户自定义画风模板' },
+  style_template_clone: { cat: '画风模板', badge: 'studio-badge-indigo', zh: '将任意内置或自定义画风模板一键克隆为可编辑副本' },
+  style_template_save_from_project: { cat: '画风模板', badge: 'studio-badge-emerald', zh: '从当前漫画工程提取画风、底模、LoRA 与字体保存为可复用画风模板' },
+  style_template_apply: { cat: '画风模板', badge: 'studio-badge-amber', zh: '一键将画风模板套用到目标项目并按需重编译全部三轨分格提示词' },
 };
 
 export const AiBridgeModal: React.FC<AiBridgeModalProps> = ({

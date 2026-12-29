@@ -19,6 +19,7 @@ from typing import Any
 from . import __version__
 from .commands import DaemonOrHeadlessClient, export_mcp_tools
 from .event_bus import probe_live_daemon
+from .style_template_library import list_style_templates
 from .workflow_protocol import build_workflow_guide, check_tool_hil_gate
 
 SERVER_INFO = {
@@ -30,8 +31,8 @@ PROTOCOL_VERSION = "2024-11-05"
 MCP_INSTRUCTIONS = (
     "MangaFlowStudio Human-in-the-Loop (HIL) & Consultative Recommendation Protocol (v2.1):\n"
     "1. Before starting any novel-to-manga or comic-to-manga generation, read resource "
-    "`mangaflow://workflow/guide` (or call `workflow_guide`) and inspect local models/LoRAs via "
-    "`catalog_models` / `studio_doctor`.\n"
+    "`mangaflow://workflow/guide` (or call `workflow_guide`) and `mangaflow://style-templates` "
+    "(or `style_template_list`), and inspect local models/LoRAs via `catalog_models` / `studio_doctor`.\n"
     "2. DEFAULT POLICY (confirm_at_gates_unless_user_explicitly_opts_out): Always confirm with the user "
     "at the 6 canonical gates — Gate 1 (scope/pages/reading format), Gate 2 (style preset/model/LoRAs), "
     "Gate 3 (`gate_3_bible`), Gate 4 (`gate_4_references`), Gate 5 (`gate_5_storyboard`), and Gate 6 "
@@ -57,6 +58,15 @@ MCP_RESOURCES = [
         "description": (
             "Canonical 6-gate Human-in-the-Loop protocol, bypass phrases, genre-to-model/LoRA/style "
             "recommendations (enriched with local LoRAs), and ready-to-use consultative Chinese Agent prompt template."
+        ),
+        "mimeType": "application/json",
+    },
+    {
+        "uri": "mangaflow://style-templates",
+        "name": "MangaFlow 12 Mainstream & Custom Style Templates Catalog",
+        "description": (
+            "All 12 built-in mainstream comic/manga Style Templates plus user custom templates with 3-track prompts, "
+            "live local ComfyUI model/LoRA install readiness, and curated downloadable upgrade recommendations."
         ),
         "mimeType": "application/json",
     },
@@ -151,6 +161,8 @@ class MangaFlowMCPServer:
                 uri = str(params.get("uri") or "")
                 if uri == "mangaflow://workflow/guide":
                     data = build_workflow_guide()
+                elif uri == "mangaflow://style-templates":
+                    data = await asyncio.to_thread(list_style_templates)
                 elif uri == "mangaflow://projects":
                     data = await self.client.invoke("project_list", {})
                 elif uri == "mangaflow://catalog":

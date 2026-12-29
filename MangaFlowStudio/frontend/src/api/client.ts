@@ -78,6 +78,9 @@ import type {
   StyleCoherenceAuditResponse,
   StyleLockResponse,
   StyleLockUpdateRequest,
+  StyleTemplate,
+  StyleTemplateApplyResponse,
+  StyleTemplatesListResponse,
   UpdateTranslationResponse,
   VramPolicyResponse,
   VramReleaseResponse,
@@ -1144,6 +1147,69 @@ export const studioApi = {
     apiJson<ProjectWorkflowGatesResponse>(
       `/api/workbench/projects/${encodeURIComponent(projectId)}/workflow/gates`,
       { method: 'POST', body: JSON.stringify(patch) },
+    ),
+
+  // R9: Mainstream Comic & Custom Style Templates Library (画风模板库)
+  listStyleTemplates: (params?: {
+    category?: string;
+    architecture?: string;
+    color_mode?: string;
+    search?: string;
+  }) => {
+    const qs = new URLSearchParams();
+    if (params?.category) qs.set('category', params.category);
+    if (params?.architecture) qs.set('architecture', params.architecture);
+    if (params?.color_mode) qs.set('color_mode', params.color_mode);
+    if (params?.search) qs.set('search', params.search);
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return apiJson<StyleTemplatesListResponse>(`/api/workbench/style-templates${suffix}`);
+  },
+
+  getStyleTemplate: (tplId: string) =>
+    apiJson<{ ok?: boolean; template: StyleTemplate } | StyleTemplate>(
+      `/api/workbench/style-templates/${encodeURIComponent(tplId)}`,
+    ),
+
+  createStyleTemplate: (payload: Record<string, unknown>) =>
+    apiJson<{ ok?: boolean; template: StyleTemplate } | StyleTemplate>('/api/workbench/style-templates', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  updateStyleTemplate: (tplId: string, patch: Record<string, unknown>) =>
+    apiJson<{ ok?: boolean; template: StyleTemplate } | StyleTemplate>(
+      `/api/workbench/style-templates/${encodeURIComponent(tplId)}`,
+      { method: 'PUT', body: JSON.stringify(patch) },
+    ),
+
+  deleteStyleTemplate: (tplId: string) =>
+    apiJson<{ ok: boolean; deleted?: string; template_id?: string }>(
+      `/api/workbench/style-templates/${encodeURIComponent(tplId)}`,
+      { method: 'DELETE' },
+    ),
+
+  cloneStyleTemplate: (tplId: string, payload: { name?: string; id?: string } = {}) =>
+    apiJson<{ ok?: boolean; template: StyleTemplate } | StyleTemplate>(
+      `/api/workbench/style-templates/${encodeURIComponent(tplId)}/clone`,
+      { method: 'POST', body: JSON.stringify(payload) },
+    ),
+
+  saveStyleTemplateFromProject: (
+    projectId: string,
+    payload: { name?: string; category?: string; tagline?: string; tags?: string[] } = {},
+  ) =>
+    apiJson<{ ok?: boolean; template: StyleTemplate } | StyleTemplate>(
+      `/api/workbench/style-templates/from-project/${encodeURIComponent(projectId)}`,
+      { method: 'POST', body: JSON.stringify(payload) },
+    ),
+
+  applyStyleTemplateToProject: (
+    tplId: string,
+    payload: { project_id: string; recompile_prompts?: boolean; recompose?: boolean },
+  ) =>
+    apiJson<StyleTemplateApplyResponse>(
+      `/api/workbench/style-templates/${encodeURIComponent(tplId)}/apply`,
+      { method: 'POST', body: JSON.stringify(payload) },
     ),
 };
 

@@ -41,6 +41,7 @@ interface StyleLockStudioCardProps {
   onStyleBibleChange?: (bible: StyleBibleConfig) => void;
   onJumpToPanel?: (page: number, panelId: string) => void;
   onPageHarmonized?: () => Promise<void> | void;
+  onOpenStyleTemplates?: (opts?: { initialTemplateId?: string | null; action?: 'browse' | 'create' | 'save_from_project' }) => void;
   onToast?: (msg: string, kind?: 'info' | 'success' | 'error') => void;
 }
 
@@ -122,6 +123,7 @@ export const StyleLockStudioCard: React.FC<StyleLockStudioCardProps> = ({
   onStyleBibleChange,
   onJumpToPanel,
   onPageHarmonized,
+  onOpenStyleTemplates,
   onToast,
 }) => {
   const [expanded, setExpanded] = useState<boolean>(true);
@@ -132,6 +134,8 @@ export const StyleLockStudioCard: React.FC<StyleLockStudioCardProps> = ({
   const [polishing, setPolishing] = useState<boolean>(false);
   const [polishHasBackup, setPolishHasBackup] = useState<boolean>(false);
   const [lastQualityGate, setLastQualityGate] = useState<QualityGateSummary | null>(null);
+  const [activeTemplateId, setActiveTemplateId] = useState<string>('');
+  const [activeTemplateName, setActiveTemplateName] = useState<string>('');
 
   const [localBible, setLocalBible] = useState<StyleBibleConfig | null>(null);
   const [candidates, setCandidates] = useState<StyleAnchorCandidate[]>([]);
@@ -156,6 +160,8 @@ export const StyleLockStudioCard: React.FC<StyleLockStudioCardProps> = ({
       setCandidates(res?.candidate_anchors || []);
       setPolishHasBackup(Boolean(res?.polish_has_backup));
       setLastQualityGate(res?.last_quality_gate || null);
+      setActiveTemplateId(String(res?.style_template_id || project.style?.style_template_id || ''));
+      setActiveTemplateName(String(res?.style_template_name || project.style?.style_template_name || ''));
     } catch {
       // Graceful non-fatal fallback if backend route isn't mounted yet
     } finally {
@@ -337,6 +343,47 @@ export const StyleLockStudioCard: React.FC<StyleLockStudioCardProps> = ({
 
       {expanded && (
         <div className="px-3 pb-3 pt-1 space-y-3 border-t border-studio-border/60">
+          {/* R9: Active Style Template Quick Strip */}
+          {onOpenStyleTemplates && (
+            <div
+              data-testid="style-lock-template-bar"
+              className="rounded-lg bg-studio-panel/85 border border-studio-border px-2.5 py-2 flex items-center justify-between gap-2 flex-wrap"
+            >
+              <div className="min-w-0 flex items-center gap-1.5">
+                <Palette className="w-3.5 h-3.5 text-violet-500 shrink-0" />
+                <div className="min-w-0">
+                  <div className="text-[9.5px] text-studio-muted leading-none">当前画风模板</div>
+                  <div className="text-[11px] font-semibold text-studio-text truncate mt-0.5">
+                    {activeTemplateName || activeTemplateId || project.style?.name || project.style?.preset || '默认画风预设'}
+                  </div>
+                </div>
+              </div>
+              <div className="flex items-center gap-1 shrink-0">
+                <button
+                  type="button"
+                  data-testid="style-lock-switch-template-btn"
+                  onClick={() =>
+                    onOpenStyleTemplates({
+                      initialTemplateId: activeTemplateId || null,
+                      action: 'browse',
+                    })
+                  }
+                  className="h-6 px-2 rounded-md studio-soft-indigo-btn text-[10px] font-semibold"
+                >
+                  切换画风
+                </button>
+                <button
+                  type="button"
+                  data-testid="style-lock-save-template-btn"
+                  onClick={() => onOpenStyleTemplates({ action: 'save_from_project' })}
+                  className="h-6 px-2 rounded-md bg-studio-surface hover:bg-studio-hover border border-studio-border text-[10px] font-medium text-studio-text"
+                >
+                  存为模板
+                </button>
+              </div>
+            </div>
+          )}
+
           {/* 1. Master Style Anchor Picker */}
           <div data-testid="style-lock-anchor-section" className="space-y-2">
             <div className="flex items-start gap-2.5 rounded-lg bg-studio-panel/85 border border-studio-border p-2">

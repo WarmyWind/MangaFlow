@@ -147,7 +147,8 @@ def test_mcp_server_instructions_resource_and_tools(tmp_path: Path) -> None:
             )
             uris = [r["uri"] for r in res_list["result"]["resources"]]
             assert "mangaflow://workflow/guide" in uris
-            assert len(uris) == 4
+            assert "mangaflow://style-templates" in uris
+            assert len(uris) == 5
 
             guide_res = await server.handle_message(
                 {
@@ -166,7 +167,7 @@ def test_mcp_server_instructions_resource_and_tools(tmp_path: Path) -> None:
                 {"jsonrpc": "2.0", "id": 4, "method": "tools/list", "params": {}}
             )
             tools = tools_resp["result"]["tools"]
-            assert len(tools) == 102
+            assert len(tools) == 110
             by_name = {t["name"]: t for t in tools}
             for new_tool in ("workflow_guide", "workflow_gate_status", "workflow_gate_confirm"):
                 assert new_tool in by_name

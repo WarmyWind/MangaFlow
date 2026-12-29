@@ -150,11 +150,12 @@ STYLE_PRESETS: dict[str, dict[str, Any]] = {
         "genre_tone": "general",
         "color_mode": ColorMode.FULL_COLOR,
         "art_style": (
-            "classic European Bande Dessinée Ligne Claire comic book artwork, uniform crisp black ink contour lines, "
+            "classic European Bande Dessinee Ligne Claire graphic novel artwork, uniform crisp black ink contour lines, "
             "clean architectural precision, flat harmonious sunlit color planes with minimal hatching"
         ),
         "line_style": "clean continuous uniform-weight black ink contours, architectural drafting clarity",
         "color_palette": "harmonious editorial European matte color washes with clean shadow planes",
+        "is_anime_like": False,
         "reading_direction": ReadingDirection.LTR,
         "text_orientation": TextOrientation.HORIZONTAL,
     },
@@ -170,8 +171,67 @@ STYLE_PRESETS: dict[str, dict[str, Any]] = {
         "line_style": "bold brush-inked solid blacks, dramatic chiaroscuro negative-space silhouettes",
         "color_palette": "pure solid black and stark white with minimal halftone and rare selective crimson red accents",
         "anatomy_proportion": "chiseled realistic comic proportions, heavy brow shadows, dramatic angular profiles",
+        "is_anime_like": False,
         "reading_direction": ReadingDirection.LTR,
         "text_orientation": TextOrientation.HORIZONTAL,
+    },
+    "american_superhero_comic": {
+        "name": "欧美漫威/DC 超级英雄美漫 (American Superhero Comic)",
+        "genre_tone": "shonen",
+        "color_mode": ColorMode.FULL_COLOR,
+        "art_style": (
+            "modern prestige American superhero single full-bleed panel graphic novel artwork, bold dynamic brush-and-quill "
+            "black ink spotting, heavy dramatic chiaroscuro shadow blocks, crisp anatomical ink cross-hatching, punchy saturated color grading"
+        ),
+        "line_style": "bold brush-and-quill black ink contours with decisive solid black ink spotting and anatomical hatching",
+        "color_palette": "punchy saturated flagship graphic novel color grading with dramatic rim highlights and subtle print texture",
+        "anatomy_proportion": "heroic athletic anatomy with chiseled facial structure and dynamic foreshortening",
+        "is_anime_like": False,
+        "reading_direction": ReadingDirection.LTR,
+        "text_orientation": TextOrientation.HORIZONTAL,
+    },
+    "painterly_fantasy_impasto": {
+        "name": "厚涂奇幻史诗 / 轻小说插画漫 (Painterly Semi-Impasto Fantasy)",
+        "genre_tone": "fantasy",
+        "color_mode": ColorMode.FULL_COLOR,
+        "art_style": (
+            "prestige epic fantasy light-novel cover and graphic novel illustration rendered in rich digital semi-impasto "
+            "painterly brushwork, luminous volumetric god-rays, dramatic golden-hour rim lighting, ornate textured armor and architecture"
+        ),
+        "line_style": "expressive painterly brushstrokes balanced with refined crisp facial draftsmanship",
+        "color_palette": "rich oil-and-gouache epic fantasy palette with warm golden rim light and atmospheric depth",
+        "is_anime_like": False,
+        "reading_direction": ReadingDirection.RTL,
+        "text_orientation": TextOrientation.VERTICAL,
+    },
+    "shojo_sparkle_romance": {
+        "name": "少女浪漫粉彩花绘 (Shōjo Sparkle Pastel Romance)",
+        "genre_tone": "shojo",
+        "color_mode": ColorMode.WATERCOLOR,
+        "art_style": (
+            "delicate romantic Japanese shojo manga full-color illustration, ultra-fine feathery maru-pen tinted ink outlines, "
+            "luminous sparkling jewel-like eyes, dreamy pastel rose and lavender watercolor washes, softly drifting flower petals"
+        ),
+        "line_style": "ultra-fine delicate maru-pen tinted outlines with expressive eyelashes and silky flowing hair",
+        "color_palette": "dreamy translucent pastel rose, lavender, and warm peach watercolor washes with dappled light motes",
+        "is_anime_like": True,
+        "reading_direction": ReadingDirection.RTL,
+        "text_orientation": TextOrientation.VERTICAL,
+    },
+    "chibi_4koma_cozy": {
+        "name": "Q版萌系四格 / 治愈日常绘本 (Chibi Cozy Slice-of-Life)",
+        "genre_tone": "comedy",
+        "color_mode": ColorMode.FULL_COLOR,
+        "art_style": (
+            "adorable cozy Japanese chibi slice-of-life picture-book illustration, charming super-deformed proportions, "
+            "clean warm rounded hand-inked outlines, cheerful pastel gouache flat washes, uncluttered cozy everyday props"
+        ),
+        "line_style": "clean warm brown rounded hand-inked outlines with expressive bouncy comedic acting",
+        "color_palette": "cheerful warm pastel gouache and colored-pencil palette with sunny storybook coziness",
+        "anatomy_proportion": "2.5-to-3-head super-deformed cute chibi proportions with rounded expressive faces",
+        "is_anime_like": True,
+        "reading_direction": ReadingDirection.RTL,
+        "text_orientation": TextOrientation.VERTICAL,
     },
     "cinematic_3d_comic": {
         "name": "电影级 3D CG 漫画 (Cinematic 3D CG Comic)",

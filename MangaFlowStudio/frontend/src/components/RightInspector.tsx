@@ -137,6 +137,7 @@ interface RightInspectorProps {
   }) => Promise<void>;
   onRefreshBackends?: () => Promise<void> | void;
   onOpenLoraHub?: (ctx?: { architecture?: string }) => void;
+  onOpenStyleTemplates?: (opts?: { initialTemplateId?: string | null; action?: 'browse' | 'create' | 'save_from_project' }) => void;
   // Milestone 4 Wave A: Visual Juice Studio, Layout Director, Director Chips & A/B Compare
   sfxCatalog?: SfxPresetsCatalog | null;
   directorChipsCatalog?: DirectorChipsCatalog | null;
@@ -316,6 +317,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
   onApplyLetteringFont,
   onRefreshBackends,
   onOpenLoraHub,
+  onOpenStyleTemplates,
   sfxCatalog = null,
   directorChipsCatalog = null,
   pageTemplates = [],
@@ -736,6 +738,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                     isEasy={isEasy}
                     styleBible={styleBible}
                     onStyleBibleChange={setStyleBible}
+                    onOpenStyleTemplates={onOpenStyleTemplates}
                     onJumpToPanel={(pg, pid) => {
                       if (onJumpToPagePanel) onJumpToPagePanel(pg, pid);
                       else {

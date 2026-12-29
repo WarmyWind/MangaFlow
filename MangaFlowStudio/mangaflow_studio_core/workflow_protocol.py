@@ -46,7 +46,7 @@ CONSULTATIVE_RULES: list[str] = [
     "严禁把空白表单直接甩给用户！每次在确认闸口向用户发问前，必须先根据素材题材与本机可用模型/LoRA，主动拟好 (A) 推荐方案 + (B) 1–2 个风格备选 + 已填好的具体示例。",
     "推荐方案必须讲清三件事：选用的基模架构与模型、具体 LoRA 名称/权重及各自起什么视觉作用、预计成片画面会呈现什么效果（参考同类作品气质）。",
     "给出一步拍板式回复引导（例如：'回复「按A开工」即可启动，或回复「换B，把水彩权重降到 0.3」'），降低用户决策负担。",
-    "先读取 mangaflow://workflow/guide（含 genre_recommendations）并调用 catalog_models / studio_doctor 确认本机真实已装模型与 LoRA，避免推荐本机不存在且未告知下载的资产。",
+    "先读取 mangaflow://workflow/guide（含 genre_recommendations）并调用 style_template_list / catalog_models / studio_doctor 确认 12 套内置画风模板、自定义画风模板与本机真实已装模型/LoRA，优先推荐最契合题材的画风模板 ID 与可选下载升级项。",
 ]
 
 # Curated Genre -> Preset / Architecture / Model / LoRA / Visual Effect Matrix
@@ -57,6 +57,7 @@ GENRE_RECOMMENDATIONS: list[dict[str, Any]] = [
         "label": "温情科幻 / 治愈恋爱",
         "short_chip": "治愈温情",
         "recommended_preset": "healing_watercolor_moss",
+        "style_template_id": "healing_watercolor_moss",
         "style_preset": "watercolor_shojo",
         "reading_format": "page_r2l",
         "architecture": "moss_image",
@@ -96,6 +97,7 @@ GENRE_RECOMMENDATIONS: list[dict[str, Any]] = [
         "label": "现代都市 / 甜宠 / 校园全彩条漫",
         "short_chip": "都市条漫",
         "recommended_preset": "modern_webtoon_strip",
+        "style_template_id": "modern_webtoon_strip",
         "style_preset": "webtoon_color",
         "reading_format": "webtoon_strip",
         "architecture": "moss_image",
@@ -129,6 +131,7 @@ GENRE_RECOMMENDATIONS: list[dict[str, Any]] = [
         "label": "古风武侠 / 仙侠奇幻全彩",
         "short_chip": "古风仙侠",
         "recommended_preset": "guofeng_ink_wash",
+        "style_template_id": "guofeng_ink_wash",
         "style_preset": "full_color_anime",
         "reading_format": "page_r2l",
         "architecture": "moss_image",
@@ -168,6 +171,7 @@ GENRE_RECOMMENDATIONS: list[dict[str, Any]] = [
         "label": "热血少年 / 动作格斗黑白",
         "short_chip": "热血黑白",
         "recommended_preset": "shonen_bw_screentone",
+        "style_template_id": "shonen_bw_screentone",
         "style_preset": "shonen_action_ink",
         "reading_format": "page_r2l",
         "architecture": "anima",
@@ -194,6 +198,7 @@ GENRE_RECOMMENDATIONS: list[dict[str, Any]] = [
         "label": "暗黑悬疑 / 赛博青年黑白",
         "short_chip": "赛博悬疑",
         "recommended_preset": "cyber_scifi_cinematic",
+        "style_template_id": "dark_cyberpunk_neon",
         "style_preset": "monochrome_seinen",
         "reading_format": "page_r2l",
         "architecture": "anima",

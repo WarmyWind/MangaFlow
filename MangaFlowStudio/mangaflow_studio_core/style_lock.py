@@ -730,7 +730,9 @@ def apply_unified_consistency_guards(
     applied_guards: list[str] = []
 
     # 1. Immutable 2D Anime Style Shield (runs on ALL modes: t2i, i2i, inpaint — NEVER skipped on inpaint!)
-    if bool(sb.get("strict_style_lock", True)) and is_anime_style:
+    # Respect explicit `is_anime_like=False` for Western Superhero, Franco-Belgian Ligne Claire & Painterly Fantasy templates.
+    eff_anime = bool(is_anime_style) and (sb.get("is_anime_like") is not False)
+    if bool(sb.get("strict_style_lock", True)) and eff_anime:
         neg_parts.append(IMMUTABLE_2D_STYLE_NEGATIVE_GUARD)
         applied_guards.append("immutable_2d_style_shield")
 
@@ -1045,6 +1047,22 @@ def load_project_style_bible(pdir: Path, manifest: dict[str, Any] | None = None,
         max(0.0, min(0.45, float(sb.get("harmonize_scene_tone_strength") if sb.get("harmonize_scene_tone_strength") is not None else 0.22))),
         3,
     )
+    m_style = (manifest.get("style") or {}) if isinstance(manifest, dict) else {}
+    active_tpl_id = str(
+        meta.get("active_style_template_id")
+        or sb.get("active_style_template_id")
+        or m_style.get("style_template_id")
+        or ""
+    ).strip()
+    active_tpl_name = str(
+        meta.get("style_template_name")
+        or sb.get("style_template_name")
+        or ""
+    ).strip()
+    sb["active_style_template_id"] = active_tpl_id
+    sb["style_template_name"] = active_tpl_name
+    if "is_anime_like" not in sb or sb["is_anime_like"] is None:
+        sb["is_anime_like"] = bool(m_style.get("is_anime_like", True))
     return sb
 
 
@@ -1068,6 +1086,8 @@ def get_project_style_lock(projects_dir: Path, project_id: str) -> dict[str, Any
     return {
         "ok": True,
         "project_id": project_id,
+        "style_template_id": sb.get("active_style_template_id") or "",
+        "style_template_name": sb.get("style_template_name") or "",
         "style_bible": sb,
         "candidate_anchors": compact_cands,
         "polish_has_backup": polish_has_backup,
